@@ -130,7 +130,6 @@ jobs:
           mkdir -p gitee-assets
           cp release-assets/*_x64-setup.exe gitee-assets/
           cp release-assets/*_x64-setup.exe.sig gitee-assets/
-          cp release-assets/*_portable.exe gitee-assets/
           cp release-assets/SHA256SUMS.txt gitee-assets/
 
           node scripts/build-update-manifest.mjs \

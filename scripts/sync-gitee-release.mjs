@@ -175,16 +175,33 @@ async function uploadAssets(releaseId) {
       log(`[dry-run] 上传附件 ${name}`);
       continue;
     }
-    const form = new FormData();
-    form.append("access_token", token);
-    form.append("file", new Blob([fs.readFileSync(file)]), name);
-    const response = await fetch(`${repoApi}/releases/${releaseId}/attach_files`, {
-      method: "POST",
-      body: form,
-    });
-    if (!response.ok) {
-      const detail = await response.text();
-      throw new Error(`上传 ${name} 失败：${response.status} ${detail}`);
+    let uploaded = false;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const form = new FormData();
+        form.append("access_token", token);
+        form.append("file", new Blob([fs.readFileSync(file)]), name);
+        const response = await fetch(`${repoApi}/releases/${releaseId}/attach_files`, {
+          method: "POST",
+          body: form,
+        });
+        if (!response.ok) {
+          const detail = await response.text();
+          throw new Error(`HTTP ${response.status} ${detail}`);
+        }
+        uploaded = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+        log(`上传 ${name} 第 ${attempt}/3 次失败：${err.message}`);
+        if (attempt < 3) {
+          await new Promise((r) => setTimeout(r, 3000 * attempt));
+        }
+      }
+    }
+    if (!uploaded) {
+      throw new Error(`上传 ${name} 失败：${lastErr?.message || "unknown error"}`);
     }
     log(`已上传 ${name}（${(fs.statSync(file).size / 1024 / 1024).toFixed(2)} MB）`);
   }
