@@ -1,10 +1,12 @@
 mod bridge;
+mod logger;
 mod models;
+mod plugin_install;
 mod providers;
 mod storage;
 mod win32_dock;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +21,8 @@ use uuid::Uuid;
 use crate::bridge::PsBridgeHub;
 use crate::models::{
     AppSettings, BridgeStatus, CapturedImage, FetchModelsResult, GenerateRequest, GeneratedImage,
-    GenerationTask, PromptPreset, ProviderProfile, SelectionBounds, TaskStatus,
+    GenerationSlot, GenerationTask, PromptHistoryItem, PromptPreset, ProviderProfile,
+    SelectionBounds, TaskStatus,
 };
 use crate::storage::AppStorage;
 
@@ -29,6 +32,7 @@ struct SharedState {
     http: Client,
     settings: RwLock<AppSettings>,
     presets: RwLock<Vec<PromptPreset>>,
+    prompt_history: Mutex<Vec<PromptHistoryItem>>,
     tasks: Mutex<Vec<GenerationTask>>,
     running_handles: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     ps_window_found: RwLock<bool>,
@@ -39,15 +43,27 @@ async fn get_settings(state: State<'_, Arc<SharedState>>) -> Result<AppSettings,
     Ok(state.settings.read().await.clone())
 }
 
+fn capture_upload_limit_bytes(settings: &AppSettings) -> usize {
+    settings.capture_upload_limit_mb.clamp(16, 2048) as usize * 1024 * 1024
+}
+
 #[tauri::command]
 async fn save_settings(
     state: State<'_, Arc<SharedState>>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
+    let mut settings = settings;
+    settings.capture_upload_limit_mb = settings.capture_upload_limit_mb.clamp(16, 2048);
+    settings.capture_max_edge = settings.capture_max_edge.clamp(256, 4096);
+    settings.custom_uxp_dir = settings.custom_uxp_dir.trim().to_string();
     state
         .storage
         .save_settings(&settings)
         .map_err(|e| e.to_string())?;
+    state.storage.set_backup_dir(&settings.backup_dir);
+    state
+        .bridge
+        .set_max_upload_bytes(capture_upload_limit_bytes(&settings));
     *state.settings.write().await = settings.clone();
     Ok(settings)
 }
@@ -70,17 +86,204 @@ async fn save_presets(
     Ok(presets)
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppDataInfo {
+    data_dir: String,
+    default_dir: String,
+    is_default: bool,
+}
+
+fn app_data_info(state: &SharedState) -> AppDataInfo {
+    let data_dir = state.storage.data_root();
+    let default_dir = AppStorage::default_data_root();
+    let is_default = data_dir
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&default_dir.to_string_lossy());
+    AppDataInfo {
+        data_dir: data_dir.to_string_lossy().to_string(),
+        default_dir: default_dir.to_string_lossy().to_string(),
+        is_default,
+    }
+}
+
+#[tauri::command]
+async fn get_app_data_info(state: State<'_, Arc<SharedState>>) -> Result<AppDataInfo, String> {
+    Ok(app_data_info(&state))
+}
+
+#[tauri::command]
+async fn change_data_dir(
+    state: State<'_, Arc<SharedState>>,
+    path: String,
+) -> Result<AppDataInfo, String> {
+    state
+        .storage
+        .switch_data_root(&path)
+        .map_err(|e| e.to_string())?;
+    let settings = state.settings.read().await.clone();
+    state
+        .storage
+        .save_settings(&settings)
+        .map_err(|e| e.to_string())?;
+    let presets = state.presets.read().await.clone();
+    let _ = state.storage.save_presets(&presets);
+    let prompt_history = state.prompt_history.lock().await.clone();
+    let _ = state.storage.save_prompt_history(&prompt_history);
+    let tasks = state.tasks.lock().await.clone();
+    let _ = state.storage.save_history(&tasks);
+    let new_root = state.storage.data_root();
+    logger::set_dir(new_root.join("logs"));
+    logger::ok("软件数据目录已切换", Some(&new_root.to_string_lossy()));
+    Ok(app_data_info(&state))
+}
+
+#[tauri::command]
+async fn open_data_dir(state: State<'_, Arc<SharedState>>) -> Result<(), String> {
+    let path = state.storage.data_root();
+    let _ = std::fs::create_dir_all(&path);
+    reveal_in_file_manager(&path)
+}
+
 #[tauri::command]
 async fn get_tasks(state: State<'_, Arc<SharedState>>) -> Result<Vec<GenerationTask>, String> {
     Ok(state.tasks.lock().await.clone())
 }
 
 #[tauri::command]
+async fn get_prompt_history(
+    state: State<'_, Arc<SharedState>>,
+) -> Result<Vec<PromptHistoryItem>, String> {
+    Ok(state.prompt_history.lock().await.clone())
+}
+
+#[tauri::command]
+async fn clear_prompt_history(state: State<'_, Arc<SharedState>>) -> Result<(), String> {
+    let mut guard = state.prompt_history.lock().await;
+    guard.clear();
+    let _ = state.storage.save_prompt_history(&guard);
+    Ok(())
+}
+
+#[tauri::command]
 async fn clear_history(state: State<'_, Arc<SharedState>>) -> Result<(), String> {
     let mut guard = state.tasks.lock().await;
+    let removed: Vec<GenerationTask> = guard
+        .iter()
+        .filter(|t| t.status != TaskStatus::Running && t.status != TaskStatus::Pending)
+        .cloned()
+        .collect();
     guard.retain(|t| t.status == TaskStatus::Running || t.status == TaskStatus::Pending);
+    for task in &removed {
+        if let Some(ref cid) = task.capture_id {
+            state.storage.remove_image(cid);
+        }
+        for img in &task.results {
+            state.storage.remove_image(&img.id);
+        }
+    }
     let _ = state.storage.save_history(&guard);
     Ok(())
+}
+
+#[tauri::command]
+async fn delete_task(state: State<'_, Arc<SharedState>>, task_id: String) -> Result<(), String> {
+    if let Some(abort) = state.running_handles.lock().await.remove(&task_id) {
+        abort.abort();
+    }
+    let mut guard = state.tasks.lock().await;
+    let Some(idx) = guard.iter().position(|t| t.id == task_id) else {
+        return Ok(());
+    };
+    let removed = guard.remove(idx);
+    let mut referenced: HashSet<String> = HashSet::new();
+    for t in guard.iter() {
+        if let Some(ref cid) = t.capture_id {
+            referenced.insert(cid.clone());
+        }
+        for img in &t.results {
+            referenced.insert(img.id.clone());
+        }
+    }
+    if let Some(cid) = removed.capture_id {
+        if !referenced.contains(&cid) {
+            state.storage.remove_image(&cid);
+        }
+    }
+    for img in &removed.results {
+        if !referenced.contains(&img.id) {
+            state.storage.remove_image(&img.id);
+        }
+    }
+    let _ = state.storage.save_history(&guard);
+    Ok(())
+}
+
+fn reveal_in_file_manager(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_backup_dir(state: State<'_, Arc<SharedState>>) -> Result<(), String> {
+    let settings = state.settings.read().await.clone();
+    let dir = if settings.backup_dir.trim().is_empty() {
+        models::default_backup_dir()
+    } else {
+        settings.backup_dir.clone()
+    };
+    let path = std::path::PathBuf::from(&dir);
+    std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    reveal_in_file_manager(&path)
+}
+
+/// 打开某条历史记录对应的备份文件夹；该记录尚未落盘时回退打开备份根目录
+#[tauri::command]
+async fn open_task_folder(
+    state: State<'_, Arc<SharedState>>,
+    task_id: String,
+) -> Result<String, String> {
+    let settings = state.settings.read().await.clone();
+    let task = {
+        let guard = state.tasks.lock().await;
+        guard.iter().find(|t| t.id == task_id).cloned()
+    }
+    .ok_or_else(|| "未找到对应的历史记录".to_string())?;
+    let root = if settings.backup_dir.trim().is_empty() {
+        models::default_backup_dir()
+    } else {
+        settings.backup_dir.clone()
+    };
+    let root_path = std::path::PathBuf::from(&root);
+    std::fs::create_dir_all(&root_path).map_err(|e| e.to_string())?;
+    let task_dir = state.storage.task_backup_dir(&root, &task);
+    let target = if task_dir.exists() {
+        task_dir
+    } else {
+        root_path
+    };
+    reveal_in_file_manager(&target)?;
+    Ok(target.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -90,25 +293,172 @@ async fn get_bridge_status(state: State<'_, Arc<SharedState>>) -> Result<BridgeS
 }
 
 #[tauri::command]
+async fn reset_bridge_connection(
+    app: AppHandle,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<BridgeStatus, String> {
+    logger::warn("重置桥接连接", Some("清空排队/挂起的桥接命令并重置文档状态"));
+    state.bridge.reset().await;
+    let ps_found = *state.ps_window_found.read().await;
+    let status = state.bridge.status(ps_found).await;
+    let _ = app.emit("ps:status", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn open_logs_dir() -> Result<(), String> {
+    let dir = logger::current_dir().unwrap_or_else(|| std::env::temp_dir().join("CanvasBridgePS-logs"));
+    let _ = std::fs::create_dir_all(&dir);
+    reveal_in_file_manager(&dir)
+}
+
+#[tauri::command]
+async fn get_bridge_plugin_status(
+    state: State<'_, Arc<SharedState>>,
+) -> Result<plugin_install::BridgePluginStatus, String> {
+    let manual = state.settings.read().await.custom_uxp_dir.clone();
+    let manual = if manual.trim().is_empty() {
+        None
+    } else {
+        Some(manual)
+    };
+    plugin_install::bridge_plugin_status(manual.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn install_bridge_plugin(
+    state: State<'_, Arc<SharedState>>,
+) -> Result<plugin_install::BridgePluginStatus, String> {
+    let manual = state.settings.read().await.custom_uxp_dir.clone();
+    let manual = if manual.trim().is_empty() {
+        None
+    } else {
+        Some(manual)
+    };
+    logger::info("开始安装桥接插件", manual.as_deref());
+    match plugin_install::install_bridge_plugin(manual.as_deref()) {
+        Ok(status) => {
+            logger::ok(
+                "桥接插件安装完成",
+                Some(&format!(
+                    "版本={} · {}", 
+                    status.version,
+                    status.installed_paths.join(" · ")
+                )),
+            );
+            Ok(status)
+        }
+        Err(e) => {
+            logger::error("桥接插件安装失败", Some(&e.to_string()));
+            Err(e.to_string())
+        }
+    }
+}
+
+#[tauri::command]
+fn resolve_uxp_dir(path: String) -> Result<String, String> {
+    plugin_install::resolve_manual_uxp_dir(&path)
+        .map(|p| p.to_string_lossy().to_string())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_capture_preview(
+    state: State<'_, Arc<SharedState>>,
+    capture_id: String,
+) -> Result<String, String> {
+    let bytes = state
+        .storage
+        .read_png(&capture_id)
+        .map_err(|e| format!("原图已不存在: {}", e))?;
+    Ok(AppStorage::make_preview_data_url(&bytes))
+}
+
+#[tauri::command]
 async fn capture_from_ps(
     state: State<'_, Arc<SharedState>>,
     mode: String,
     max_edge: Option<u32>,
 ) -> Result<CapturedImage, String> {
-    let edge = match max_edge {
-        Some(v) => v,
-        None => state.settings.read().await.capture_max_edge,
-    };
+    let started = Instant::now();
+    let settings = state.settings.read().await.clone();
+    let edge = max_edge.unwrap_or(settings.capture_max_edge);
+    logger::info(
+        "开始捕获画布",
+        Some(&format!(
+            "mode={} · maxEdge={} · 上传上限={}MB · 图片保存目录={}",
+            mode, edge, settings.capture_upload_limit_mb, settings.backup_dir
+        )),
+    );
     let val = state
         .bridge
         .call_ps(
             "capture",
             json!({ "mode": mode, "maxEdge": edge }),
-            25,
+            45,
         )
         .await
-        .map_err(|e| e.to_string())?;
-    serde_json::from_value::<CapturedImage>(val).map_err(|e| format!("解析捕获结果失败: {}", e))
+        .map_err(|e| {
+            logger::error("捕获画布失败", Some(&format!("mode={} · {}", mode, e)));
+            e.to_string()
+        })?;
+    let mut captured =
+        serde_json::from_value::<CapturedImage>(val).map_err(|e| {
+            let msg = format!("解析捕获结果失败: {}", e);
+            logger::error("捕获结果解析失败", Some(&msg));
+            msg
+        })?;
+    if captured.preview_data_url.is_empty() {
+        match state.storage.read_png(&captured.id) {
+            Ok(bytes) => captured.preview_data_url = AppStorage::make_preview_data_url(&bytes),
+            Err(e) => logger::warn(
+                "生成捕获预览失败",
+                Some(&format!("id={} · {}", captured.id, e)),
+            ),
+        }
+    }
+    if settings.backup_original && !settings.backup_dir.trim().is_empty() {
+        // 原图备份保存完整画布（而不是选区裁图）：选区捕获或低分辨率时额外抓一张整图
+        let need_separate_full = captured.is_selection || edge < 4096;
+        let full = if need_separate_full {
+            match state
+                .bridge
+                .call_ps("capture", json!({ "mode": "document", "maxEdge": 4096 }), 45)
+                .await
+            {
+                Ok(v) => serde_json::from_value::<CapturedImage>(v)
+                    .ok()
+                    .map(|orig| (orig, true)),
+                Err(e) => {
+                    logger::warn("备份整图原图失败", Some(&e.to_string()));
+                    None
+                }
+            }
+        } else {
+            Some((captured.clone(), false))
+        };
+        if let Some((orig, is_temp)) = full {
+            if let Err(e) = state.storage.backup_capture_image(&settings.backup_dir, &orig) {
+                logger::warn("保存 original.png 失败", Some(&e.to_string()));
+            }
+            if is_temp {
+                state.storage.remove_image(&orig.id);
+            }
+        }
+    }
+    logger::ok(
+        "捕获完成",
+        Some(&format!(
+            "id={} · {} {}×{} · 来源={} · 耗时={}ms",
+            captured.id,
+            if captured.is_selection { "选区" } else { "整图" },
+            captured.width,
+            captured.height,
+            captured.doc_title,
+            started.elapsed().as_millis()
+        )),
+    );
+    Ok(captured)
 }
 
 #[tauri::command]
@@ -120,35 +470,85 @@ async fn place_image_to_ps(
     bounds: Option<SelectionBounds>,
     task_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let default_fit = state.settings.read().await.default_fit_mode.clone();
-    let return_focus = state.settings.read().await.return_focus_to_ps;
+    let started = Instant::now();
+    let settings = state.settings.read().await.clone();
+    let layer = layer_name.unwrap_or_else(|| "Canvas Bridge AI".to_string());
+    let fit = fit_mode.unwrap_or_else(|| settings.default_fit_mode.clone());
+    logger::info(
+        "开始回贴 PS",
+        Some(&format!(
+            "image={} · task={} · fit={} · layer={} · bounds={}",
+            image_id,
+            task_id.as_deref().unwrap_or("-"),
+            fit,
+            layer,
+            bounds
+                .as_ref()
+                .map(|b| format!("{},{},{},{}", b.left, b.top, b.right, b.bottom))
+                .unwrap_or_else(|| "无".to_string())
+        )),
+    );
     let res = state
         .bridge
         .call_ps(
             "place_image",
             json!({
                 "imageId": image_id,
-                "layerName": layer_name.unwrap_or_else(|| "Canvas Bridge AI".to_string()),
-                "fitMode": fit_mode.unwrap_or(default_fit),
+                "layerName": layer,
+                "fitMode": fit,
                 "bounds": bounds,
             }),
             30,
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            logger::error(
+                "回贴 PS 失败",
+                Some(&format!("image={} · task={} · {}", image_id, task_id.as_deref().unwrap_or("-"), e)),
+            );
+            e.to_string()
+        })?;
 
-    if let Some(tid) = task_id {
+    let mut placed_task: Option<GenerationTask> = None;
+    if let Some(tid) = task_id.clone() {
         let mut guard = state.tasks.lock().await;
         if let Some(t) = guard.iter_mut().find(|x| x.id == tid) {
             t.placed = true;
+            placed_task = Some(t.clone());
         }
         let _ = state.storage.save_history(&guard);
     }
 
-    if return_focus {
+    // 仅保留已回贴图片的模式：回贴成功后把该图落到备份目录
+    if settings.save_ai_images && settings.keep_placed_only && !settings.backup_dir.trim().is_empty() {
+        if let Some(task) = placed_task {
+            if let Err(e) = state.storage.backup_generated_image(
+                &settings.backup_dir,
+                &task,
+                &image_id,
+                settings.keep_latest_only,
+            ) {
+                logger::warn(
+                    "回贴后归档生成图失败",
+                    Some(&format!("task={} · image={} · {}", task.id, image_id, e)),
+                );
+            }
+        }
+    }
+
+    if settings.return_focus_to_ps {
         let _ = win32_dock::focus_photoshop();
     }
 
+    logger::ok(
+        "回贴 PS 完成",
+        Some(&format!(
+            "image={} · task={} · 耗时={}ms",
+            image_id,
+            task_id.as_deref().unwrap_or("-"),
+            started.elapsed().as_millis()
+        )),
+    );
     Ok(res)
 }
 
@@ -157,9 +557,89 @@ async fn fetch_provider_models(
     state: State<'_, Arc<SharedState>>,
     profile: ProviderProfile,
 ) -> Result<FetchModelsResult, String> {
-    providers::fetch_models(&state.http, &profile)
+    let started = Instant::now();
+    logger::info(
+        "开始拉取模型列表",
+        Some(&format!(
+            "provider={} · protocol={:?} · url={}",
+            profile.name, profile.protocol, profile.base_url
+        )),
+    );
+    match providers::fetch_models(&state.http, &profile).await {
+        Ok(res) => {
+            logger::ok(
+                "拉取模型列表完成",
+                Some(&format!(
+                    "provider={} · 全部={} · 生图={} · 耗时={}ms",
+                    profile.name,
+                    res.total,
+                    res.image_models.len(),
+                    started.elapsed().as_millis()
+                )),
+            );
+            Ok(res)
+        }
+        Err(e) => {
+            logger::error(
+                "拉取模型列表失败",
+                Some(&format!("provider={} · {} · {}", profile.name, profile.base_url, e)),
+            );
+            Err(e.to_string())
+        }
+    }
+}
+
+#[tauri::command]
+async fn polish_prompt(
+    state: State<'_, Arc<SharedState>>,
+    profile_id: String,
+    prompt: String,
+    model: String,
+    polish_model: String,
+    is_edit: bool,
+) -> Result<String, String> {
+    let started = Instant::now();
+    let settings = state.settings.read().await.clone();
+    let profile = settings
+        .profiles
+        .iter()
+        .find(|p| p.id == profile_id)
+        .cloned()
+        .ok_or_else(|| "未找到对应的 AI 供应商配置".to_string())?;
+    logger::info(
+        "开始 AI 润饰提示词",
+        Some(&format!(
+            "provider={} · polishModel={} · 生图模型={} · 输入={}字 · 修图模式={}",
+            profile.name,
+            polish_model,
+            model,
+            prompt.chars().count(),
+            is_edit
+        )),
+    );
+    match providers::polish_prompt(&state.http, &profile, &prompt, &model, &polish_model, is_edit)
         .await
-        .map_err(|e| e.to_string())
+    {
+        Ok(text) => {
+            logger::ok(
+                "AI 润饰完成",
+                Some(&format!(
+                    "provider={} · 输出={}字 · 耗时={}ms",
+                    profile.name,
+                    text.chars().count(),
+                    started.elapsed().as_millis()
+                )),
+            );
+            Ok(text)
+        }
+        Err(e) => {
+            logger::error(
+                "AI 润饰失败",
+                Some(&format!("provider={} · model={} · {}", profile.name, polish_model, e)),
+            );
+            Err(e.to_string())
+        }
+    }
 }
 
 #[tauri::command]
@@ -174,24 +654,141 @@ async fn submit_generation(
         .iter()
         .find(|p| p.id == req.profile_id)
         .cloned()
-        .ok_or_else(|| "未找到对应的 AI 渠道配置".to_string())?;
+        .ok_or_else(|| "未找到对应的 AI 供应商配置".to_string())?;
 
     if req.prompt.trim().is_empty() {
         return Err("请先输入提示词".to_string());
     }
 
     let task_id = format!("task_{}", Uuid::new_v4().simple());
-    let chosen_model = if !req.model.trim().is_empty() {
+    let fallback_model = if !req.model.trim().is_empty() {
         req.model.trim().to_string()
     } else {
         profile.default_model.clone()
     };
+    let mut slots: Vec<GenerationSlot> = if req.slots.is_empty() {
+        let n = req.count.clamp(1, 4) as usize;
+        (0..n)
+            .map(|_| GenerationSlot {
+                profile_id: req.profile_id.clone(),
+                model: fallback_model.clone(),
+            })
+            .collect()
+    } else {
+        req.slots
+            .iter()
+            .take(4)
+            .map(|s| {
+                let pid = if s.profile_id.trim().is_empty() {
+                    req.profile_id.clone()
+                } else {
+                    s.profile_id.trim().to_string()
+                };
+                let model = if s.model.trim().is_empty() {
+                    settings
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .map(|p| p.default_model.clone())
+                        .unwrap_or_default()
+                } else {
+                    s.model.trim().to_string()
+                };
+                GenerationSlot {
+                    profile_id: pid,
+                    model,
+                }
+            })
+            .collect()
+    };
+    if slots.is_empty() {
+        slots.push(GenerationSlot {
+            profile_id: req.profile_id.clone(),
+            model: fallback_model.clone(),
+        });
+    }
+
+    let mut resolved: Vec<(ProviderProfile, String)> = Vec::new();
+    for (idx, slot) in slots.iter().enumerate() {
+        let prof = settings
+            .profiles
+            .iter()
+            .find(|p| p.id == slot.profile_id)
+            .cloned()
+            .ok_or_else(|| format!("第 {} 张：未找到供应商配置", idx + 1))?;
+        if prof.base_url.trim().is_empty() {
+            return Err(format!("第 {} 张：供应商「{}」未填写 Base URL", idx + 1, prof.name));
+        }
+        if prof.api_key.trim().is_empty() {
+            return Err(format!("第 {} 张：供应商「{}」未填写 API Key", idx + 1, prof.name));
+        }
+        if !prof.supports_image {
+            return Err(format!("第 {} 张：供应商「{}」未开启支持图像能力", idx + 1, prof.name));
+        }
+        if slot.model.trim().is_empty() {
+            return Err(format!("第 {} 张：未选择模型", idx + 1));
+        }
+        resolved.push((prof, slot.model.clone()));
+    }
+
+    let mut model_names: Vec<String> = Vec::new();
+    let mut provider_names: Vec<String> = Vec::new();
+    for (p, m) in &resolved {
+        if !model_names.contains(m) {
+            model_names.push(m.clone());
+        }
+        if !provider_names.contains(&p.name) {
+            provider_names.push(p.name.clone());
+        }
+    }
+    let task_model = model_names.join(" / ");
+    let task_profile_name = provider_names.join(" + ");
+
+    let slot_desc = resolved
+        .iter()
+        .map(|(p, m)| format!("{}/{}", p.name, m))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    logger::info(
+        "提交生成任务",
+        Some(&format!(
+            "task={} · 张数={} · {} · 比例={} · 清晰度={} · 捕获={} · 参考图={} · 自动回贴={} · fit={} · prompt={}字",
+            task_id,
+            resolved.len(),
+            slot_desc,
+            req.aspect_ratio,
+            req.resolution_tier,
+            req.capture_id.as_deref().unwrap_or("无"),
+            req.reference_images.len(),
+            req.auto_place,
+            req.fit_mode,
+            req.prompt.chars().count()
+        )),
+    );
+
+    // 记录历史提示词：相同内容去重置顶，最多保留 50 条
+    {
+        let trimmed_prompt = req.prompt.trim().to_string();
+        let mut guard = state.prompt_history.lock().await;
+        guard.retain(|x| x.prompt.trim() != trimmed_prompt);
+        guard.insert(
+            0,
+            PromptHistoryItem {
+                id: format!("ph_{}", Uuid::new_v4().simple()),
+                prompt: trimmed_prompt,
+                created_at: Utc::now().to_rfc3339(),
+                model: task_model.clone(),
+            },
+        );
+        guard.truncate(50);
+        let _ = state.storage.save_prompt_history(&guard);
+    }
 
     let task = GenerationTask {
         id: task_id.clone(),
         created_at: Utc::now().to_rfc3339(),
-        profile_name: profile.name.clone(),
-        model: chosen_model.clone(),
+        profile_name: task_profile_name,
+        model: task_model,
         prompt: req.prompt.clone(),
         status: TaskStatus::Running,
         status_text: "正在调用模型生成...".to_string(),
@@ -199,6 +796,7 @@ async fn submit_generation(
         results: vec![],
         capture_id: req.capture_id.clone(),
         capture_bounds: req.capture_bounds.clone(),
+        source_name: req.source_name.clone(),
         fit_mode: req.fit_mode.clone(),
         placed: false,
         duration_ms: None,
@@ -207,7 +805,7 @@ async fn submit_generation(
     {
         let mut guard = state.tasks.lock().await;
         guard.insert(0, task.clone());
-        guard.truncate(40);
+        guard.truncate(80);
         let _ = state.storage.save_history(&guard);
     }
     let _ = app.emit("task:updated", &task);
@@ -250,83 +848,257 @@ async fn submit_generation(
             }
         }
 
-        let gen_res = providers::generate_images(&shared.http, &profile, &req, input_images).await;
-        let elapsed = started.elapsed().as_millis() as u64;
-
-        let mut updated_task: Option<GenerationTask> = None;
-        let mut auto_place_image_id: Option<String> = None;
-
-        match gen_res {
-            Ok(decoded_list) => {
-                let mut results = Vec::new();
-                for decoded in decoded_list {
-                    let img_id = format!("gen_{}", Uuid::new_v4().simple());
-                    if shared.storage.save_png(&img_id, &decoded.png_bytes).is_ok() {
-                        let preview = AppStorage::make_preview_data_url(&decoded.png_bytes);
-                        if auto_place_image_id.is_none() {
-                            auto_place_image_id = Some(img_id.clone());
-                        }
-                        results.push(GeneratedImage {
-                            id: img_id,
-                            width: decoded.width,
-                            height: decoded.height,
-                            preview_data_url: preview,
-                        });
-                    }
-                }
-
-                let mut placed_ok = false;
-                let mut status_text = format!("生成完成 ({} 张 · {:.1}s)", results.len(), elapsed as f64 / 1000.0);
-
-                if req.auto_place {
-                    if let Some(ref first_id) = auto_place_image_id {
-                        let layer_name = format!("AI · {}", chosen_model);
-                        match shared
-                            .bridge
-                            .call_ps(
-                                "place_image",
-                                json!({
-                                    "imageId": first_id,
-                                    "layerName": layer_name,
-                                    "fitMode": req.fit_mode,
-                                    "bounds": req.capture_bounds,
-                                }),
-                                30,
-                            )
-                            .await
-                        {
-                            Ok(_) => {
-                                placed_ok = true;
-                                status_text = format!("已生成并回贴 PS ({:.1}s)", elapsed as f64 / 1000.0);
-                            }
-                            Err(e) => {
-                                status_text = format!("已生成（自动回贴失败：{}）", e);
-                            }
-                        }
-                    }
-                }
-
-                let mut guard = shared.tasks.lock().await;
-                if let Some(t) = guard.iter_mut().find(|x| x.id == tid) {
-                    t.status = TaskStatus::Succeeded;
-                    t.status_text = status_text;
-                    t.results = results;
-                    t.placed = placed_ok;
-                    t.duration_ms = Some(elapsed);
-                    updated_task = Some(t.clone());
-                }
-                let _ = shared.storage.save_history(&guard);
+        // 部分生图模型要求输入图片短边不小于 240px，过小的选区裁图会被上游直接拒绝
+        for item in input_images.iter_mut() {
+            if let Some(big) = upscale_if_too_small(&item.2) {
+                item.2 = big;
+                item.1 = "image/png".to_string();
             }
-            Err(err) => {
-                let mut guard = shared.tasks.lock().await;
-                if let Some(t) = guard.iter_mut().find(|x| x.id == tid) {
-                    t.status = TaskStatus::Failed;
-                    t.status_text = "生成失败".to_string();
-                    t.error = Some(err.to_string());
-                    t.duration_ms = Some(elapsed);
-                    updated_task = Some(t.clone());
+        }
+
+        let slot_count = resolved.len();
+
+        struct GenGroup {
+            profile: ProviderProfile,
+            model: String,
+            indices: Vec<usize>,
+        }
+        let mut groups: Vec<GenGroup> = Vec::new();
+        for (idx, (prof, model)) in resolved.into_iter().enumerate() {
+            if let Some(g) = groups
+                .iter_mut()
+                .find(|g| g.profile.id == prof.id && g.model == model)
+            {
+                g.indices.push(idx);
+            } else {
+                groups.push(GenGroup {
+                    profile: prof,
+                    model,
+                    indices: vec![idx],
+                });
+            }
+        }
+
+        let mut handles = Vec::new();
+        for group in groups {
+            let client = shared.http.clone();
+            let profile = group.profile;
+            let model = group.model;
+            let provider_name = profile.name.clone();
+            let indices = group.indices;
+            let mut group_req = req.clone();
+            group_req.model = model.clone();
+            group_req.count = indices.len().clamp(1, 4) as u8;
+            group_req.slots = Vec::new();
+            let images = input_images.clone();
+            handles.push(tokio::spawn(async move {
+                let res = providers::generate_images(&client, &profile, &group_req, images).await;
+                (indices, model, provider_name, res)
+            }));
+        }
+
+        let mut slot_results: Vec<Option<(providers::DecodedImage, String, String)>> =
+            (0..slot_count).map(|_| None).collect();
+        let mut errors: Vec<String> = Vec::new();
+        for h in handles {
+            match h.await {
+                Ok((indices, model, provider_name, Ok(decoded_list))) => {
+                    let expected = indices.len();
+                    let returned = decoded_list.len();
+                    for (idx, dec) in indices.into_iter().zip(decoded_list.into_iter()) {
+                        if idx < slot_results.len() {
+                            slot_results[idx] = Some((dec, model.clone(), provider_name.clone()));
+                        }
+                    }
+                    if returned < expected {
+                        errors.push(format!(
+                            "{}：返回图片数量不足 ({}/{})",
+                            model, returned, expected
+                        ));
+                    }
                 }
-                let _ = shared.storage.save_history(&guard);
+                Ok((_, model, _, Err(e))) => {
+                    errors.push(format!("{}：{}", model, e));
+                }
+                Err(join_err) => {
+                    errors.push(format!("生成任务异常：{}", join_err));
+                }
+            }
+        }
+        let elapsed = started.elapsed().as_millis() as u64;
+        let mut updated_task: Option<GenerationTask> = None;
+
+        let mut results = Vec::new();
+        let mut auto_place_image_id: Option<String> = None;
+        for slot in slot_results.into_iter().flatten() {
+            let (decoded, model, provider_name) = slot;
+            let img_id = format!("gen_{}", Uuid::new_v4().simple());
+            if shared.storage.save_png(&img_id, &decoded.png_bytes).is_ok() {
+                let preview = AppStorage::make_preview_data_url(&decoded.png_bytes);
+                let thumb = AppStorage::make_thumb_data_url(&decoded.png_bytes, 320);
+                if auto_place_image_id.is_none() {
+                    auto_place_image_id = Some(img_id.clone());
+                }
+                results.push(GeneratedImage {
+                    id: img_id,
+                    width: decoded.width,
+                    height: decoded.height,
+                    preview_data_url: preview,
+                    thumb_data_url: thumb,
+                    model,
+                    provider_name,
+                });
+            }
+        }
+
+        if results.is_empty() {
+            let err_text = if errors.is_empty() {
+                "生成失败：未返回图片".to_string()
+            } else {
+                errors.join("\n")
+            };
+            logger::error(
+                "生成失败",
+                Some(&format!(
+                    "task={} · 耗时={:.1}s · {}",
+                    tid,
+                    elapsed as f64 / 1000.0,
+                    err_text.replace('\n', " | ")
+                )),
+            );
+            let mut guard = shared.tasks.lock().await;
+            if let Some(t) = guard.iter_mut().find(|x| x.id == tid) {
+                t.status = TaskStatus::Failed;
+                t.status_text = "生成失败".to_string();
+                t.error = Some(err_text);
+                t.duration_ms = Some(elapsed);
+                updated_task = Some(t.clone());
+            }
+            let _ = shared.storage.save_history(&guard);
+        } else {
+            let mut placed_ok = false;
+            let mut status_text = if errors.is_empty() {
+                format!(
+                    "生成完成 ({} 张 · {:.1}s)",
+                    results.len(),
+                    elapsed as f64 / 1000.0
+                )
+            } else {
+                format!(
+                    "部分完成 ({}/{} 张 · {:.1}s)",
+                    results.len(),
+                    slot_count,
+                    elapsed as f64 / 1000.0
+                )
+            };
+
+            if req.auto_place {
+                if let Some(ref first_id) = auto_place_image_id {
+                    let first_model = results
+                        .first()
+                        .map(|r| r.model.clone())
+                        .unwrap_or_else(|| "AI".to_string());
+                    let layer_name = format!("AI · {}", first_model);
+                    match shared
+                        .bridge
+                        .call_ps(
+                            "place_image",
+                            json!({
+                                "imageId": first_id,
+                                "layerName": layer_name,
+                                "fitMode": req.fit_mode,
+                                "bounds": req.capture_bounds,
+                            }),
+                            30,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            placed_ok = true;
+                            status_text = if errors.is_empty() {
+                                format!("已生成并回贴 PS ({:.1}s)", elapsed as f64 / 1000.0)
+                            } else {
+                                format!("已生成并回贴 PS（部分失败 · {:.1}s）", elapsed as f64 / 1000.0)
+                            };
+                        }
+                        Err(e) => {
+                            logger::error(
+                                "自动回贴 PS 失败",
+                                Some(&format!(
+                                    "task={} · image={} · fit={} · {}",
+                                    tid, first_id, req.fit_mode, e
+                                )),
+                            );
+                            status_text = format!("已生成（自动回贴失败：{}）", e);
+                        }
+                    }
+                }
+            }
+
+            let mut guard = shared.tasks.lock().await;
+            if let Some(t) = guard.iter_mut().find(|x| x.id == tid) {
+                t.status = TaskStatus::Succeeded;
+                t.status_text = status_text;
+                t.results = results;
+                t.placed = placed_ok;
+                t.duration_ms = Some(elapsed);
+                t.error = if errors.is_empty() {
+                    None
+                } else {
+                    Some(errors.join("\n"))
+                };
+                updated_task = Some(t.clone());
+            }
+            let _ = shared.storage.save_history(&guard);
+
+            if settings.save_ai_images && !settings.backup_dir.trim().is_empty() {
+                if let Some(ref final_task) = updated_task {
+                    if !settings.keep_placed_only {
+                        for img in &final_task.results {
+                            if let Err(e) = shared.storage.backup_generated_image(
+                                &settings.backup_dir,
+                                final_task,
+                                &img.id,
+                                settings.keep_latest_only,
+                            ) {
+                                logger::warn(
+                                    "生成图写入备份目录失败",
+                                    Some(&format!("task={} · image={} · {}", final_task.id, img.id, e)),
+                                );
+                            }
+                        }
+                    } else if placed_ok {
+                        if let Some(ref first_id) = auto_place_image_id {
+                            if let Err(e) = shared.storage.backup_generated_image(
+                                &settings.backup_dir,
+                                final_task,
+                                first_id,
+                                settings.keep_latest_only,
+                            ) {
+                                logger::warn(
+                                    "回贴图写入备份目录失败",
+                                    Some(&format!("task={} · image={} · {}", final_task.id, first_id, e)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref final_task) = updated_task {
+            let detail = format!(
+                "task={} · 状态={} · 结果={}张 · 已回贴={} · 耗时={:.1}s · {}",
+                final_task.id,
+                final_task.status_text,
+                final_task.results.len(),
+                final_task.placed,
+                elapsed as f64 / 1000.0,
+                final_task.error.as_deref().unwrap_or("无错误")
+            );
+            if final_task.error.is_some() {
+                logger::warn("生成结束（含失败明细）", Some(&detail));
+            } else {
+                logger::ok("生成结束", Some(&detail));
             }
         }
 
@@ -390,15 +1162,66 @@ async fn focus_photoshop() -> Result<bool, String> {
     Ok(win32_dock::focus_photoshop())
 }
 
+/// 上游生图模型普遍要求输入图片短边 >= 240px。选区很小时等比放大到 384px（最多 4 倍），
+/// 避免因为「resolution must be at least 240x240」这类错误直接失败。
+fn upscale_if_too_small(bytes: &[u8]) -> Option<Vec<u8>> {
+    const MIN_EDGE: u32 = 384;
+    let img = image::load_from_memory(bytes).ok()?;
+    let short = img.width().min(img.height());
+    if short == 0 || short >= MIN_EDGE {
+        return None;
+    }
+    let scale = (MIN_EDGE as f64 / short as f64).min(4.0);
+    let width = ((img.width() as f64 * scale).round() as u32).max(1);
+    let height = ((img.height() as f64 * scale).round() as u32).max(1);
+    let resized = img.resize_exact(width, height, image::imageops::FilterType::Lanczos3);
+    let mut out = Vec::new();
+    resized
+        .write_to(
+            &mut std::io::Cursor::new(&mut out),
+            image::ImageFormat::Png,
+        )
+        .ok()?;
+    Some(out)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let storage = AppStorage::new().expect("Failed to initialize local storage");
     let settings = storage.load_settings();
+    storage.set_backup_dir(&settings.backup_dir);
+    logger::set_dir(storage.data_root().join("logs"));
+    let startup_log_detail = format!(
+        "版本 {} · 软件数据目录 {} · 图片保存目录 {} · 桥接端口 {} · 上传上限 {}MB",
+        env!("CARGO_PKG_VERSION"),
+        storage.data_root().display(),
+        settings.backup_dir,
+        settings.bridge_port,
+        settings.capture_upload_limit_mb
+    );
     let presets = storage.load_presets();
+    let prompt_history = storage.load_prompt_history();
     let history = storage.load_history();
+    // 图片缓存统一放在备份目录：先把旧版 C 盘 AppData\images 的大文件迁移过去
+    storage.migrate_legacy_images(&history, &settings.backup_dir);
+    // 启动时清理 .cache 与旧缓存中已无历史记录引用的残留图片
+    let mut referenced: HashSet<String> = HashSet::new();
+    for task in &history {
+        if let Some(ref cid) = task.capture_id {
+            referenced.insert(cid.clone());
+        }
+        for img in &task.results {
+            referenced.insert(img.id.clone());
+        }
+    }
+    storage.prune_images_except(&referenced);
     let port = settings.bridge_port;
 
-    let bridge = PsBridgeHub::new(port, storage.clone());
+    let bridge = PsBridgeHub::new(
+        port,
+        storage.clone(),
+        capture_upload_limit_bytes(&settings),
+    );
     let http = Client::builder()
         .timeout(Duration::from_secs(180))
         .build()
@@ -410,6 +1233,7 @@ pub fn run() {
         http,
         settings: RwLock::new(settings),
         presets: RwLock::new(presets),
+        prompt_history: Mutex::new(prompt_history),
         tasks: Mutex::new(history),
         running_handles: Mutex::new(HashMap::new()),
         ps_window_found: RwLock::new(false),
@@ -418,8 +1242,14 @@ pub fn run() {
     let shared_for_setup = shared.clone();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(shared)
         .setup(move |app| {
+            logger::attach_app(app.handle().clone());
+            logger::info("软件启动", Some(&startup_log_detail));
+            if let Some(log_file) = logger::current_file() {
+                logger::info("日志文件位置", Some(&log_file.to_string_lossy()));
+            }
             // Start localhost bridge HTTP server
             tauri::async_runtime::spawn(async move {
                 bridge.spawn_server().await.ok();
@@ -468,12 +1298,27 @@ pub fn run() {
             save_settings,
             get_presets,
             save_presets,
+            get_prompt_history,
+            clear_prompt_history,
+            get_app_data_info,
+            change_data_dir,
+            open_data_dir,
+            open_logs_dir,
             get_tasks,
             clear_history,
+            delete_task,
+            open_backup_dir,
+            open_task_folder,
             get_bridge_status,
+            reset_bridge_connection,
+            get_bridge_plugin_status,
+            install_bridge_plugin,
+            resolve_uxp_dir,
             capture_from_ps,
+            get_capture_preview,
             place_image_to_ps,
             fetch_provider_models,
+            polish_prompt,
             submit_generation,
             cancel_task,
             snap_to_photoshop,
