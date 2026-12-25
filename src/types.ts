@@ -10,6 +10,9 @@ export interface ProviderProfile {
   defaultModel: string;
   imageModels: string[];
   allModels: string[];
+  polishModel: string;
+  supportsImage: boolean;
+  supportsText: boolean;
 }
 
 export type DockMode = "smart-ps-top" | "always-on-top" | "normal";
@@ -17,13 +20,22 @@ export type DockMode = "smart-ps-top" | "always-on-top" | "normal";
 export interface AppSettings {
   profiles: ProviderProfile[];
   activeProfileId: string;
+  activePolishProfileId: string;
   dockMode: DockMode;
   autoSnapPs: boolean;
   autoPlaceAfterGen: boolean;
   returnFocusToPs: boolean;
   captureMaxEdge: number;
+  captureUploadLimitMb: number;
+  customUxpDir: string;
   defaultFitMode: "selection" | "canvas" | "center";
   bridgePort: number;
+  backupDir: string;
+  backupOriginal: boolean;
+  saveAiImages: boolean;
+  keepPlacedOnly: boolean;
+  keepLatestOnly: boolean;
+  builtinSeedVersion: number;
 }
 
 export interface SelectionBounds {
@@ -54,6 +66,22 @@ export interface BridgeStatus {
   psWindowFound: boolean;
 }
 
+export interface BridgePluginStatus {
+  installed: boolean;
+  needsUpdate: boolean;
+  version: string;
+  installedVersion: string;
+  installedPaths: string[];
+  targets: string[];
+  psRunning: boolean;
+}
+
+export interface AppDataInfo {
+  dataDir: string;
+  defaultDir: string;
+  isDefault: boolean;
+}
+
 export interface CapturedImage {
   id: string;
   width: number;
@@ -74,6 +102,11 @@ export interface ReferenceImageItem {
   previewUrl: string;
 }
 
+export interface GenerationSlot {
+  profileId: string;
+  model: string;
+}
+
 export interface GenerateRequest {
   profileId: string;
   model: string;
@@ -85,6 +118,8 @@ export interface GenerateRequest {
   captureId?: string | null;
   captureBounds?: SelectionBounds | null;
   referenceImages: Array<{ name: string; mime: string; base64: string }>;
+  sourceName?: string | null;
+  slots?: GenerationSlot[];
   autoPlace: boolean;
   fitMode: string;
 }
@@ -96,6 +131,8 @@ export interface GeneratedImage {
   width: number;
   height: number;
   previewDataUrl: string;
+  model?: string;
+  providerName?: string;
 }
 
 export interface GenerationTask {
@@ -110,6 +147,7 @@ export interface GenerationTask {
   results: GeneratedImage[];
   captureId?: string | null;
   captureBounds?: SelectionBounds | null;
+  sourceName?: string | null;
   fitMode: string;
   placed: boolean;
   durationMs?: number | null;
@@ -121,8 +159,25 @@ export interface PromptPreset {
   prompt: string;
 }
 
+export interface PromptHistoryItem {
+  id: string;
+  prompt: string;
+  createdAt: string;
+  model?: string;
+}
+
 export interface FetchModelsResult {
   imageModels: string[];
   allModels: string[];
   total: number;
+}
+
+export type LogLevel = "info" | "ok" | "warn" | "error";
+
+export interface LogEntry {
+  id: string;
+  time: string;
+  level: LogLevel;
+  text: string;
+  detail?: string;
 }
