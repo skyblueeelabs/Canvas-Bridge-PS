@@ -22,7 +22,12 @@ fn normalize_base(url: &str) -> String {
 fn openai_v1_url(base_url: &str, suffix: &str) -> String {
     let base = normalize_base(base_url);
     let clean_suffix = suffix.trim_start_matches('/');
-    if base.ends_with("/v1") {
+    // 兼容已经带版本段的基址：/v1、火山方舟 /v3、智谱 /v4 等
+    let last_seg = base.rsplit('/').next().unwrap_or("");
+    let versioned = last_seg.len() >= 2
+        && last_seg.starts_with('v')
+        && last_seg[1..].chars().all(|c| c.is_ascii_digit());
+    if base.ends_with("/v1") || versioned {
         format!("{}/{}", base, clean_suffix)
     } else {
         format!("{}/v1/{}", base, clean_suffix)
@@ -176,11 +181,17 @@ pub async fn generate_images(
     req: &GenerateRequest,
     input_images: Vec<(String, String, Vec<u8>)>, // (filename, mime, bytes)
 ) -> Result<Vec<DecodedImage>> {
+    let input_images = input_images.as_slice();
     if profile.base_url.trim().is_empty() {
-        return Err(anyhow!("请先在渠道设置中填写 Base URL"));
+        return Err(anyhow!("请先在供应商设置中填写 Base URL"));
     }
     if profile.api_key.trim().is_empty() {
-        return Err(anyhow!("请先在渠道设置中填写 API Key"));
+        return Err(anyhow!("请先在供应商设置中填写 API Key"));
+    }
+    if !profile.supports_image {
+        return Err(anyhow!(
+            "当前供应商未开启「支持图像」能力，请先在「供应商」中勾选"
+        ));
     }
     let model = if !req.model.trim().is_empty() {
         req.model.trim().to_string()
@@ -191,14 +202,41 @@ pub async fn generate_images(
         return Err(anyhow!("请先选择一个生图模型"));
     }
 
-    match profile.protocol {
-        ProviderProtocol::OpenAiCompat => {
-            generate_openai_compat(client, profile, &model, req, input_images).await
-        }
-        ProviderProtocol::Gemini => {
-            generate_gemini(client, profile, &model, req, input_images).await
+    // 上游偶发繁忙（429 / 5xx 尤其 509 resource_busy）自动重试一次
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..2u32 {
+        let result = match profile.protocol.clone() {
+            ProviderProtocol::OpenAiCompat => {
+                generate_openai_compat(client, profile, &model, req, input_images).await
+            }
+            ProviderProtocol::Gemini => {
+                generate_gemini(client, profile, &model, req, input_images).await
+            }
+        };
+        match result {
+            Ok(images) => return Ok(images),
+            Err(e) => {
+                let msg = e.to_string();
+                let transient = ["HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504", "HTTP 509"]
+                    .iter()
+                    .any(|k| msg.contains(k));
+                if attempt == 0 && transient {
+                    crate::logger::warn(
+                        "生图请求暂时失败，1.5s 后自动重试一次",
+                        Some(&format!(
+                            "provider={} · model={} · {}",
+                            profile.name, model, e
+                        )),
+                    );
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    continue;
+                }
+                return Err(e);
+            }
         }
     }
+    Err(last_err.unwrap_or_else(|| anyhow!("生成失败")))
 }
 
 fn compute_size_for_aspect(aspect: &str, tier: &str) -> Option<String> {
@@ -223,12 +261,69 @@ fn compute_size_for_aspect(aspect: &str, tier: &str) -> Option<String> {
     Some(format!("{}x{}", w, h))
 }
 
+/// 上游返回的错误，保留 HTTP 状态码，便于判断是否值得换一种编码方式重试
+struct ApiFailure {
+    status: Option<u16>,
+    detail: String,
+}
+
+impl ApiFailure {
+    fn new(status: Option<u16>, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            detail: detail.into(),
+        }
+    }
+
+    /// 端点不存在 / 不支持该提交格式（如部分中转不接受 multipart 图生图）
+    fn is_encoding_mismatch(&self) -> bool {
+        matches!(
+            self.status,
+            Some(400) | Some(404) | Some(405) | Some(415) | Some(422) | Some(501)
+        )
+    }
+}
+
+fn to_data_url(mime: &str, bytes: &[u8]) -> String {
+    format!(
+        "data:{};base64,{}",
+        mime,
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+async fn parse_api_response(
+    resp: Result<reqwest::Response, reqwest::Error>,
+    label: &str,
+) -> Result<Value, ApiFailure> {
+    let resp = resp.map_err(|e| ApiFailure::new(None, format!("{}请求失败: {}", label, e)))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(ApiFailure::new(
+            Some(status.as_u16()),
+            format!(
+                "{}失败 (HTTP {}): {}",
+                label,
+                status.as_u16(),
+                extract_error_message(&text)
+            ),
+        ));
+    }
+    serde_json::from_str(&text).map_err(|_| {
+        ApiFailure::new(
+            Some(status.as_u16()),
+            format!("{}返回非 JSON: {}", label, truncate(&text, 220)),
+        )
+    })
+}
+
 async fn generate_openai_compat(
     client: &Client,
     profile: &ProviderProfile,
     model: &str,
     req: &GenerateRequest,
-    input_images: Vec<(String, String, Vec<u8>)>,
+    input_images: &[(String, String, Vec<u8>)],
 ) -> Result<Vec<DecodedImage>> {
     let count = req.count.clamp(1, 4);
     let explicit_size = if !req.size.trim().is_empty() && req.size != "auto" {
@@ -238,81 +333,36 @@ async fn generate_openai_compat(
     } else {
         None
     };
+    let size = explicit_size.as_deref();
 
-    let response_json: Value = if !input_images.is_empty() {
-        // Image-to-Image / Edit via standard OpenAI multipart /v1/images/edits
-        let url = openai_v1_url(&profile.base_url, "images/edits");
-        let mut form = Form::new()
-            .text("model", model.to_string())
-            .text("prompt", req.prompt.clone())
-            .text("n", count.to_string());
-
-        if let Some(ref sz) = explicit_size {
-            form = form.text("size", sz.clone());
-        }
-        let field_name = if input_images.len() > 1 { "image[]" } else { "image" };
-        for (fname, mime, bytes) in input_images {
-            let part = Part::bytes(bytes)
-                .file_name(fname)
-                .mime_str(&mime)
-                .unwrap_or_else(|_| Part::bytes(vec![]));
-            form = form.part(field_name.to_string(), part);
-        }
-
-        let resp = client
-            .post(&url)
-            .bearer_auth(profile.api_key.trim())
-            .multipart(form)
-            .send()
-            .await
-            .with_context(|| format!("调用图生图接口失败: {}", url))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(anyhow!(
-                "生图失败 (HTTP {}): {}",
-                status.as_u16(),
-                extract_error_message(&text)
-            ));
-        }
-        serde_json::from_str(&text)
-            .with_context(|| format!("接口返回非 JSON: {}", truncate(&text, 220)))?
-    } else {
+    let response_json: Value = if input_images.is_empty() {
         // Text-to-Image via standard OpenAI JSON /v1/images/generations
-        let url = openai_v1_url(&profile.base_url, "images/generations");
-        let mut payload = json!({
-            "model": model,
-            "prompt": req.prompt,
-            "n": count,
-        });
-        if let Some(obj) = payload.as_object_mut() {
-            if let Some(ref sz) = explicit_size {
-                // Only send size, never combine size + aspect_ratio
-                obj.insert("size".to_string(), Value::String(sz.clone()));
-            }
-            if !model.to_ascii_lowercase().starts_with("gpt-image") {
-                obj.insert("response_format".to_string(), Value::String("b64_json".to_string()));
-            }
-        }
-
-        let resp = client
-            .post(&url)
-            .bearer_auth(profile.api_key.trim())
-            .json(&payload)
-            .send()
+        generate_openai_text2image(client, profile, model, req, count, size)
             .await
-            .with_context(|| format!("调用文生图接口失败: {}", url))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(anyhow!(
-                "生图失败 (HTTP {}): {}",
-                status.as_u16(),
-                extract_error_message(&text)
-            ));
+            .map_err(|e| anyhow!(e.detail))?
+    } else {
+        // Image-to-Image via /v1/images/edits
+        let url = openai_v1_url(&profile.base_url, "images/edits");
+        match edit_openai_multipart(client, &url, profile, model, req, input_images, count, size).await
+        {
+            Ok(v) => v,
+            Err(first) if first.is_encoding_mismatch() => {
+                // 部分中转（如蚂蚁 MaaS）无法转换 multipart，改为 JSON + data URL 提交
+                match edit_openai_json(client, &url, profile, model, req, input_images, count, size)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(second) => {
+                        return Err(anyhow!(
+                            "图生图失败\n· multipart 提交: {}\n· JSON 提交: {}",
+                            first.detail,
+                            second.detail
+                        ))
+                    }
+                }
+            }
+            Err(first) => return Err(anyhow!(first.detail)),
         }
-        serde_json::from_str(&text)
-            .with_context(|| format!("接口返回非 JSON: {}", truncate(&text, 220)))?
     };
 
     let mut out = Vec::new();
@@ -337,12 +387,120 @@ async fn generate_openai_compat(
     Ok(out)
 }
 
+async fn generate_openai_text2image(
+    client: &Client,
+    profile: &ProviderProfile,
+    model: &str,
+    req: &GenerateRequest,
+    count: u8,
+    size: Option<&str>,
+) -> Result<Value, ApiFailure> {
+    let url = openai_v1_url(&profile.base_url, "images/generations");
+    let mut payload = json!({
+        "model": model,
+        "prompt": req.prompt,
+        "n": count,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(sz) = size {
+            // Only send size, never combine size + aspect_ratio
+            obj.insert("size".to_string(), Value::String(sz.to_string()));
+        }
+        if !model.to_ascii_lowercase().starts_with("gpt-image") {
+            obj.insert("response_format".to_string(), Value::String("b64_json".to_string()));
+        }
+    }
+
+    let resp = client
+        .post(&url)
+        .bearer_auth(profile.api_key.trim())
+        .json(&payload)
+        .send()
+        .await;
+    parse_api_response(resp, "文生图接口").await
+}
+
+async fn edit_openai_multipart(
+    client: &Client,
+    url: &str,
+    profile: &ProviderProfile,
+    model: &str,
+    req: &GenerateRequest,
+    input_images: &[(String, String, Vec<u8>)],
+    count: u8,
+    size: Option<&str>,
+) -> Result<Value, ApiFailure> {
+    let mut form = Form::new()
+        .text("model", model.to_string())
+        .text("prompt", req.prompt.clone())
+        .text("n", count.to_string());
+    if let Some(sz) = size {
+        form = form.text("size", sz.to_string());
+    }
+    let field_name = if input_images.len() > 1 { "image[]" } else { "image" };
+    for (fname, mime, bytes) in input_images {
+        let part = Part::bytes(bytes.clone())
+            .file_name(fname.clone())
+            .mime_str(mime)
+            .unwrap_or_else(|_| Part::bytes(Vec::new()));
+        form = form.part(field_name.to_string(), part);
+    }
+
+    let resp = client
+        .post(url)
+        .bearer_auth(profile.api_key.trim())
+        .multipart(form)
+        .send()
+        .await;
+    parse_api_response(resp, "图生图接口(multipart)").await
+}
+
+async fn edit_openai_json(
+    client: &Client,
+    url: &str,
+    profile: &ProviderProfile,
+    model: &str,
+    req: &GenerateRequest,
+    input_images: &[(String, String, Vec<u8>)],
+    count: u8,
+    size: Option<&str>,
+) -> Result<Value, ApiFailure> {
+    let images: Vec<String> = input_images
+        .iter()
+        .map(|(_, mime, bytes)| to_data_url(mime, bytes))
+        .collect();
+    let mut payload = json!({
+        "model": model,
+        "prompt": req.prompt,
+        "n": count,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(sz) = size {
+            obj.insert("size".to_string(), Value::String(sz.to_string()));
+        }
+        let image_value = if images.len() == 1 {
+            Value::String(images[0].clone())
+        } else {
+            Value::Array(images.iter().cloned().map(Value::String).collect())
+        };
+        obj.insert("image".to_string(), image_value);
+    }
+
+    let resp = client
+        .post(url)
+        .bearer_auth(profile.api_key.trim())
+        .json(&payload)
+        .send()
+        .await;
+    parse_api_response(resp, "图生图接口(JSON)").await
+}
+
 async fn generate_gemini(
     client: &Client,
     profile: &ProviderProfile,
     model: &str,
     req: &GenerateRequest,
-    input_images: Vec<(String, String, Vec<u8>)>,
+    input_images: &[(String, String, Vec<u8>)],
 ) -> Result<Vec<DecodedImage>> {
     let base = normalize_base(&profile.base_url);
     let prefix = if base.ends_with("/v1beta") {
@@ -400,7 +558,7 @@ async fn generate_gemini(
     let url = format!("{}/models/{}:generateContent", prefix, clean_model);
     let mut parts: Vec<Value> = vec![json!({ "text": req.prompt })];
     for (_, mime, bytes) in input_images {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
         parts.push(json!({
             "inlineData": {
                 "mimeType": mime,
@@ -474,6 +632,251 @@ async fn generate_gemini(
     Ok(out)
 }
 
+/// 从模型列表中挑一个适合做提示词润饰的对话模型
+fn pick_chat_model_from_list(all_models: &[String]) -> Option<String> {
+    let excluded = [
+        "embedding", "whisper", "tts", "audio", "asr", "moderation", "transcribe", "realtime",
+        "video", "sora", "veo", "kling", "rerank", "i2v", "t2v", "r2v", "v2v", "happywan",
+        "happyhorse", "videoedit", "decision", "lingdt", "agentar",
+        "image", "imagen", "dall-e", "dalle", "flux", "seedream", "seededit", "sdxl", "sd3",
+        "stable-diffusion", "wan", "kolors", "ideogram", "midjourney", "recraft", "hidream",
+        "kontext", "bagel", "banana", "cogview", "hunyuan",
+    ];
+    let candidates: Vec<&String> = all_models
+        .iter()
+        .filter(|m| {
+            let lower = m.to_ascii_lowercase();
+            !excluded.iter().any(|k| lower.contains(k))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let preferred = [
+        "deepseek", "glm", "kimi", "gpt-4", "gpt-5", "qwen3", "qwen4", "minimax-m", "flash",
+        "plus", "pro",
+    ];
+    for p in preferred {
+        if let Some(m) = candidates.iter().find(|m| m.to_ascii_lowercase().contains(p)) {
+            return Some((*m).clone());
+        }
+    }
+    candidates.first().map(|m| (*m).to_string())
+}
+
+fn pick_chat_model(profile: &ProviderProfile) -> Option<String> {
+    if let Some(m) = pick_chat_model_from_list(&profile.all_models) {
+        return Some(m);
+    }
+    // 官方预设尚未拉取模型列表时的兜底
+    if profile.api_key.trim().is_empty() || profile.base_url.trim().is_empty() {
+        return None;
+    }
+    match (&profile.protocol, profile.preset_tag.as_str()) {
+        (ProviderProtocol::OpenAiCompat, "openai") => Some("gpt-4o-mini".to_string()),
+        (ProviderProtocol::Gemini, "gemini") => Some("gemini-2.0-flash".to_string()),
+        _ => None,
+    }
+}
+
+fn content_text(v: Option<&Value>) -> Option<String> {
+    let v = v?;
+    if let Some(s) = v.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(arr) = v.as_array() {
+        let mut parts: Vec<String> = Vec::new();
+        for p in arr {
+            if let Some(s) = p.get("text").and_then(|t| t.as_str()) {
+                parts.push(s.to_string());
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join(""));
+        }
+    }
+    None
+}
+
+fn extract_chat_text(v: &Value) -> Option<String> {
+    let choices = v
+        .get("choices")
+        .or_else(|| v.get("output").and_then(|o| o.get("choices")));
+    for choice in choices?.as_array()? {
+        if let Some(msg) = choice.get("message") {
+            if let Some(s) = content_text(msg.get("content")) {
+                if !s.trim().is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+        if let Some(s) = choice.get("text").and_then(|t| t.as_str()) {
+            if !s.trim().is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_gemini_text(v: &Value) -> Option<String> {
+    for cand in v.get("candidates")?.as_array()? {
+        if let Some(parts) = cand
+            .get("content")
+            .and_then(|c| c.get("parts"))
+            .and_then(|p| p.as_array())
+        {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
+                    out.push_str(t);
+                }
+            }
+            if !out.trim().is_empty() {
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
+fn cleanup_polished(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.starts_with("```") {
+        s = s
+            .trim_start_matches("```")
+            .trim_start_matches(|c: char| c.is_ascii_alphanumeric())
+            .trim();
+        s = s.trim_end_matches("```").trim();
+    }
+    let s = s.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | '“' | '”' | '「' | '」' | '《' | '》'
+        )
+    });
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub async fn polish_prompt(
+    client: &Client,
+    profile: &ProviderProfile,
+    prompt: &str,
+    target_model: &str,
+    polish_model: &str,
+    is_edit: bool,
+) -> Result<String> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("请先输入提示词"));
+    }
+    if profile.base_url.trim().is_empty() {
+        return Err(anyhow!("请先在供应商设置中填写 Base URL"));
+    }
+    if profile.api_key.trim().is_empty() {
+        return Err(anyhow!("请先在供应商设置中填写 API Key"));
+    }
+    if !profile.supports_text {
+        return Err(anyhow!(
+            "当前供应商未开启「支持文本」能力，请先在「供应商」中勾选"
+        ));
+    }
+    let chat_model = if polish_model.trim().is_empty() {
+        pick_chat_model(profile).ok_or_else(|| {
+            anyhow!("当前供应商未指定 AI 润饰模型，请先在提示词输入框左下角选择")
+        })?
+    } else {
+        polish_model.trim().to_string()
+    };
+    let mode_desc = if is_edit { "图生图 / 局部修改" } else { "文生图" };
+    let target = if target_model.trim().is_empty() {
+        "当前生图模型"
+    } else {
+        target_model.trim()
+    };
+    let system = format!(
+        "你是资深 AI 绘画提示词编辑。用户会给你一段画面描述或修改指令，请在不改变原意的前提下，润色成适合「{}」{}的高质量提示词。要求：1) 保留用户指定的核心主体与修改内容，不添加与原文冲突的元素；2) 适当补充材质、光影、构图视角、细节与画质描述；3) 只输出润色后的提示词文本，不要解释、不要引号、不要分点；4) 控制在 120 字以内，语言与用户输入保持一致。",
+        target, mode_desc
+    );
+
+    let raw = match profile.protocol.clone() {
+        ProviderProtocol::OpenAiCompat => {
+            let url = openai_v1_url(&profile.base_url, "chat/completions");
+            let body = json!({
+                "model": chat_model,
+                "messages": [
+                    { "role": "system", "content": system },
+                    { "role": "user", "content": trimmed }
+                ],
+                "stream": false
+            });
+            let resp = client
+                .post(&url)
+                .bearer_auth(profile.api_key.trim())
+                .json(&body)
+                .send()
+                .await
+                .with_context(|| format!("请求 AI 润饰接口失败: {}", url))?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(anyhow!(
+                    "AI 润饰失败 (HTTP {}): {}",
+                    status.as_u16(),
+                    extract_error_message(&text)
+                ));
+            }
+            let v: Value = serde_json::from_str(&text)
+                .with_context(|| format!("AI 润饰接口返回非 JSON: {}", truncate(&text, 200)))?;
+            extract_chat_text(&v)
+                .ok_or_else(|| anyhow!("AI 润饰接口未返回有效文本: {}", truncate(&text, 200)))?
+        }
+        ProviderProtocol::Gemini => {
+            let base = normalize_base(&profile.base_url);
+            let prefix = if base.ends_with("/v1beta") {
+                base
+            } else {
+                format!("{}/v1beta", base)
+            };
+            let url = format!(
+                "{}/models/{}:generateContent",
+                prefix,
+                chat_model.trim_start_matches("models/")
+            );
+            let body = json!({
+                "contents": [{ "role": "user", "parts": [{ "text": format!("{}\n\n待润色描述：{}", system, trimmed) }] }]
+            });
+            let resp = client
+                .post(&url)
+                .header("x-goog-api-key", profile.api_key.trim())
+                .bearer_auth(profile.api_key.trim())
+                .json(&body)
+                .send()
+                .await
+                .with_context(|| format!("请求 Gemini 润饰接口失败: {}", url))?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(anyhow!(
+                    "AI 润饰失败 (HTTP {}): {}",
+                    status.as_u16(),
+                    extract_error_message(&text)
+                ));
+            }
+            let v: Value = serde_json::from_str(&text)
+                .with_context(|| format!("AI 润饰接口返回非 JSON: {}", truncate(&text, 200)))?;
+            extract_gemini_text(&v)
+                .ok_or_else(|| anyhow!("AI 润饰接口未返回有效文本: {}", truncate(&text, 200)))?
+        }
+    };
+
+    let cleaned = cleanup_polished(&raw);
+    if cleaned.is_empty() {
+        return Err(anyhow!("AI 润饰返回为空"));
+    }
+    Ok(cleaned)
+}
+
 fn decode_base64_image(s: &str) -> Result<Vec<u8>> {
     let trimmed = s.trim();
     let payload = match trimmed.find("base64,") {
@@ -542,6 +945,14 @@ mod tests {
             openai_v1_url("https://relay.example.com/", "images/generations"),
             "https://relay.example.com/v1/images/generations"
         );
+        assert_eq!(
+            openai_v1_url("https://ark.cn-beijing.volces.com/api/v3", "images/generations"),
+            "https://ark.cn-beijing.volces.com/api/v3/images/generations"
+        );
+        assert_eq!(
+            openai_v1_url("https://open.bigmodel.cn/api/paas/v4", "chat/completions"),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
     }
 
     #[test]
@@ -564,5 +975,33 @@ mod tests {
         assert_eq!(parts[0] % 64, 0);
         assert_eq!(parts[1] % 64, 0);
         assert!(parts[0] > parts[1]);
+    }
+
+    #[test]
+    fn test_pick_chat_model_prefers_chat_model() {
+        let list: Vec<String> = [
+            "wan2.6-t2i",
+            "qwen-image-2.0",
+            "MiniMax-M2.5",
+            "deepseek-flash",
+            "text-embedding-v4",
+            "minimax-h3-image",
+            "happywan",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(pick_chat_model_from_list(&list).as_deref(), Some("deepseek-flash"));
+        assert!(pick_chat_model_from_list(&["qwen-image-2.0".to_string()]).is_none());
+    }
+
+    #[test]
+    fn test_extract_chat_text_and_cleanup() {
+        let v: Value = serde_json::from_str(
+            r#"{"choices":[{"message":{"role":"assistant","content":"「黑色指甲，其他细节保持不变。」"}}]}"#,
+        )
+        .unwrap();
+        let s = extract_chat_text(&v).unwrap();
+        assert_eq!(cleanup_polished(&s), "黑色指甲，其他细节保持不变。");
     }
 }
