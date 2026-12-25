@@ -36,6 +36,31 @@
     if (logText) logText.textContent = msg;
   }
 
+  function withTimeout(promise, ms, label) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error(`${label}超时`));
+      }, ms);
+      Promise.resolve(promise).then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
+  }
+
   function toPx(val) {
     if (typeof val === "number") return Math.round(val);
     if (val && typeof val._value === "number") return Math.round(val._value);
@@ -169,15 +194,50 @@
       docTitle: snap.title
     });
 
-    const up = await fetch(`${BRIDGE_BASE}/bridge/upload-capture?${qs.toString()}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/octet-stream" },
-      body: pixelBytes
-    });
-    if (!up.ok) {
-      throw new Error(`上传捕获像素失败 (HTTP ${up.status})`);
+    const uploadUrl = `${BRIDGE_BASE}/bridge/upload-capture?${qs.toString()}`;
+    let meta = null;
+    let lastError = null;
+    for (let attempt = 0; attempt < 3 && !meta; attempt++) {
+      try {
+        const up = await withTimeout(
+          fetch(uploadUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/octet-stream" },
+            body: pixelBytes
+          }),
+          30000,
+          "上传捕获像素"
+        );
+        if (up.ok) {
+          meta = await up.json();
+          break;
+        }
+        if (up.status === 413) {
+          throw new Error("整图像素超过上传上限（HTTP 413），请在桌面端「设置 → 整图上传体积上限」中调高");
+        }
+        let detail = "";
+        try {
+          const errBody = await up.json();
+          detail = errBody && errBody.error ? `：${errBody.error}` : "";
+        } catch (_) {}
+        lastError = new Error(`上传捕获像素失败 (HTTP ${up.status})${detail}`);
+        if (up.status >= 400 && up.status < 500 && up.status !== 408 && up.status !== 429) {
+          break;
+        }
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        lastError = err instanceof Error ? err : new Error(msg);
+        if (msg.includes("HTTP 413")) {
+          break;
+        }
+      }
+      if (attempt < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 700 * (attempt + 1)));
+      }
     }
-    const meta = await up.json();
+    if (!meta) {
+      throw lastError || new Error("上传捕获像素失败");
+    }
     setLog(`已捕获 ${useSelection ? "选区" : "整图"} ${outW}×${outH}`);
     return meta;
   }
@@ -278,27 +338,35 @@
   }
 
   async function replyCommand(id, ok, data, error) {
-    await fetch(`${BRIDGE_BASE}/bridge/reply`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        id,
-        ok,
-        data: ok ? data : null,
-        error: ok ? null : String(error || "Unknown error")
-      })
-    });
+    await withTimeout(
+      fetch(`${BRIDGE_BASE}/bridge/reply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id,
+          ok,
+          data: ok ? data : null,
+          error: ok ? null : String(error || "Unknown error")
+        })
+      }),
+      10000,
+      "回传结果"
+    );
   }
 
   async function pollLoop(gen) {
     while (running && gen === pollGeneration) {
       try {
         const snap = getDocSnapshot();
-        const res = await fetch(`${BRIDGE_BASE}/bridge/poll`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ doc: snap })
-        });
+        const res = await withTimeout(
+          fetch(`${BRIDGE_BASE}/bridge/poll`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ doc: snap })
+          }),
+          28000,
+          "桥接轮询"
+        );
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         setStatus("ok", "已连接桌面端");
         const msg = await res.json();

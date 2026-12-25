@@ -1,11 +1,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -17,6 +18,7 @@ use tokio::sync::{oneshot, Mutex, Notify};
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
+use crate::logger;
 use crate::models::{BridgeStatus, CapturedImage, PsDocSnapshot, SelectionBounds};
 use crate::storage::AppStorage;
 
@@ -72,10 +74,11 @@ pub struct PsBridgeHub {
     inner: Arc<Mutex<BridgeInner>>,
     notify: Arc<Notify>,
     storage: AppStorage,
+    max_upload_bytes: Arc<AtomicUsize>,
 }
 
 impl PsBridgeHub {
-    pub fn new(port: u16, storage: AppStorage) -> Self {
+    pub fn new(port: u16, storage: AppStorage, max_upload_bytes: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(BridgeInner {
                 queue: VecDeque::new(),
@@ -86,7 +89,28 @@ impl PsBridgeHub {
             })),
             notify: Arc::new(Notify::new()),
             storage,
+            max_upload_bytes: Arc::new(AtomicUsize::new(max_upload_bytes)),
         }
+    }
+
+    pub fn set_max_upload_bytes(&self, bytes: usize) {
+        self.max_upload_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn max_upload_bytes(&self) -> usize {
+        self.max_upload_bytes.load(Ordering::Relaxed)
+    }
+
+    /// 重置桥接状态：清空挂起/排队中的命令与过期的文档快照，并唤醒轮询端重新连接
+    pub async fn reset(&self) {
+        {
+            let mut guard = self.inner.lock().await;
+            guard.queue.clear();
+            guard.pending.clear();
+            guard.doc = PsDocSnapshot::default();
+            guard.last_seen_ms = None;
+        }
+        self.notify.notify_waiters();
     }
 
     pub async fn status(&self, ps_window_found: bool) -> BridgeStatus {
@@ -140,6 +164,12 @@ impl PsBridgeHub {
             Err(_) => {
                 let mut guard = self.inner.lock().await;
                 guard.pending.remove(&id);
+                // 超时后必须同时摘除队列中的命令，否则 PS 下次轮询会执行一条无人等待的陈旧指令
+                guard.queue.retain(|c| c.id != id);
+                logger::warn(
+                    "等待 Photoshop 响应超时",
+                    Some(&format!("action={} · {}s · 已清理挂起命令", action, timeout_secs)),
+                );
                 Err(anyhow!("等待 Photoshop 响应超时（{}s）", timeout_secs))
             }
         }
@@ -152,7 +182,11 @@ impl PsBridgeHub {
                 .route("/bridge/health", get(health_handler))
                 .route("/bridge/poll", post(poll_handler))
                 .route("/bridge/reply", post(reply_handler))
-                .route("/bridge/upload-capture", post(upload_capture_handler))
+                // 整图原始像素体积较大：关闭 axum 默认 2MB 限制，改由处理器按设置中的上限校验
+                .route(
+                    "/bridge/upload-capture",
+                    post(upload_capture_handler).layer(DefaultBodyLimit::disable()),
+                )
                 .route("/bridge/image/{id}", get(get_image_handler))
                 .layer(CorsLayer::permissive())
                 .with_state(self);
@@ -164,6 +198,7 @@ impl PsBridgeHub {
                 }
                 Err(err) => {
                     eprintln!("[CanvasBridge] Failed to bind {}: {}", addr, err);
+                    logger::error("本机桥接服务启动失败", Some(&format!("{} · {}", addr, err)));
                 }
             }
         })
@@ -227,11 +262,37 @@ async fn upload_capture_handler(
     Query(q): Query<UploadCaptureQuery>,
     body: Bytes,
 ) -> impl IntoResponse {
+    let limit_bytes = hub.max_upload_bytes();
+    if body.len() > limit_bytes {
+        let limit_mb = limit_bytes / (1024 * 1024);
+        let body_mb = body.len() as f64 / (1024.0 * 1024.0);
+        logger::warn(
+            "捕获上传被拒绝：超过上限",
+            Some(&format!(
+                "{}×{} · 原始像素 {:.1}MB · 上限 {}MB",
+                q.width, q.height, body_mb, limit_mb
+            )),
+        );
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": format!(
+                    "整图像素数据过大（{:.1} MB），当前上限 {} MB。可在「设置 → Photoshop 置顶联动与捕获设置」中调高上传上限",
+                    body_mb, limit_mb
+                )
+            })),
+        )
+            .into_response();
+    }
+
     let w = q.width.max(1);
     let h = q.height.max(1);
     let ch = q.channels;
+    let storage = hub.storage.clone();
 
-    let png_result: Result<Vec<u8>> = (|| {
+    // 大图 PNG 编码与落盘放到阻塞线程，避免卡住异步运行时；同时返回轻量结果，
+    // 不再把整张图的 base64 预览经 Photoshop 桥接再回传一遍
+    let saved: Result<String> = match tokio::task::spawn_blocking(move || -> Result<String> {
         let mut png_buf = Vec::new();
         let mut cursor = Cursor::new(&mut png_buf);
         if ch == 4 {
@@ -263,30 +324,32 @@ async fn upload_capture_handler(
         } else {
             return Err(anyhow!("暂不支持通道数: {}", ch));
         }
-        Ok(png_buf)
-    })();
+        let png_bytes = cursor.into_inner();
+        let capture_id = format!("cap_{}", Uuid::new_v4().simple());
+        storage.save_png(&capture_id, &png_bytes)?;
+        Ok(capture_id)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => Err(anyhow!("捕获编码任务异常: {}", e)),
+    };
 
-    let png_bytes = match png_result {
-        Ok(b) => b,
+    let capture_id = match saved {
+        Ok(id) => id,
         Err(e) => {
+            logger::error(
+                "捕获图编码或保存失败",
+                Some(&format!("{}×{} · ch={} · {}", w, h, ch, e)),
+            );
             return (
-                StatusCode::BAD_REQUEST,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": e.to_string() })),
             )
                 .into_response();
         }
     };
 
-    let capture_id = format!("cap_{}", Uuid::new_v4().simple());
-    if let Err(e) = hub.storage.save_png(&capture_id, &png_bytes) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response();
-    }
-
-    let preview_data_url = AppStorage::make_preview_data_url(&png_bytes);
     let captured = CapturedImage {
         id: capture_id,
         width: w,
@@ -303,7 +366,7 @@ async fn upload_capture_handler(
         },
         is_selection: q.is_selection == "1",
         doc_title: q.doc_title.unwrap_or_else(|| "Untitled".to_string()),
-        preview_data_url,
+        preview_data_url: String::new(),
     };
 
     (StatusCode::OK, Json(captured)).into_response()
