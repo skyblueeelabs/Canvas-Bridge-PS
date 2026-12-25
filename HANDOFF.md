@@ -1,56 +1,85 @@
 # Canvas-Bridge-PS · 交接说明
 
-> 给接手本项目的 AI / 工程师：本文概括项目边界、已完成进度、运行/构建命令与下一步优化方向。
+> 给接手本项目的 AI / 工程师：本文概括项目边界、当前完成状态、运行/构建命令与后续方向。
 
 ## 1. 项目定位与版权边界（务必遵守）
-- **定位**：面向 Photoshop（含 Windows 便携版 PS 2026 / 27.1）的极简、独立 **AI 生图 ↔ PS 精准回贴** 伴侣工具。
-- **架构**：**Rust + Tauri 2（WebView2 前端 + Win32 智能置顶吸附）** + **PS 极简无界面 UXP 桥接插件**（本机 `http://127.0.0.1:27182` 长轮询通信）。
-- **功能边界**：只做「选区/整图捕获 + 多参考图 → 多官方/自定义 API 生图 → 对比预览 → 精准回贴 PS 新图层」；**不做**辉光/打光/滤镜/油画/校色等重型工具。
-- **净室版权要求**：100% 独立原创代码，**严禁**从同级目录 `PS-Fix-Image` 中的 GPL-3.0 插件 `PixelRunner` 复制或改写代码、样式或资源。
+- **定位**：面向 Windows Photoshop（含便携版 PS 2026 / 27.x）的极简、独立 **AI 生图 ↔ PS 精准回贴** 伴侣工具。
+- **架构**：**Rust + Tauri 2（WebView2 前端 + Win32 智能置顶吸附）** + **Photoshop UXP 桥接插件**（本机 `http://127.0.0.1:27182` 长轮询通信）。
+- **功能边界**：只做「选区/整图捕获 + 参考图 → 多供应商/多模型生图 → 对比预览 → 精准回贴 PS 新图层」；不做辉光/打光/滤镜/油画/校色等重型工具。
+- **净室版权要求**：100% 独立原创代码，严禁从同级目录 `PS-Fix-Image` 等 GPL 项目复制代码、样式或资源。
 
 ## 2. 目录结构
-- `src-tauri/src/`
-  - `main.rs` / `lib.rs`：Tauri 2 入口、全部命令、异步任务调度、事件推送（`ps:status`、`task:updated`）。
-  - `models.rs`：设置、渠道档案、捕获图像、任务历史等数据结构。
-  - `storage.rs`：本地持久化（`%APPDATA%\CanvasBridgePS\settings.json` / `presets.json` / `history.json` / `images/*.png`）。
-  - `bridge.rs`：本机 `127.0.0.1:27182` Axum HTTP 桥接服务（长轮询 `/bridge/poll`、命令回执 `/bridge/reply`、原始 RGB/RGBA 像素接收并无损编码 PNG `/bridge/upload-capture`、回贴图片分发 `/bridge/image/{id}`）。
-  - `providers.rs`：多站点生图与模型发现引擎（`OpenAiCompat` + `Gemini` 协议适配器，支持非官方地址自动带 `?limit=100` 拉全量模型、过滤视频/音频/向量模型、图生图 multipart `/v1/images/edits` 与文生图 `/v1/images/generations` 且不混发冲突的 `size` + `aspect_ratio`）。
-  - `win32_dock.rs`：Windows Win32 窗口联动（检测 `Photoshop.exe`/`PhotoshopPortable.exe`，支持 `SmartPsTop` 仅在 PS 前台置顶、`AlwaysOnTop`、`Normal`、一键贴边吸附 `snap_to_photoshop` 与焦点归还 `focus_photoshop`）。
-- `src/`
-  - `App.tsx`：三栏主界面（工作台 / 历史 / 渠道设置），支持工作台与设置页一键点选生图模型、`Ctrl+V` 贴参考图、`Ctrl+Enter` 快捷提交。
-  - `components/ModelPicker.tsx`：可搜索全量模型弹窗（生图/全部切换 + 手动输入模型 ID）。
-  - `components/CompareModal.tsx`：原图 ↔ AI 图拖动对比弹窗 + 贴合选区/铺满画布/居中回贴。
-  - `api.ts` / `types.ts` / `styles.css`。
-- `uxp-bridge/`
-  - `manifest.json`（插件 ID `dev.canvasbridge.ps`，`host` 为对象，`manifestVersion: 5`）、`index.html`、`style.css`、`bridge.js`（基于 Adobe 公开 `imaging.getPixels` 与 `batchPlay` `placeEvent`/`transform`）。
-  - `install-bridge.ps1`：安装到 C 盘及 D 盘便携版 External 目录，并以 **UTF-8 无 BOM** 更新 `PS.json`（Adobe C++ 解析器遇到 BOM 会报 Error code 3）。
 
-## 3. 当前已验证状态（2026-12-25）
-- [x] 本机已安装 Rust 工具链（`rustc 1.101.0` / `cargo 1.101.0`，位于 `%USERPROFILE%\.cargo\bin`）与 Node `v24.14.1`。
-- [x] PS 极简桥接插件 `dev.canvasbridge.ps (0.1.0)` 已安装并实测**成功出现在 PS 增效工具菜单且与桌面端建立连接**。
-- [x] 自定义 OpenAI 兼容中转实测拉取到全部 75 个模型；已在工作台和渠道设置加入一键点选模型标签 + 全量搜索弹窗，并排除 `i2v/t2v/r2v/v2v/happywan` 视频模型。
-- [x] `cargo test`（3/3）、`tsc && vite build` 与 `npm run tauri build -- --no-bundle` 零错误零警告通过，Release 可执行文件位于 `src-tauri/target/release/canvas-bridge-ps.exe`。
+### 后端 `src-tauri/src/`
+- `lib.rs`：Tauri 2 入口、全部命令、任务调度与事件（`ps:status`、`task:updated`、`app:log`）。
+- `models.rs`：AppSettings、供应商档案、GenerationSlot、任务历史、提示词历史等数据结构。
+- `storage.rs`：
+  - 软件数据目录解析与兜底写权限检测；
+  - 图片缓存与备份统一存放到图片保存目录（`.cache` + `日期/原图名` 归档），通过 `image_index.json` 映射图片 ID → 文件路径；
+  - 旧版 C 盘 `AppData\images` 自动迁移、历史/预设/提示词持久化。
+- `bridge.rs`：本机 Axum 桥接服务（长轮询、回执、捕获像素上传、图片分发）、重置连接、上传编码放入阻塞线程。
+- `providers.rs`：OpenAI 兼容 / Gemini 生图、模型发现、AI 润饰，含请求重试与诊断日志。
+- `logger.rs`：持久化日志模块（按天写入 `<软件数据目录>\logs\app-YYYY-MM-DD.log`）并通过 `app:log` 实时推送到前端。
+- `plugin_install.rs`：内嵌 UXP 桥接插件的一键安装/手动目录解析、PS.json 合并、旧版本清理。
+- `win32_dock.rs`：Win32 置顶吸附、焦点归还、Photoshop 进程路径探测。
+
+### 前端 `src/`
+- `App.tsx`：主界面与状态（工作台 / 历史 / 供应商 / 设置 / 日志）。
+- `components/ProviderSelect.tsx`：分组供应商下拉与品牌 SVG 图标。
+- `components/ModelPicker.tsx` / `ModelSelect.tsx`：工作台模型下拉与多模型行内模型下拉。
+- `components/CompareModal.tsx` / `MultiCompareModal.tsx`：单图拖动对比（含缩略图切换）与多图总览网格。
+- `components/LogPanel.tsx`：运行日志面板（复制日志、打开日志目录、清空显示）。
+- `api.ts` / `types.ts` / `styles.css`。
+
+### Photoshop 桥接插件 `uxp-bridge/`
+- `manifest.json`（插件 ID `dev.canvasbridge.ps`，最低 `26.0.0`）、`index.html`、`style.css`、`bridge.js`、`icon.png`。
+- `bridge.js` 在构建时由 `plugin_install.rs` 内嵌进主程序；上传重试、请求超时保护、轻量回传。
+- `install-bridge.ps1` 为开发/备用脚本，正式流程使用应用内一键安装。
+
+### 打包配置
+- `src-tauri/tauri.conf.json`：Windows NSIS 当前用户安装（`installMode: currentUser`，不需要管理员权限）。
+- `src-tauri/capabilities/default.json`：窗口与文件夹选择对话框权限。
+
+## 3. 当前状态（2026-12-25）
+
+- [x] 工作台精简布局：供应商/模型下拉、生图/润饰解耦、AI 润饰、主题切换、智能置顶。
+- [x] 多模型按张分配（每张独立供应商与模型）、多图总览与缩略图切换、原图 ↔ AI 拖动对比恢复。
+- [x] 提示词预设、历史提示词（自动记录、去重置顶、最多 50 条）。
+- [x] 历史记录持久化缩略图、删除记录、打开任务备份文件夹、历史/提示词持久化。
+- [x] 图片缓存与备份统一存储到「图片保存目录」，旧 `AppData\images` 自动迁移，删除历史不误删归档。
+- [x] 软件数据目录自动兜底（不可写时切换）、设置页支持更改软件数据目录与图片保存目录。
+- [x] 桥接插件内嵌、一键安装/重装/手动指定目录、支持标准版与常见便携版用户 UXP 目录探测。
+- [x] 桥接稳定性：大图上传重试、请求超时、重置桥接按钮、轻量元数据回传、阻塞线程 PNG 编码。
+- [x] 日志增强：详细工作信息 + 持久化按天文件 + `app:log` 实时推送 + 复制日志 / 打开日志目录。
+- [x] 构建验证：`cargo test` 12/12 通过、`npm run build` 通过、NSIS 当前用户安装包可正常生成。
 
 ## 4. 常用命令
+
 ```powershell
 # 确保 Cargo 在 PATH 中
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 
-# 前端构建 & 类型检查
-npm run build
-
-# Rust 单元测试
-cd src-tauri; cargo test
-
-# 增量构建 Release 单文件 exe（先关闭正在运行的 canvas-bridge-ps.exe）
-npm run tauri build -- --no-bundle
-
-# 重新安装 PS 桥接插件（改了 uxp-bridge/ 时执行，之后重启 PS）
-powershell -ExecutionPolicy Bypass -File .\uxp-bridge\install-bridge.ps1
+npm run build                               # 前端类型检查与构建
+cd src-tauri; cargo test                    # Rust 单元测试
+cd ..; npm run tauri dev                    # 开发调试
+npm run tauri build -- --bundles nsis       # 当前用户 NSIS 安装包
 ```
 
-## 5. 待后续 AI 继续推进的事项
-1. **实测全链路闭环**：在真实 PS 文档中测试「选区捕获 → 自定义中转图生图/文生图 → 自动回贴对齐选区」，如特定中转站对 `/v1/images/edits` multipart 字段或 `size` 参数有差异（例如需要 JSON `image` base64 或 `aspect_ratio`），在 `src-tauri/src/providers.rs` 做精准兼容。
-2. **智能置顶与折叠手感打磨**：实测 Win32 `SmartPsTop` 切换焦点与贴边吸附体验，可增加「一键折叠成边缘小条 / 全局热键呼出」。
-3. **扩展更多官方生图站点**：按 `ProviderProtocol` 插件化扩展更多官方生图 API（如通义万相、豆包即梦、BFL Flux 等），保持界面极简不臃肿。
-4. **注意安全**：本机 API Key 仅存在 `%APPDATA%\CanvasBridgePS\settings.json`，切勿写入仓库或日志。
+输出：
+- 单文件 exe：`src-tauri\target\release\canvas-bridge-ps.exe`
+- 安装包：`src-tauri\target\release\bundle\nsis\Canvas Bridge PS_0.1.0_x64-setup.exe`
+
+## 5. 关键约定与后续方向
+
+### 约定
+- **API Key 当前明文保存在 `settings.json`**，日志中不输出 Key；不要把该文件提交或外传。
+- 图片缓存必须存放在图片保存目录，不要重新在 AppData 写大图。
+- 支持边界：Photoshop 2025（26.0）+ 且保留 UXP 运行时的版本；裁剪掉 UXP 的绿色版无法加载插件。
+- 改动 `uxp-bridge/` 后，用户侧需在设置里「重新安装」桥接插件并重启 Photoshop；版本保持与主程序联动。
+
+### 可继续推进
+1. Adobe 官方 `.ccx` 签名包与上架/私有分发流程（长期最稳）。
+2. 更换「图片保存目录」时自动迁移旧日期目录与 `.cache`。
+3. API Key 使用 Windows 凭据管理器 / DPAPI 加密存储。
+4. 折叠模式 / 全局热键呼出与更细的桥接诊断面板。
+5. 后续增加插件版本升级检测与半自动更新提示。

@@ -1,31 +1,72 @@
 # Canvas-Bridge-PS
 
-面向 Photoshop 的极简、纯净、100% 净室原创 AI 生图与图层回贴伴侣工具。
+面向 Windows Photoshop 的极简 AI 生图与图层回贴伴侣工具（Rust + Tauri 2 + Photoshop UXP 本机桥接）。
 
-## 定位与边界
+## 核心能力
 
-只把 **「PS 画布/选区捕获 ↔ 多站点/自定义 AI 生图 ↔ 精准回贴新图层」** 做到极致：
-
-- **Rust + Tauri 2（系统 WebView2）桌面端**：
-  - 彻底脱离 UXP 主文档的 CSS 限制与原生 `<select>` 自动收起缺陷。
-  - **Win32 智能置顶吸附**：仅在 Photoshop 处于前台时浮于 PS 上方，切到微信/浏览器自动让位；支持一键贴边吸附、跟随 PS 移动、提交/回贴后自动将焦点还给 PS。
-  - **多站点协议引擎**：支持 OpenAI 兼容中转（`/v1/models?limit=100`、`/v1/images/generations`、`/v1/images/edits`）、OpenAI 官方、Google Gemini / Imagen 官方与自定义 Gemini 中转。
-  - **全链路修图工作流**：选区/整图一键捕获、剪贴板 `Ctrl+V` / 本地多参考图、可搜索模型弹窗、提示词预设、多任务并发与取消、原图↔AI 图拖动对比、自动或一键按选区坐标回贴 PS 新图层。
-- **Photoshop 极简桥接插件（`uxp-bridge/`，插件 ID `dev.canvasbridge.ps`）**：
-  - 完全依据 Adobe 官方公开 UXP Photoshop API 从零编写。
-  - 通过本机 `http://127.0.0.1:27182` 长轮询通信，只负责读取文档信息、捕获选区/画布像素、将生成图精准置入为新图层。
+- **精简插件风工作台**
+  - 生图 / AI 润饰供应商解耦，支持 OpenAI 兼容中转与 Gemini 协议；
+  - 供应商下拉按「已配置 API / 未配置 API」分组，内置国内主流厂商品牌图标与较新示例模型；
+  - 模型行内下拉，支持关键词搜索、生图/全部切换、刷新和手动输入模型 ID；
+  - 提示词预设、历史提示词（自动记录并持久化，最多 50 条）、一键 AI 润饰；
+  - 选区 / 整图捕获，支持自定义画布最大边长（256–4096），支持剪贴板 / 本地多参考图；
+  - 张数 1 / 2 / 4，多模型模式可为每一张单独选择供应商和模型；
+  - 多任务并发、取消、失败重试；浅色 / 深色主题切换；智能置顶与贴边 PS。
+- **多图查看与回贴**
+  - 任务级「总览」网格一次查看全部结果；
+  - 单图对比弹窗支持底部缩略图切换、原图 ↔ AI 生成分割线拖动对比（双击回中）；
+  - 支持贴合选区 / 铺满画布 / 居中置入，自动或手动回贴 Photoshop 新图层。
+- **统一图片存储**
+  - 图片缓存与备份合并存放在「图片保存目录」，不再在 C 盘 AppData 重复存放大图；
+  - `<图片保存目录>/<日期>/<原图名>/` 下保存 `original.png`、`gen_xxx.png`、`task_xxx.json`；
+  - 临时捕获图和未归档生图放在同目录 `.cache` 子目录；
+  - 旧版 `%APPDATA%\CanvasBridgePS\images` 会在启动时自动迁移到图片保存目录。
+- **软件数据与日志**
+  - 设置（含 API Key）、历史记录、提示词历史、预设、图片索引存放在「软件数据目录」；
+  - 默认目录不可写时自动回退到可写的备选目录，并支持在设置中更改软件数据目录 / 图片保存目录；
+  - 运行日志实时显示并写入 `<软件数据目录>\logs\app-YYYY-MM-DD.log`，支持复制日志、打开日志目录；
+  - 日志覆盖启动信息、捕获、生成提交/重试/结果、回贴、模型拉取、AI 润饰、桥接超时与插件安装等详细上下文（不记录 API Key）。
+- **Photoshop 桥接插件**
+  - 插件文件（`uxp-bridge/`）内嵌到主程序，应用内一键安装 / 重新安装 / 手动指定目录；
+  - 自动探测标准版与常见便携版 Photoshop 的用户 UXP 目录；
+  - 支持边界：Photoshop 2025（26.0）及以上且保留 UXP 插件运行时；更早版本、Web/移动端或裁剪掉 UXP 的绿色版无法加载；
+  - 大图捕获上传自动重试、请求超时保护、轻量回传与后端阻塞线程编码；支持「重置桥接」。
 
 ## 快速开始
 
-### 1. 安装 PS 极简桥接插件
-```powershell
-powershell -ExecutionPolicy Bypass -File .\uxp-bridge\install-bridge.ps1
-```
-重启 Photoshop，在菜单 **增效工具 → Canvas Bridge 桥接器** 打开小状态条即可。
+### 终端用户（当前用户安装）
 
-### 2. 开发运行 / 构建 EXE
+1. 运行安装包 `Canvas Bridge PS_0.1.0_x64-setup.exe`（当前用户安装，不需要管理员权限）；
+2. 启动软件，按工作台顶部引导点击「一键安装桥接插件」（自动探测不到时可「手动选择目录」）；
+3. 重启 Photoshop，在菜单 **增效工具 → Canvas Bridge 桥接器** 打开面板；
+4. 在「供应商」中填写 API Key 后即可使用。
+
+### 开发与构建
+
 ```powershell
 npm install
-npm run tauri dev     # 开发调试
-npm run tauri build   # 编译独立安装包与单文件 exe
+npm run tauri dev      # 开发调试
+npm run build          # 前端类型检查与构建
+cd src-tauri
+cargo test             # Rust 单元测试
+
+# 当前用户 NSIS 安装包
+npm run tauri build -- --bundles nsis
 ```
+
+旧版开发用插件安装脚本 `uxp-bridge/install-bridge.ps1` 仍保留作为备用，正常使用应用内「一键安装」即可。
+
+## 数据位置
+
+- **软件数据目录**：默认 `%APPDATA%\CanvasBridgePS`，不可写时自动回退到 `%LOCALAPPDATA%\CanvasBridgePS`、用户主目录、程序目录或临时目录；可在「设置 → 软件数据目录」更改（会复制设置/历史等小文件）。
+  - `settings.json`（含供应商地址与 API Key，当前为明文 JSON，请勿外传）、`history.json`、`presets.json`、`prompt_history.json`、`image_index.json`、`logs\`
+- **图片保存目录**：默认 `C:\Users\<用户>\Pictures\CanvasBridgePS`，可在「设置 → 图片保存目录」更改（新图片与 `.cache` 立即跟随新目录，旧文件不自动搬家）。
+  - `<日期>\<原图名>\original.png`、`gen_xxx.png`、`task_xxx.json`
+  - `.cache\`：捕获裁切图与未归档生图
+- 删除 / 清空历史记录只会清理 `.cache` 里的临时文件，已归档到日期目录的 `original.png`、`gen_xxx.png` 会保留。
+
+## 注意事项
+
+- Photoshop 需为 **2025（26.0）及以上** 并保留 UXP 运行时；不依赖正版激活或 Adobe 安装器，但裁剪掉 UXP 的精简版无法加载插件。
+- API Key 保存在本地 `settings.json` 中，请勿分享该文件或日志目录；如使用共享电脑，建议后续改用系统凭据加密。
+- 更换「图片保存目录」后旧文件不会自动迁移；如需彻底搬迁，可手动把旧 `日期` 文件夹和 `.cache` 移到新目录，或后续扩展自动迁移功能。
