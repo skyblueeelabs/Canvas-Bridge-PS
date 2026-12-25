@@ -36,5 +36,15 @@ node scripts/sync-version.mjs 0.2.0
 git add -A
 git commit -m "chore(release): v0.2.0"
 git tag v0.2.0
-git push origin HEAD --tags
+git push origin main --tags
 ```
+
+## 关键避坑提醒
+
+- **绝不向两个公开 Releases 仓推送源代码**（`sync-gitee-release.mjs` 仅走 Gitee API，不 `git push` 源码）。
+- **上传资产统一无空格文件名**（`Canvas-Bridge-PS_<版本>_x64-setup.exe`），避免 GitHub 自动将空格转为 `.` 导致 `latest.json` 404。
+- **Gitee 不支持 `/releases/latest/download`**，客户端固定读取 `update` 分支 `raw/update/latest-cn.json`，勿删除或改名 `update` 分支。
+- **Gitee 镜像仅上传签名 NSIS 安装包 + `.sig` + `SHA256SUMS.txt`**，不上传未压缩的大体积便携版 exe，防止海外 Runner 跨境上传超时。
+- **不要重跑已公开的 Release**；若发布中途 Gitee 失败（GitHub 尚在草稿状态），可用 `gh run rerun <run-id> --failed` 重试。
+- **私钥 `C:\Users\admin\.tauri\canvas-bridge-ps.key` 务必离线备份且绝不提交进仓库**。
+
