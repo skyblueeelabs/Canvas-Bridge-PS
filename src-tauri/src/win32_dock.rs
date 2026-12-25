@@ -8,19 +8,66 @@ pub struct PsWindowInfo {
 
 #[cfg(windows)]
 mod imp {
+    use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+
     use super::PsWindowInfo;
-    use crate::models::DockMode;
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
+    use crate::models::{DockMode, FollowAnchor};
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, RECT,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
     use windows::Win32::System::Threading::{
-        GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        CreateMutexW, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, SetForegroundWindow, SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        EnumWindows, FindWindowW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+        IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow,
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SW_RESTORE,
     };
+
+    static CACHED_PS_HWND: AtomicIsize = AtomicIsize::new(0);
+    static CACHED_PS_PID: AtomicU32 = AtomicU32::new(0);
+    static SINGLE_INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// 防止用户双开抢占本机桥接端口；若已有实例运行则将其窗口置前并返回 false
+    pub fn acquire_single_instance() -> bool {
+        let name = to_wide_null("Local\\CanvasBridgePS_SingleInstance_v1");
+        unsafe {
+            match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+                Ok(handle) => {
+                    if GetLastError() == ERROR_ALREADY_EXISTS {
+                        let _ = CloseHandle(handle);
+                        let title = to_wide_null("Canvas Bridge PS");
+                        if let Ok(existing) = FindWindowW(None, PCWSTR(title.as_ptr())) {
+                            if !existing.0.is_null() {
+                                if IsIconic(existing).as_bool() {
+                                    let _ = ShowWindow(existing, SW_RESTORE);
+                                }
+                                let _ = SetForegroundWindow(existing);
+                            }
+                        }
+                        return false;
+                    }
+                    // 保持句柄存活至进程结束
+                    let prev = SINGLE_INSTANCE_MUTEX.swap(handle.0 as isize, Ordering::SeqCst);
+                    if prev != 0 {
+                        let _ = CloseHandle(HANDLE(prev as *mut core::ffi::c_void));
+                    }
+                    true
+                }
+                Err(_) => true,
+            }
+        }
+    }
 
     fn process_exe_path(pid: u32) -> Option<String> {
         unsafe {
@@ -88,12 +135,58 @@ mod imp {
         BOOL(1)
     }
 
+    fn try_cached_photoshop_window() -> Option<PsWindowInfo> {
+        let raw_hwnd = CACHED_PS_HWND.load(Ordering::Relaxed);
+        let cached_pid = CACHED_PS_PID.load(Ordering::Relaxed);
+        if raw_hwnd == 0 || cached_pid == 0 {
+            return None;
+        }
+        unsafe {
+            let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                return None;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != cached_pid {
+                return None;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_err() {
+                return None;
+            }
+            let w = (r.right - r.left) as i64;
+            let h = (r.bottom - r.top) as i64;
+            let minimized = IsIconic(hwnd).as_bool();
+            if !minimized && (w < 400 || h < 300) {
+                return None;
+            }
+            Some(PsWindowInfo {
+                hwnd: raw_hwnd,
+                pid,
+                rect: (r.left, r.top, r.right, r.bottom),
+                minimized,
+            })
+        }
+    }
+
     pub fn find_photoshop_window() -> Option<PsWindowInfo> {
+        if let Some(cached) = try_cached_photoshop_window() {
+            return Some(cached);
+        }
         let mut ctx = SearchCtx { best: None };
         unsafe {
             let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut SearchCtx as isize));
         }
-        ctx.best.map(|(_, info)| info)
+        if let Some((_, info)) = ctx.best {
+            CACHED_PS_HWND.store(info.hwnd, Ordering::Relaxed);
+            CACHED_PS_PID.store(info.pid, Ordering::Relaxed);
+            Some(info)
+        } else {
+            CACHED_PS_HWND.store(0, Ordering::Relaxed);
+            CACHED_PS_PID.store(0, Ordering::Relaxed);
+            None
+        }
     }
 
     pub fn photoshop_exe_path() -> Option<String> {
@@ -117,42 +210,151 @@ mod imp {
         }
     }
 
-    pub fn snap_to_photoshop(our_hwnd_raw: isize) -> Result<(), String> {
+    fn clamp_to_monitor_work_area(
+        ps_hwnd: HWND,
+        mut x: i32,
+        mut y: i32,
+        mut w: i32,
+        mut h: i32,
+    ) -> (i32, i32, i32, i32) {
+        unsafe {
+            let hmon = MonitorFromWindow(ps_hwnd, MONITOR_DEFAULTTONEAREST);
+            if !hmon.is_invalid() {
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    let work = mi.rcWork;
+                    let work_w = (work.right - work.left).max(340);
+                    let work_h = (work.bottom - work.top).max(480);
+                    w = w.clamp(340.min(work_w), work_w);
+                    h = h.clamp(480.min(work_h), work_h);
+                    let max_x = (work.right - w).max(work.left);
+                    let max_y = (work.bottom - h).max(work.top);
+                    x = x.clamp(work.left, max_x);
+                    y = y.clamp(work.top, max_y);
+                }
+            }
+        }
+        (x, y, w, h)
+    }
+
+    pub fn get_window_rect(hwnd_raw: isize) -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_ok() {
+                Some((r.left, r.top, r.right, r.bottom))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// 计算当前伴侣窗口相对于 Photoshop 窗口的比例锚点
+    pub fn compute_relative_anchor(our_hwnd_raw: isize) -> Result<FollowAnchor, String> {
+        let ps = find_photoshop_window()
+            .ok_or_else(|| "未检测到运行中的 Photoshop 窗口，请先打开 Photoshop".to_string())?;
+        if ps.minimized {
+            return Err("Photoshop 当前已最小化，请先恢复窗口再锁定位置".to_string());
+        }
+        let our = get_window_rect(our_hwnd_raw)
+            .ok_or_else(|| "无法读取伴侣窗口位置与尺寸".to_string())?;
+        let ps_w = (ps.rect.2 - ps.rect.0).max(400) as f64;
+        let ps_h = (ps.rect.3 - ps.rect.1).max(300) as f64;
+        let our_w = (our.2 - our.0).max(340) as f64;
+        let our_h = (our.3 - our.1).max(480) as f64;
+        Ok(FollowAnchor {
+            rx: ((our.0 - ps.rect.0) as f64 / ps_w).clamp(-0.5, 1.5),
+            ry: ((our.1 - ps.rect.1) as f64 / ps_h).clamp(-0.5, 1.5),
+            rw: (our_w / ps_w).clamp(0.12, 1.0),
+            rh: (our_h / ps_h).clamp(0.2, 1.0),
+        })
+    }
+
+    /// 按相对比例把伴侣窗口定位并缩放到 PS 窗口的对应锚点位置，返回实际应用的矩形
+    pub fn apply_relative_anchor(
+        our_hwnd_raw: isize,
+        ps: PsWindowInfo,
+        anchor: &FollowAnchor,
+        keep_topmost: bool,
+    ) -> Option<(i32, i32, i32, i32)> {
+        let ps_w = (ps.rect.2 - ps.rect.0).max(400) as f64;
+        let ps_h = (ps.rect.3 - ps.rect.1).max(300) as f64;
+        let raw_x = ps.rect.0 + (anchor.rx * ps_w).round() as i32;
+        let raw_y = ps.rect.1 + (anchor.ry * ps_h).round() as i32;
+        let raw_w = (anchor.rw * ps_w).round() as i32;
+        let raw_h = (anchor.rh * ps_h).round() as i32;
+        let ps_hwnd = HWND(ps.hwnd as *mut core::ffi::c_void);
+        let (x, y, w, h) = clamp_to_monitor_work_area(ps_hwnd, raw_x, raw_y, raw_w, raw_h);
+        unsafe {
+            let our_hwnd = HWND(our_hwnd_raw as *mut core::ffi::c_void);
+            let (insert_after, flags) = if keep_topmost {
+                (Some(HWND_TOPMOST), SWP_NOACTIVATE)
+            } else {
+                (None, SWP_NOACTIVATE | SWP_NOZORDER)
+            };
+            let _ = SetWindowPos(our_hwnd, insert_after, x, y, w, h, flags);
+        }
+        get_window_rect(our_hwnd_raw).or(Some((x, y, x + w, y + h)))
+    }
+
+    pub fn snap_to_photoshop(our_hwnd_raw: isize, keep_topmost: bool) -> Result<(), String> {
         let ps = find_photoshop_window().ok_or_else(|| "未检测到运行中的 Photoshop 窗口".to_string())?;
         if ps.minimized {
             return Err("Photoshop 当前已最小化".to_string());
         }
         unsafe {
             let our_hwnd = HWND(our_hwnd_raw as *mut core::ffi::c_void);
+            let ps_hwnd = HWND(ps.hwnd as *mut core::ffi::c_void);
             let mut our_rect = RECT::default();
             if GetWindowRect(our_hwnd, &mut our_rect).is_err() {
                 return Err("无法读取伴侣窗口尺寸".to_string());
             }
             let our_w = (our_rect.right - our_rect.left).max(340);
             let ps_h = (ps.rect.3 - ps.rect.1).max(480);
-            let target_h = (ps_h - 84).max(480);
-            let target_x = ps.rect.2 - our_w - 14;
-            let target_y = ps.rect.1 + 52;
+            let raw_h = (ps_h - 84).max(480);
+            let raw_x = ps.rect.2 - our_w - 14;
+            let raw_y = ps.rect.1 + 52;
+            let (target_x, target_y, target_w, target_h) =
+                clamp_to_monitor_work_area(ps_hwnd, raw_x, raw_y, our_w, raw_h);
+
+            let (insert_after, flags) = if keep_topmost {
+                (Some(HWND_TOPMOST), SWP_NOACTIVATE)
+            } else {
+                (None, SWP_NOACTIVATE | SWP_NOZORDER)
+            };
             let _ = SetWindowPos(
                 our_hwnd,
-                Some(HWND_TOPMOST),
+                insert_after,
                 target_x,
                 target_y,
-                our_w,
+                target_w,
                 target_h,
-                SWP_NOACTIVATE,
+                flags,
             );
         }
         Ok(())
     }
 
+    #[derive(Default)]
+    pub struct DockSyncTracker {
+        pub last_ps_rect: Option<(i32, i32, i32, i32)>,
+        pub last_topmost: Option<bool>,
+        pub last_our_rect: Option<(i32, i32, i32, i32)>,
+        pub was_following: bool,
+    }
+
+    /// 同步置顶状态、相对锚点比例跟随或右边缘贴边；若用户在锁定模式下主动拖动/缩放了窗口，返回新锚点
     pub fn sync_dock_state(
         our_hwnd_raw: isize,
         mode: &DockMode,
         auto_snap: bool,
-        last_ps_rect: &mut Option<(i32, i32, i32, i32)>,
-        last_topmost: &mut Option<bool>,
-    ) -> bool {
+        follow_anchor_enabled: bool,
+        anchor: Option<&FollowAnchor>,
+        tracker: &mut DockSyncTracker,
+    ) -> (bool, Option<FollowAnchor>) {
         let ps_opt = find_photoshop_window();
         let our_pid = unsafe { GetCurrentProcessId() };
 
@@ -177,21 +379,59 @@ mod imp {
             }
         };
 
-        if *last_topmost != Some(want_topmost) {
+        if tracker.last_topmost != Some(want_topmost) {
             set_topmost(our_hwnd_raw, want_topmost);
-            *last_topmost = Some(want_topmost);
+            tracker.last_topmost = Some(want_topmost);
         }
 
-        if auto_snap {
-            if let Some(ps) = ps_opt {
-                if !ps.minimized && *last_ps_rect != Some(ps.rect) {
-                    let _ = snap_to_photoshop(our_hwnd_raw);
-                    *last_ps_rect = Some(ps.rect);
+        let mut updated_anchor: Option<FollowAnchor> = None;
+
+        if follow_anchor_enabled {
+            if let (Some(ps), Some(anc)) = (ps_opt, anchor) {
+                if !ps.minimized {
+                    let ps_changed = tracker.last_ps_rect != Some(ps.rect);
+                    let just_enabled = !tracker.was_following;
+                    if just_enabled || ps_changed {
+                        if let Some(applied) =
+                            apply_relative_anchor(our_hwnd_raw, ps, anc, want_topmost)
+                        {
+                            tracker.last_our_rect = Some(applied);
+                        }
+                        tracker.last_ps_rect = Some(ps.rect);
+                    } else if let Some(cur_our) = get_window_rect(our_hwnd_raw) {
+                        // PS 没动而用户手动拖动/缩放了伴侣窗口：自动微调锁定锚点，不与用户抢鼠标
+                        if let Some(prev_our) = tracker.last_our_rect {
+                            let moved = (cur_our.0 - prev_our.0).abs() > 2
+                                || (cur_our.1 - prev_our.1).abs() > 2
+                                || (cur_our.2 - prev_our.2).abs() > 2
+                                || (cur_our.3 - prev_our.3).abs() > 2;
+                            if moved {
+                                if let Ok(new_anc) = compute_relative_anchor(our_hwnd_raw) {
+                                    updated_anchor = Some(new_anc);
+                                }
+                                tracker.last_our_rect = Some(cur_our);
+                            }
+                        } else {
+                            tracker.last_our_rect = Some(cur_our);
+                        }
+                    }
+                }
+            }
+            tracker.was_following = true;
+        } else {
+            tracker.was_following = false;
+            tracker.last_our_rect = None;
+            if auto_snap {
+                if let Some(ps) = ps_opt {
+                    if !ps.minimized && tracker.last_ps_rect != Some(ps.rect) {
+                        let _ = snap_to_photoshop(our_hwnd_raw, want_topmost);
+                        tracker.last_ps_rect = Some(ps.rect);
+                    }
                 }
             }
         }
 
-        ps_opt.is_some()
+        (ps_opt.is_some(), updated_anchor)
     }
 
     pub fn focus_photoshop() -> bool {
@@ -208,25 +448,40 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::PsWindowInfo;
-    use crate::models::DockMode;
+    use crate::models::{DockMode, FollowAnchor};
 
+    #[derive(Default)]
+    pub struct DockSyncTracker {
+        pub last_ps_rect: Option<(i32, i32, i32, i32)>,
+        pub last_topmost: Option<bool>,
+        pub last_our_rect: Option<(i32, i32, i32, i32)>,
+        pub was_following: bool,
+    }
+
+    pub fn acquire_single_instance() -> bool {
+        true
+    }
     pub fn find_photoshop_window() -> Option<PsWindowInfo> {
         None
     }
     pub fn photoshop_exe_path() -> Option<String> {
         None
     }
-    pub fn snap_to_photoshop(_our_hwnd: isize) -> Result<(), String> {
+    pub fn compute_relative_anchor(_our_hwnd: isize) -> Result<FollowAnchor, String> {
+        Err("仅 Windows 支持相对位置锁定跟随".to_string())
+    }
+    pub fn snap_to_photoshop(_our_hwnd: isize, _keep_topmost: bool) -> Result<(), String> {
         Err("仅 Windows 支持贴边吸附".to_string())
     }
     pub fn sync_dock_state(
         _our_hwnd: isize,
         _mode: &DockMode,
         _auto_snap: bool,
-        _last_ps_rect: &mut Option<(i32, i32, i32, i32)>,
-        _last_topmost: &mut Option<bool>,
-    ) -> bool {
-        false
+        _follow_anchor_enabled: bool,
+        _anchor: Option<&FollowAnchor>,
+        _tracker: &mut DockSyncTracker,
+    ) -> (bool, Option<FollowAnchor>) {
+        (false, None)
     }
     pub fn focus_photoshop() -> bool {
         false
@@ -234,6 +489,6 @@ mod imp {
 }
 
 pub use imp::{
-    find_photoshop_window, focus_photoshop, photoshop_exe_path, snap_to_photoshop,
-    sync_dock_state,
+    acquire_single_instance, compute_relative_anchor, find_photoshop_window, focus_photoshop,
+    photoshop_exe_path, snap_to_photoshop, sync_dock_state, DockSyncTracker,
 };

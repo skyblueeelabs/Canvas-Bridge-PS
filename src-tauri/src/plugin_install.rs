@@ -10,6 +10,10 @@ const INDEX_HTML: &str = include_str!("../../uxp-bridge/index.html");
 const STYLE_CSS: &str = include_str!("../../uxp-bridge/style.css");
 const BRIDGE_JS: &str = include_str!("../../uxp-bridge/bridge.js");
 const ICON_PNG: &[u8] = include_bytes!("../../uxp-bridge/icon.png");
+const ICON_PLUGIN_1X: &[u8] = include_bytes!("../../uxp-bridge/icons/plugin@1x.png");
+const ICON_PLUGIN_2X: &[u8] = include_bytes!("../../uxp-bridge/icons/plugin@2x.png");
+const ICON_PANEL_1X: &[u8] = include_bytes!("../../uxp-bridge/icons/panel@1x.png");
+const ICON_PANEL_2X: &[u8] = include_bytes!("../../uxp-bridge/icons/panel@2x.png");
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,11 +111,32 @@ fn probe_portable_dir(dir: &Path, roots: &mut Vec<PathBuf>) {
     }
 }
 
+fn is_local_scannable_drive(drive_root: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+        // 2 = DRIVE_REMOVABLE, 3 = DRIVE_FIXED；跳过网络映射盘(4)与光驱(5)避免卡顿
+        let wide: Vec<u16> = drive_root.encode_utf16().chain(std::iter::once(0)).collect();
+        let dtype = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+        dtype == 2 || dtype == 3
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = drive_root;
+        true
+    }
+}
+
 /// Photoshop 未运行时，在固定磁盘常见层级中查找便携版启动器，便于首次安装也能写入便携版目录
 fn find_portable_uxp_roots_on_disks() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     for letter in b'C'..=b'Z' {
-        let drive_root = PathBuf::from(format!("{}:\\", letter as char));
+        let drive_str = format!("{}:\\", letter as char);
+        if !is_local_scannable_drive(&drive_str) {
+            continue;
+        }
+        let drive_root = PathBuf::from(&drive_str);
         let Ok(entries) = fs::read_dir(&drive_root) else {
             continue;
         };
@@ -293,12 +318,20 @@ fn plugin_folder_name(info: &ManifestInfo) -> String {
 
 fn write_plugin_files(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("创建插件目录失败: {:?}", dir))?;
-    let files: [(&str, &[u8]); 5] = [
+    let icons_dir = dir.join("icons");
+    fs::create_dir_all(&icons_dir).with_context(|| format!("创建插件图标目录失败: {:?}", icons_dir))?;
+    let files: [(&str, &[u8]); 11] = [
         ("manifest.json", MANIFEST_JSON.as_bytes()),
         ("index.html", INDEX_HTML.as_bytes()),
         ("style.css", STYLE_CSS.as_bytes()),
         ("bridge.js", BRIDGE_JS.as_bytes()),
         ("icon.png", ICON_PNG),
+        ("icons/plugin.png", ICON_PLUGIN_1X),
+        ("icons/plugin@1x.png", ICON_PLUGIN_1X),
+        ("icons/plugin@2x.png", ICON_PLUGIN_2X),
+        ("icons/panel.png", ICON_PANEL_1X),
+        ("icons/panel@1x.png", ICON_PANEL_1X),
+        ("icons/panel@2x.png", ICON_PANEL_2X),
     ];
     for (name, bytes) in files {
         fs::write(dir.join(name), bytes).with_context(|| format!("写入插件文件失败: {}", name))?;
@@ -370,10 +403,16 @@ fn save_ps_json(path: &Path, doc: &Value) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    // 改写 Adobe PS.json 前保留一份备份，降低意外损坏风险
+    if path.is_file() {
+        let bak = path.with_extension("json.bak");
+        let _ = fs::copy(path, &bak);
+    }
     let mut text = serde_json::to_string_pretty(doc)?;
     text.push('\n');
-    // 必须 UTF-8 无 BOM，Adobe 的解析器遇到 BOM 会读取失败
-    fs::write(path, text.as_bytes()).with_context(|| format!("写入 {:?} 失败", path))?;
+    // 必须 UTF-8 无 BOM，Adobe 的解析器遇到 BOM 会读取失败；使用原子写避免半截文件
+    crate::storage::atomic_write(path, text.as_bytes())
+        .with_context(|| format!("写入 {:?} 失败", path))?;
     Ok(())
 }
 
@@ -535,7 +574,17 @@ mod tests {
         install_into_roots(&info, std::slice::from_ref(&root)).unwrap();
         let folder = plugin_folder_name(&info);
         let plugin_dir = root.join("Plugins").join("External").join(&folder);
-        for f in ["manifest.json", "index.html", "style.css", "bridge.js", "icon.png"] {
+        for f in [
+            "manifest.json",
+            "index.html",
+            "style.css",
+            "bridge.js",
+            "icon.png",
+            "icons/plugin@1x.png",
+            "icons/plugin@2x.png",
+            "icons/panel@1x.png",
+            "icons/panel@2x.png",
+        ] {
             assert!(plugin_dir.join(f).is_file(), "missing {}", f);
         }
 

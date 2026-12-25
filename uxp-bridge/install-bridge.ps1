@@ -34,6 +34,10 @@ foreach ($dir in $targets) {
       Copy-Item -LiteralPath $fp -Destination (Join-Path $dir $f) -Force
     }
   }
+  $iconsSrc = Join-Path $Src 'icons'
+  if (Test-Path -LiteralPath $iconsSrc) {
+    Copy-Item -LiteralPath $iconsSrc -Destination (Join-Path $dir 'icons') -Recurse -Force
+  }
   Write-Output "installed bridge: $dir"
 }
 

@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已存在的 tag（如 v0.2.0）"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify version and extract release notes
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if [ "${TAG}" != "v${VERSION}" ]; then
+            echo "Tag ${TAG} 与 package.json 版本 v${VERSION} 不一致" >&2
+            exit 1
+          fi
+          node scripts/release-notes.mjs --version "${VERSION}" --output latest-notes.md
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build signed NSIS installer
+        run: npm run tauri build -- --bundles nsis
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      - name: Stage release assets and build GitHub manifest
+        id: stage
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_REPO: ${{ vars.RELEASE_REPO || 'SkyblueeeLabs/Canvas-Bridge-PS-Releases' }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp src-tauri/target/release/bundle/nsis/*_x64-setup.exe release-assets/
+          cp src-tauri/target/release/bundle/nsis/*_x64-setup.exe.sig release-assets/
+          cp src-tauri/target/release/canvas-bridge-ps.exe "release-assets/Canvas-Bridge-PS_${VERSION}_portable.exe"
+
+          # 统一把带空格的安装包名复制/保留原名（Tauri 默认产出含空格，manifest 自动 encodeURIComponent）
+          node scripts/build-update-manifest.mjs \
+            --version "${VERSION}" \
+            --repo "${RELEASE_REPO}" \
+            --assets-dir "release-assets" \
+            --notes-file "latest-notes.md" \
+            --published-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --output "release-assets/latest.json"
+
+          (cd release-assets && sha256sum *.exe *.sig latest.json > SHA256SUMS.txt)
+          echo "release_repo=${RELEASE_REPO}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish draft release to Public GitHub Releases repo (no source code)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+          RELEASE_REPO: ${{ steps.stage.outputs.release_repo }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" --repo "${RELEASE_REPO}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --repo "${RELEASE_REPO}" --title "Canvas Bridge PS ${TAG}" --notes-file latest-notes.md --draft
+          else
+            gh release create "${TAG}" \
+              --repo "${RELEASE_REPO}" \
+              --title "Canvas Bridge PS ${TAG}" \
+              --notes-file latest-notes.md \
+              --draft
+          fi
+          gh release upload "${TAG}" --repo "${RELEASE_REPO}" release-assets/* --clobber
+
+      - name: Sync Gitee Public Releases repo (attachments + update/latest-cn.json)
+        shell: bash
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: ${{ vars.GITEE_OWNER || 'skyblueee_1024' }}
+          GITEE_REPO: ${{ vars.GITEE_REPO || 'Canvas-Bridge-PS-Releases' }}
+          RELEASE_REPO: ${{ steps.stage.outputs.release_repo }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_TOKEN}" ]; then
+            echo "未配置 GITEE_TOKEN，跳过 Gitee 镜像同步"
+            exit 0
+          fi
+
+          mkdir -p gitee-assets
+          cp release-assets/*_x64-setup.exe gitee-assets/
+          cp release-assets/*_x64-setup.exe.sig gitee-assets/
+          cp release-assets/*_portable.exe gitee-assets/
+          cp release-assets/SHA256SUMS.txt gitee-assets/
+
+          node scripts/build-update-manifest.mjs \
+            --version "${VERSION}" \
+            --repo "${RELEASE_REPO}" \
+            --assets-dir "gitee-assets" \
+            --asset-base-url "https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/download/${TAG}" \
+            --notes-file "latest-notes.md" \
+            --published-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --output "latest-cn.json"
+
+          node scripts/sync-gitee-release.mjs \
+            --tag "${TAG}" \
+            --version "${VERSION}" \
+            --assets-dir "gitee-assets" \
+            --manifest "latest-cn.json" \
+            --notes-file "latest-notes.md"
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+          RELEASE_REPO: ${{ steps.stage.outputs.release_repo }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release edit "${TAG}" --repo "${RELEASE_REPO}" --draft=false --latest

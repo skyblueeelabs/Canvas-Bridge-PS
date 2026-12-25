@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { api } from "./api";
 import { ModelPicker } from "./components/ModelPicker";
 import { ModelSelect } from "./components/ModelSelect";
@@ -8,6 +8,8 @@ import { CompareModal } from "./components/CompareModal";
 import { MultiCompareModal } from "./components/MultiCompareModal";
 import { ProviderSelect, ProviderIcon, capabilityText, hostOf, profileShortName } from "./components/ProviderSelect";
 import { LogPanel } from "./components/LogPanel";
+import { OutputWorkbench } from "./components/OutputWorkbench";
+import { UpdateModal } from "./components/UpdateModal";
 import type {
   AppDataInfo,
   AppSettings,
@@ -23,7 +25,9 @@ import type {
   PromptPreset,
   ProviderProfile,
   ProviderProtocol,
-  ReferenceImageItem
+  ReferenceImageItem,
+  UpdateMetadata,
+  UpdateSource
 } from "./types";
 
 type TabId = "workspace" | "history" | "suppliers" | "settings" | "logs";
@@ -72,6 +76,11 @@ export const App: React.FC = () => {
   const [installingPlugin, setInstallingPlugin] = useState(false);
   const [resettingBridge, setResettingBridge] = useState(false);
   const [appDataInfo, setAppDataInfo] = useState<AppDataInfo | null>(null);
+  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateMetadata | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateStatusHint, setUpdateStatusHint] = useState("");
 
   // Workspace states
   const [selectedModel, setSelectedModel] = useState("");
@@ -109,12 +118,21 @@ export const App: React.FC = () => {
     task: GenerationTask | null;
   }>({ open: false, image: null, task: null });
   const [overviewTask, setOverviewTask] = useState<GenerationTask | null>(null);
+  const [selectedOutputTaskId, setSelectedOutputTaskId] = useState<string | null>(null);
+  const [isWideWorkbench, setIsWideWorkbench] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.matchMedia("(min-width: 780px)").matches : false
+  );
   const [capturePreviews, setCapturePreviews] = useState<Record<string, string>>({});
+  const [fullImagePreviews, setFullImagePreviews] = useState<Record<string, string>>({});
+  const [backupDirDraft, setBackupDirDraft] = useState("");
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimer = useRef<number | null>(null);
+  const clearConfirmTimer = useRef<number | null>(null);
   const bridgeConnectedRef = useRef(false);
   const previewInFlightRef = useRef<Set<string>>(new Set());
+  const fullImageInFlightRef = useRef<Set<string>>(new Set());
 
   const pushLog = (level: LogLevel, text: string, detail?: string) => {
     const now = new Date();
@@ -131,10 +149,13 @@ export const App: React.FC = () => {
   const showToast = (
     text: string,
     tone: "info" | "ok" | "err" = "info",
-    detail?: string
+    detail?: string,
+    writeLog = true
   ) => {
     setToast({ text, tone });
-    pushLog(tone === "ok" ? "ok" : tone === "err" ? "error" : "info", text, detail);
+    if (writeLog) {
+      pushLog(tone === "ok" ? "ok" : tone === "err" ? "error" : "info", text, detail);
+    }
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 3200);
   };
@@ -142,22 +163,25 @@ export const App: React.FC = () => {
   useEffect(() => {
     (async () => {
       try {
-        const [s, p, ph, t, st, pluginSt, dataInfo] = await Promise.all([
+        const [s, p, ph, t, st, pluginSt, dataInfo, ver] = await Promise.all([
           api.getSettings(),
           api.getPresets(),
           api.getPromptHistory(),
           api.getTasks(),
           api.getBridgeStatus(),
           api.getBridgePluginStatus().catch(() => null),
-          api.getAppDataInfo().catch(() => null)
+          api.getAppDataInfo().catch(() => null),
+          api.getAppVersion().catch(() => "0.1.0")
         ]);
         setSettings(s);
+        setBackupDirDraft(s.backupDir || "");
         setPresets(p);
         setPromptHistory(ph);
         setTasks(t);
         setBridge(st);
         setPluginStatus(pluginSt);
         setAppDataInfo(dataInfo);
+        setAppVersion(ver);
         bridgeConnectedRef.current = st.connected;
         setAutoPlace(s.autoPlaceAfterGen);
         setFitMode(s.defaultFitMode || "selection");
@@ -221,23 +245,9 @@ export const App: React.FC = () => {
           next[idx] = updated;
           return next;
         }
-        return [updated, ...prev].slice(0, 40);
+        return [updated, ...prev].slice(0, 80);
       });
-      if (updated.status === "running") {
-        pushLog(
-          "info",
-          `开始生成 · ${updated.model}`,
-          updated.prompt.length > 80 ? `${updated.prompt.slice(0, 80)}…` : updated.prompt
-        );
-      } else if (updated.status === "succeeded") {
-        pushLog(
-          updated.error ? "warn" : "ok",
-          updated.error ? `部分完成 · ${updated.model}` : `生成完成 · ${updated.model}`,
-          `${updated.statusText}${updated.placed ? " · 已回贴 PS" : ""}${updated.error ? ` · ${updated.error}` : ""}`
-        );
-      } else if (updated.status === "failed") {
-        pushLog("error", `生成失败 · ${updated.model}`, updated.error || updated.statusText);
-      } else if (updated.status === "cancelled") {
+      if (updated.status === "cancelled") {
         pushLog("warn", `已取消 · ${updated.model}`);
       }
     }).then((fn) => {
@@ -248,8 +258,51 @@ export const App: React.FC = () => {
       if (unlistenStatus) unlistenStatus();
       if (unlistenTask) unlistenTask();
       if (unlistenLog) unlistenLog();
+      if (toastTimer.current) window.clearTimeout(toastTimer.current);
+      if (clearConfirmTimer.current) window.clearTimeout(clearConfirmTimer.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (settings) {
+      setBackupDirDraft(settings.backupDir || "");
+    }
+  }, [settings?.backupDir]);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 780px)");
+    const onChange = () => setIsWideWorkbench(mq.matches);
+    onChange();
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  // 启动 45 秒后静默检查一次更新（仅开启自动检查时执行，失败不打扰用户）
+  useEffect(() => {
+    if (!settings || settings.autoCheckUpdate === false) return;
+    const timer = window.setTimeout(async () => {
+      try {
+        const meta = await api.checkUpdate((settings.updateSource as UpdateSource) || "auto");
+        if (meta && meta.version !== settings.skippedUpdateVersion) {
+          setAvailableUpdate(meta);
+          setUpdateStatusHint(`发现新版本 v${meta.version}`);
+          setUpdateModalOpen(true);
+        }
+      } catch {
+        // 静默检查失败不弹报错
+      }
+    }, 45_000);
+    return () => window.clearTimeout(timer);
+  }, [settings?.autoCheckUpdate]);
+
+  useEffect(() => {
+    if (!multiModelOpen) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setMultiModelOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [multiModelOpen]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -260,33 +313,63 @@ export const App: React.FC = () => {
     }
   }, [theme]);
 
+  const ensureOriginalForTask = (task: GenerationTask | null) => {
+    const cid = task?.captureId;
+    if (!cid || capture?.id === cid || capturePreviews[cid] || previewInFlightRef.current.has(cid)) {
+      return;
+    }
+    previewInFlightRef.current.add(cid);
+    api
+      .getCapturePreview(cid)
+      .then((url) => {
+        setCapturePreviews((prev) => (prev[cid] ? prev : { ...prev, [cid]: url }));
+      })
+      .catch(() => {
+        // 原图已被清理时静默降级为单图预览
+      })
+      .finally(() => {
+        previewInFlightRef.current.delete(cid);
+      });
+  };
+
+  const ensureFullImage = (img: GeneratedImage | null) => {
+    if (!img) return;
+    const isThumb = img.previewDataUrl.startsWith("data:image/jpeg");
+    if (!isThumb || fullImagePreviews[img.id] || fullImageInFlightRef.current.has(img.id)) {
+      return;
+    }
+    fullImageInFlightRef.current.add(img.id);
+    api
+      .getImagePreview(img.id)
+      .then((url) => {
+        setFullImagePreviews((prev) => {
+          const keys = Object.keys(prev);
+          const next = { ...prev, [img.id]: url };
+          if (keys.length >= 20) {
+            delete next[keys[0]];
+          }
+          return next;
+        });
+      })
+      .catch(() => {
+        // 原图已被用户手动移走或删除时静默回退缩略图
+      })
+      .finally(() => {
+        fullImageInFlightRef.current.delete(img.id);
+      });
+  };
+
   // 打开对比/总览时按需从本地缓存读取任务对应的原图，保证“原图 ↔ AI 生成”滑块始终可用
   useEffect(() => {
-    const ids = new Set<string>();
-    const collect = (task: GenerationTask | null) => {
-      const cid = task?.captureId;
-      if (!cid || capture?.id === cid || capturePreviews[cid] || previewInFlightRef.current.has(cid)) {
-        return;
-      }
-      ids.add(cid);
-    };
-    if (compareState.open) collect(compareState.task);
-    collect(overviewTask);
-    for (const cid of ids) {
-      previewInFlightRef.current.add(cid);
-      api
-        .getCapturePreview(cid)
-        .then((url) => {
-          setCapturePreviews((prev) => (prev[cid] ? prev : { ...prev, [cid]: url }));
-        })
-        .catch(() => {
-          // 原图已被清理时静默降级为单图预览
-        })
-        .finally(() => {
-          previewInFlightRef.current.delete(cid);
-        });
-    }
+    if (compareState.open) ensureOriginalForTask(compareState.task);
+    ensureOriginalForTask(overviewTask);
   }, [compareState.open, compareState.task, overviewTask, capture?.id, capturePreviews]);
+
+  // 历史记录重启后 previewDataUrl 是 320px JPEG 缩略图；打开单图对比时按需从磁盘读取原尺寸 PNG
+  useEffect(() => {
+    if (!compareState.open || !compareState.image) return;
+    ensureFullImage(compareState.image);
+  }, [compareState.open, compareState.image, fullImagePreviews]);
 
   const originalUrlForTask = (task: GenerationTask | null): string | null => {
     const cid = task?.captureId;
@@ -421,8 +504,6 @@ export const App: React.FC = () => {
   const handleRefreshModels = async (targetProfile?: ProviderProfile) => {
     const prof = targetProfile || activeProfile;
     if (!prof || !settings) return;
-    const started = Date.now();
-    pushLog("info", `刷新模型列表 · ${prof.name}`, `url=${prof.baseUrl} · protocol=${prof.protocol}`);
     setBusyModelIds((prev) => (prev.includes(prof.id) ? prev : [...prev, prof.id]));
     try {
       const res = await api.fetchProviderModels(prof);
@@ -448,24 +529,18 @@ export const App: React.FC = () => {
       showToast(
         `已拉取 ${res.total} 个模型（识别生图模型 ${res.imageModels.length} 个）`,
         "ok",
-        `provider=${prof.name} · 耗时=${Date.now() - started}ms`
+        undefined,
+        false
       );
     } catch (e) {
-      pushLog("error", `刷新模型列表失败 · ${prof.name}`, String(e));
-      showToast(String(e), "err");
+      showToast(String(e), "err", undefined, false);
     } finally {
       setBusyModelIds((prev) => prev.filter((id) => id !== prof.id));
     }
   };
 
   const handleCapture = async (mode: "auto" | "selection" | "document") => {
-    const started = Date.now();
     const maxEdge = settings?.captureMaxEdge;
-    pushLog(
-      "info",
-      "开始捕获 PS 画布",
-      `mode=${mode} · maxEdge=${maxEdge ?? "默认"} · 上传上限=${settings?.captureUploadLimitMb ?? 128}MB`
-    );
     setBusyCapture(true);
     try {
       const res = await api.captureFromPs(mode, maxEdge);
@@ -474,30 +549,40 @@ export const App: React.FC = () => {
       showToast(
         `已捕获${res.isSelection ? "选区" : "整图"} ${res.width}×${res.height}`,
         "ok",
-        `id=${res.id} · 来源=${res.docTitle} · 耗时=${Date.now() - started}ms`
+        undefined,
+        false
       );
     } catch (e) {
-      pushLog("error", "捕获 PS 画布失败", String(e));
-      showToast(String(e), "err");
+      showToast(String(e), "err", undefined, false);
     } finally {
       setBusyCapture(false);
     }
   };
 
   const addReferenceFile = (file: File) => {
+    if (file.size > 20 * 1024 * 1024) {
+      showToast(`参考图「${file.name || "剪贴板图片"}」超过 20 MB，请压缩后再添加`, "err");
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       const dataUrl = String(reader.result || "");
-      setRefs((prev) => [
-        ...prev.slice(0, 4),
-        {
-          id: `ref_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          name: file.name || "reference.png",
-          mime: file.type || "image/png",
-          base64: dataUrl,
-          previewUrl: dataUrl
+      setRefs((prev) => {
+        if (prev.length >= 5) {
+          showToast("最多支持 5 张参考图，请先移除已有参考图再添加", "info");
+          return prev;
         }
-      ]);
+        return [
+          ...prev,
+          {
+            id: `ref_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: file.name || "reference.png",
+            mime: file.type || "image/png",
+            base64: dataUrl,
+            previewUrl: dataUrl
+          }
+        ];
+      });
     };
     reader.readAsDataURL(file);
   };
@@ -570,17 +655,6 @@ export const App: React.FC = () => {
       }
     }
 
-    const slotSummary = effectiveSlots
-      .map((s) => {
-        const p = settings?.profiles.find((x) => x.id === s.profileId) || activeProfile;
-        return `${p.name}/${s.model}`;
-      })
-      .join(" | ");
-    pushLog(
-      "info",
-      "准备提交生成任务",
-      `${count} 张 · ${slotSummary} · 比例=${aspectRatio} · 清晰度=${resolutionTier} · 捕获=${capture?.id ?? "无"} · 参考图=${refs.length} · 自动回贴=${autoPlace} · fit=${fitMode} · prompt=${prompt.trim().length}字`
-    );
     try {
       const created = await api.submitGeneration({
         profileId: activeProfile.id,
@@ -592,12 +666,14 @@ export const App: React.FC = () => {
         count,
         captureId: capture?.id ?? null,
         captureBounds: capture?.bounds ?? null,
+        captureDocId: capture?.docId ?? null,
         referenceImages: refs.map((r) => ({ name: r.name, mime: r.mime, base64: r.base64 })),
         sourceName: capture?.docTitle || (refs.length > 0 ? refs[0].name : null),
         slots: count > 1 ? effectiveSlots : undefined,
         autoPlace,
         fitMode
       });
+      setSelectedOutputTaskId(created.id);
       const trimmedPrompt = prompt.trim();
       setPromptHistory((prev) => [
         {
@@ -608,10 +684,141 @@ export const App: React.FC = () => {
         },
         ...prev.filter((x) => x.prompt.trim() !== trimmedPrompt)
       ].slice(0, 50));
-      showToast("已提交生成任务", "info", `task=${created.id} · 模型=${created.model}`);
+      showToast("已提交生成任务", "info", undefined, false);
     } catch (e) {
-      pushLog("error", "提交生成任务失败", String(e));
       showToast(String(e), "err");
+    }
+  };
+
+  const handleReuseTask = async (t: GenerationTask) => {
+    setPrompt(t.prompt);
+    if (t.aspectRatio) setAspectRatio(t.aspectRatio);
+    if (t.resolutionTier) setResolutionTier(t.resolutionTier);
+
+    const taskSlots = t.slots && t.slots.length > 0 ? t.slots : [];
+    const primaryProfileId =
+      t.profileId ||
+      taskSlots[0]?.profileId ||
+      activeProfile?.id ||
+      "";
+    const firstModel =
+      taskSlots[0]?.model ||
+      t.results[0]?.model ||
+      (t.model.includes(" / ") ? t.model.split(" / ")[0].trim() : t.model);
+
+    if (settings && primaryProfileId && primaryProfileId !== activeProfile?.id) {
+      const prof = settings.profiles.find((p) => p.id === primaryProfileId && p.supportsImage);
+      if (prof) {
+        setEditingProfileId(prof.id);
+        await persistSettings({ ...settings, activeProfileId: prof.id }, true);
+      }
+    }
+    if (firstModel) {
+      setSelectedModel(firstModel);
+    }
+    if (taskSlots.length > 1) {
+      const nextCount = taskSlots.length <= 2 ? 2 : 4;
+      setCount(nextCount);
+      setSlotSelections(
+        Array.from({ length: nextCount }, (_, idx) => {
+          const s = taskSlots[idx];
+          if (!s) return null;
+          return s.profileId === primaryProfileId && s.model === firstModel
+            ? null
+            : { profileId: s.profileId, model: s.model };
+        })
+      );
+    } else {
+      handleCountChange(t.count && t.count > 1 ? (t.count <= 2 ? 2 : 4) : 1);
+    }
+    setTab("workspace");
+    showToast("已复用提示词与模型配置", "info");
+  };
+
+  const handleRetryTask = async (t: GenerationTask) => {
+    const taskSlots = t.slots && t.slots.length > 0 ? t.slots : [];
+    const profileId = t.profileId || taskSlots[0]?.profileId || activeProfile?.id || "";
+    const model =
+      taskSlots[0]?.model ||
+      t.results[0]?.model ||
+      (t.model.includes(" / ") ? t.model.split(" / ")[0].trim() : t.model) ||
+      selectedModel.trim();
+    if (!profileId || !model) {
+      showToast("无法重试：缺少原任务的供应商或模型信息", "err");
+      return;
+    }
+    try {
+      const retried = await api.submitGeneration({
+        profileId,
+        model,
+        prompt: t.prompt,
+        aspectRatio: t.aspectRatio || aspectRatio,
+        size: "auto",
+        resolutionTier: t.resolutionTier || resolutionTier,
+        count: t.count || (taskSlots.length > 0 ? taskSlots.length : 1),
+        captureId: t.captureId ?? null,
+        captureBounds: t.captureBounds ?? null,
+        captureDocId: t.captureDocId ?? null,
+        referenceImages: [],
+        sourceName: t.sourceName ?? null,
+        slots: taskSlots.length > 1 ? taskSlots : undefined,
+        autoPlace: t.autoPlace ?? autoPlace,
+        fitMode: t.fitMode || fitMode
+      });
+      setSelectedOutputTaskId(retried.id);
+      showToast("已重新提交生成任务", "info", undefined, false);
+    } catch (e) {
+      showToast(`重试失败: ${String(e)}`, "err");
+    }
+  };
+
+  const handleExportApiConfig = async () => {
+    try {
+      const target = await save({
+        title: "导出便携 API 配置文件（含 API Key，便于跨电脑迁移）",
+        defaultPath: "canvas-bridge-api-config.json",
+        filters: [{ name: "JSON 配置文件", extensions: ["json"] }]
+      });
+      if (!target) return;
+      const count = await api.exportApiConfig(String(target));
+      showToast(
+        `已导出 ${count} 个供应商配置（文件含明文 Key，请妥善保管）`,
+        "ok",
+        undefined,
+        false
+      );
+    } catch (e) {
+      showToast(`导出 API 配置失败: ${String(e)}`, "err", undefined, false);
+    }
+  };
+
+  const handleImportApiConfig = async () => {
+    try {
+      const picked = await open({
+        multiple: false,
+        title: "选择要导入的 API 配置文件（JSON）",
+        filters: [{ name: "JSON 配置文件", extensions: ["json"] }]
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const res = await api.importApiConfig(String(picked));
+      setSettings(res.settings);
+      const nextActive =
+        res.settings.profiles.find((p) => p.id === res.settings.activeProfileId) ||
+        res.settings.profiles[0];
+      if (nextActive) {
+        setSelectedModel(
+          nextActive.defaultModel || nextActive.imageModels[0] || nextActive.allModels[0] || ""
+        );
+        setEditingProfileId(nextActive.id);
+      }
+      showToast(
+        `已导入 API 配置（更新 ${res.updatedCount} · 新增 ${res.addedCount}，本机已加密保存）`,
+        "ok",
+        undefined,
+        false
+      );
+    } catch (e) {
+      showToast(`导入 API 配置失败: ${String(e)}`, "err", undefined, false);
     }
   };
 
@@ -654,8 +861,7 @@ export const App: React.FC = () => {
     try {
       const st = await api.resetBridgeConnection();
       setBridge(st);
-      pushLog("warn", "已重置桥接连接", "已清空挂起命令与文档状态，等待 Photoshop 重新连接");
-      showToast("已重置桥接连接，等待 Photoshop 重新连接", "info");
+      showToast("已重置桥接连接，等待 Photoshop 重新连接", "info", undefined, false);
     } catch (e) {
       showToast(`重置桥接失败: ${String(e)}`, "err");
     } finally {
@@ -668,14 +874,14 @@ export const App: React.FC = () => {
     try {
       const res = await api.installBridgePlugin();
       setPluginStatus(res);
-      pushLog(
+      showToast(
+        "桥接插件已安装，请重启 Photoshop 后打开「增效工具 → Canvas Bridge 桥接器」",
         "ok",
-        "Photoshop 桥接插件已安装",
-        res.installedPaths.join(" · ") || res.targets.join(" · ")
+        undefined,
+        false
       );
-      showToast("桥接插件已安装，请重启 Photoshop 后打开「增效工具 → Canvas Bridge 桥接器」", "ok");
     } catch (e) {
-      showToast(`安装桥接插件失败: ${String(e)}`, "err");
+      showToast(`安装桥接插件失败: ${String(e)}`, "err", undefined, false);
     } finally {
       setInstallingPlugin(false);
     }
@@ -697,20 +903,17 @@ export const App: React.FC = () => {
       try {
         const res = await api.installBridgePlugin();
         setPluginStatus(res);
-        pushLog(
-          "ok",
-          "桥接插件已安装（手动指定目录）",
-          res.installedPaths.join(" · ") || resolved
-        );
         showToast(
           "桥接插件已安装到指定目录，请重启 Photoshop 后打开「增效工具 → Canvas Bridge 桥接器」",
-          "ok"
+          "ok",
+          undefined,
+          false
         );
       } finally {
         setInstallingPlugin(false);
       }
     } catch (e) {
-      showToast(`手动指定目录失败: ${String(e)}`, "err");
+      showToast(`手动指定目录失败: ${String(e)}`, "err", undefined, false);
     }
   };
 
@@ -719,6 +922,38 @@ export const App: React.FC = () => {
     await persistSettings({ ...settings, customUxpDir: "" }, true);
     await refreshPluginStatus();
     showToast("已清除手动指定的 UXP 目录", "info");
+  };
+
+  const handleCheckUpdate = async (overrideSource?: UpdateSource) => {
+    const src = overrideSource || (settings?.updateSource as UpdateSource) || "auto";
+    setCheckingUpdate(true);
+    setUpdateStatusHint("正在检查更新…");
+    try {
+      const meta = await api.checkUpdate(src);
+      const nowIso = new Date().toISOString();
+      setSettings((prev) => (prev ? { ...prev, lastUpdateCheckAt: nowIso } : prev));
+      if (meta) {
+        setAvailableUpdate(meta);
+        setUpdateStatusHint(`发现新版本 v${meta.version}`);
+        setUpdateModalOpen(true);
+      } else {
+        setAvailableUpdate(null);
+        setUpdateStatusHint(`当前 v${appVersion} 已是最新版本`);
+        showToast(`当前 v${appVersion} 已是最新版本`, "ok", undefined, false);
+      }
+    } catch (e) {
+      const msg = String(e);
+      setUpdateStatusHint(`检查失败：${msg}`);
+      showToast(`检查更新失败：${msg}`, "err", undefined, false);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleSkipUpdateVersion = async (version: string) => {
+    if (!settings) return;
+    await persistSettings({ ...settings, skippedUpdateVersion: version }, true);
+    showToast(`已跳过 v${version} 的自动提醒`, "info");
   };
 
   const handleOpenDataDir = async () => {
@@ -767,8 +1002,7 @@ export const App: React.FC = () => {
       if (!picked || Array.isArray(picked)) return;
       const info = await api.changeDataDir(String(picked));
       setAppDataInfo(info);
-      pushLog("ok", "软件数据目录已切换", info.dataDir);
-      showToast(`软件数据目录已切换到：${info.dataDir}`, "ok");
+      showToast(`软件数据目录已切换到：${info.dataDir}`, "ok", undefined, false);
     } catch (e) {
       showToast(`切换数据目录失败: ${String(e)}`, "err");
     }
@@ -791,15 +1025,9 @@ export const App: React.FC = () => {
       return;
     }
     if (!polishProfile.polishModel.trim()) {
-      showToast("请先在提示词框左下角选择 AI 润饰模型", "err");
+      showToast("请先选择 AI 润饰模型", "err");
       return;
     }
-    const started = Date.now();
-    pushLog(
-      "info",
-      `开始 AI 润饰 · ${polishProfile.name}`,
-      `润饰模型=${polishProfile.polishModel} · 生图模型=${selectedModel} · 输入=${prompt.trim().length}字 · 修图模式=${!!(capture || refs.length > 0)}`
-    );
     setPolishing(true);
     try {
       const polished = await api.polishPrompt({
@@ -810,44 +1038,35 @@ export const App: React.FC = () => {
         isEdit: !!(capture || refs.length > 0)
       });
       setPrompt(polished);
-      showToast(
-        "提示词已 AI 润饰",
-        "ok",
-        `provider=${polishProfile.name} · 输出=${polished.length}字 · 耗时=${Date.now() - started}ms`
-      );
+      showToast("提示词已 AI 润饰", "ok", undefined, false);
     } catch (e) {
-      pushLog("error", `AI 润饰失败 · ${polishProfile.name}`, String(e));
-      showToast(String(e), "err");
+      showToast(String(e), "err", undefined, false);
     } finally {
       setPolishing(false);
     }
   };
 
-  const handlePlace = async (task: GenerationTask, img: GeneratedImage, overrideFit?: string) => {
-    const started = Date.now();
+  const handlePlace = async (
+    task: GenerationTask,
+    img: GeneratedImage,
+    overrideFit?: string,
+    preserveAspect = false
+  ) => {
     const targetFit = overrideFit || task.fitMode || fitMode;
-    pushLog(
-      "info",
-      "开始回贴 PS",
-      `image=${img.id} · task=${task.id} · fit=${targetFit} · bounds=${task.captureBounds ? `${task.captureBounds.left},${task.captureBounds.top},${task.captureBounds.width}×${task.captureBounds.height}` : "无"}`
-    );
     try {
       await api.placeImageToPs({
         imageId: img.id,
-        layerName: `AI · ${task.model}`,
+        layerName: `AI · ${img.model || task.model}`,
         fitMode: targetFit,
         bounds: task.captureBounds ?? null,
-        taskId: task.id
+        taskId: task.id,
+        expectedDocId: task.captureDocId ?? null,
+        preserveAspect
       });
       setTasks((prev) => prev.map((t) => (t.id === task.id ? { ...t, placed: true } : t)));
-      showToast(
-        "已回贴到 Photoshop 新图层",
-        "ok",
-        `image=${img.id} · 耗时=${Date.now() - started}ms`
-      );
+      showToast("已回贴到 Photoshop 新图层", "ok", undefined, false);
     } catch (e) {
-      pushLog("error", "回贴 PS 失败", `image=${img.id} · task=${task.id} · ${String(e)}`);
-      showToast(String(e), "err");
+      showToast(String(e), "err", undefined, false);
     }
   };
 
@@ -872,6 +1091,38 @@ export const App: React.FC = () => {
     try {
       await api.snapToPhotoshop();
       showToast("已吸附到 Photoshop 右侧", "ok");
+    } catch (e) {
+      showToast(String(e), "err");
+    }
+  };
+
+  const handleToggleLockPosition = async () => {
+    if (!settings) return;
+    try {
+      if (settings.followPsAnchor) {
+        const next = await api.unlockPsPosition();
+        setSettings(next);
+        showToast("已解除 PS 相对位置锁定", "info", undefined, false);
+      } else {
+        const next = await api.lockPsPosition();
+        setSettings(next);
+        showToast(
+          "已锁定当前位置并按比例跟随 PS（手动拖动可微调位置）",
+          "ok",
+          undefined,
+          false
+        );
+      }
+    } catch (e) {
+      showToast(String(e), "err");
+    }
+  };
+
+  const handleRelockPosition = async () => {
+    try {
+      const next = await api.lockPsPosition();
+      setSettings(next);
+      showToast("已更新并锁定当前相对 PS 位置", "ok", undefined, false);
     } catch (e) {
       showToast(String(e), "err");
     }
@@ -982,7 +1233,13 @@ export const App: React.FC = () => {
     await api.savePresets(next);
   };
 
-  const activeTasks = tasks;
+  const workspaceTasks = useMemo(() => {
+    const running = tasks.filter((t) => t.status === "running" || t.status === "pending");
+    const others = tasks
+      .filter((t) => t.status !== "running" && t.status !== "pending")
+      .slice(0, 6);
+    return [...running, ...others];
+  }, [tasks]);
   const hasSlotOverride = slotSelections.slice(0, count).some((s) => s !== null);
 
   return (
@@ -1007,6 +1264,16 @@ export const App: React.FC = () => {
           </span>
         </div>
         <div className="row gap-4">
+          {availableUpdate && (
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              title={`发现新版本 v${availableUpdate.version}，点击查看更新内容`}
+              onClick={() => setUpdateModalOpen(true)}
+            >
+              新版本 v{availableUpdate.version}
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-xs btn-icon-xs"
@@ -1023,6 +1290,20 @@ export const App: React.FC = () => {
               title="切换置顶模式：仅在 PS 前台置顶 / 全局置顶 / 普通窗口"
             >
               {dockLabel(settings.dockMode)}
+            </button>
+          )}
+          {settings && (
+            <button
+              type="button"
+              className={`btn btn-xs ${settings.followPsAnchor ? "btn-tint" : ""}`}
+              onClick={handleToggleLockPosition}
+              title={
+                settings.followPsAnchor
+                  ? "已按当前相对比例锁定跟随 PS 移动/缩放（不挡图层，手动拖动可微调；点击解锁）"
+                  : "把窗口放到不遮挡 PS 图层的理想位置后点击，按比例锁定跟随 PS 移动与缩放"
+              }
+            >
+              {settings.followPsAnchor ? "已锁位置" : "锁位置"}
             </button>
           )}
           <button
@@ -1085,9 +1366,23 @@ export const App: React.FC = () => {
       </nav>
 
       {/* Main Scrollable Area */}
-      <main className="main">
+      <main className={`main ${tab === "workspace" && isWideWorkbench ? "main-workbench" : ""}`}>
         {tab === "workspace" && (
-          <div className="stack gap-8">
+          <div className={isWideWorkbench ? "wb-split" : "workspace-layout"}>
+            <div className={isWideWorkbench ? "wb-input-pane" : "workspace-controls stack gap-8"}>
+              {isWideWorkbench && (
+                <div className="wb-pane-head">
+                  <span className="wb-stage-eyebrow">输入控制</span>
+                  <span className="muted-xs">Ctrl + Enter 快速生成</span>
+                </div>
+              )}
+              <div className={isWideWorkbench ? "wb-input-scroll stack gap-8" : "stack gap-8"}>
+            {bridge.bindError && (
+              <section className="bridge-error-banner">
+                <strong>本机桥接端口异常</strong>
+                <div>{bridge.bindError}</div>
+              </section>
+            )}
             {!bridge.connected &&
               pluginStatus &&
               (!pluginStatus.installed || pluginStatus.needsUpdate || bridge.psWindowFound) && (
@@ -1525,15 +1820,52 @@ export const App: React.FC = () => {
                 </div>
               </div>
 
-              <button type="button" className="btn btn-primary btn-run" onClick={handleGenerate}>
-                开始生成
-              </button>
+              {!isWideWorkbench && (
+                <button type="button" className="btn btn-primary btn-run" onClick={handleGenerate}>
+                  开始生成
+                </button>
+              )}
             </section>
+              </div>
+              {isWideWorkbench && (
+                <div className="wb-input-footer">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-run wb-run-btn"
+                    onClick={handleGenerate}
+                  >
+                    开始生成（{count} 张）
+                  </button>
+                </div>
+              )}
+            </div>
 
-            {/* 4. Live Queue & Recent Results */}
-            {activeTasks.length > 0 && (
-              <section className="stack gap-8">
-                {activeTasks.map((t) => (
+            {/* 4. Output Area: Wide Studio Workbench vs Narrow Companion Feed */}
+            {isWideWorkbench ? (
+              <OutputWorkbench
+                tasks={tasks}
+                selectedTaskId={selectedOutputTaskId}
+                onSelectTask={setSelectedOutputTaskId}
+                capture={capture}
+                originalUrlForTask={originalUrlForTask}
+                fullImagePreviews={fullImagePreviews}
+                onEnsureFullImage={ensureFullImage}
+                onEnsureOriginal={ensureOriginalForTask}
+                fitMode={fitMode}
+                onCompare={(task, img) => setCompareState({ open: true, image: img, task })}
+                onOverview={(task) => setOverviewTask(task)}
+                onPlace={handlePlace}
+                onRetry={handleRetryTask}
+                onCancel={(id) => api.cancelTask(id)}
+                onDelete={handleDeleteTask}
+                onOpenTaskFolder={handleOpenTaskFolder}
+                onReuse={handleReuseTask}
+                onGoHistory={() => setTab("history")}
+              />
+            ) : (
+              workspaceTasks.length > 0 && (
+                <section className="workspace-feed stack gap-8">
+                {workspaceTasks.map((t) => (
                   <div key={t.id} className={`task-card status-${t.status}`}>
                     <div className="row between gap-6">
                       <div className="task-title-wrap">
@@ -1549,6 +1881,16 @@ export const App: React.FC = () => {
                             onClick={() => setOverviewTask(t)}
                           >
                             总览
+                          </button>
+                        )}
+                        {(t.status === "failed" || t.status === "cancelled" || !!t.error) && (
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-sky"
+                            title="按原提示词、捕获图与模型重新提交"
+                            onClick={() => handleRetryTask(t)}
+                          >
+                            重试
                           </button>
                         )}
                         {t.status === "running" && (
@@ -1608,13 +1950,23 @@ export const App: React.FC = () => {
                     )}
                   </div>
                 ))}
-              </section>
+                {tasks.length > workspaceTasks.length && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setTab("history")}
+                  >
+                    查看全部 {tasks.length} 条历史记录 →
+                  </button>
+                )}
+                </section>
+              )
             )}
           </div>
         )}
 
         {tab === "history" && (
-          <div className="stack gap-8">
+          <div className="stack gap-8 history-tab-wrap">
             <div className="row between">
               <span className="label">生成记录（保留最近 80 条）</span>
               <div className="row gap-4">
@@ -1628,21 +1980,34 @@ export const App: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  className="btn btn-xs btn-ghost"
+                  className={`btn btn-xs ${confirmClearHistory ? "btn-danger" : "btn-ghost"}`}
                   onClick={async () => {
+                    if (!confirmClearHistory) {
+                      setConfirmClearHistory(true);
+                      if (clearConfirmTimer.current) {
+                        window.clearTimeout(clearConfirmTimer.current);
+                      }
+                      clearConfirmTimer.current = window.setTimeout(
+                        () => setConfirmClearHistory(false),
+                        3000
+                      );
+                      return;
+                    }
+                    setConfirmClearHistory(false);
                     await api.clearHistory();
                     setTasks((prev) => prev.filter((t) => t.status === "running"));
-                    showToast("已清空已完成历史", "info");
+                    showToast("已清空已完成历史（已归档备份图保留）", "info");
                   }}
                 >
-                  清空历史
+                  {confirmClearHistory ? "确认清空？" : "清空历史"}
                 </button>
               </div>
             </div>
             {tasks.length === 0 ? (
               <div className="empty-box">暂无生成历史记录。</div>
             ) : (
-              tasks.map((t) => (
+              <div className="history-grid">
+              {tasks.map((t) => (
                 <div key={t.id} className={`task-card status-${t.status}`}>
                   <div className="row between gap-6">
                     <div className="task-title-wrap">
@@ -1660,6 +2025,16 @@ export const App: React.FC = () => {
                           总览
                         </button>
                       )}
+                      {(t.status === "failed" || t.status === "cancelled" || !!t.error) && (
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-sky"
+                          title="按原提示词、捕获图与模型重新提交"
+                          onClick={() => handleRetryTask(t)}
+                        >
+                          重试
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-xs"
@@ -1671,12 +2046,7 @@ export const App: React.FC = () => {
                       <button
                         type="button"
                         className="btn btn-xs"
-                        onClick={() => {
-                          setPrompt(t.prompt);
-                          setSelectedModel(t.model);
-                          setTab("workspace");
-                          showToast("已复用提示词和模型", "info");
-                        }}
+                        onClick={() => handleReuseTask(t)}
                       >
                         复用
                       </button>
@@ -1720,24 +2090,48 @@ export const App: React.FC = () => {
                     </div>
                   )}
                 </div>
-              ))
+              ))}
+              </div>
             )}
           </div>
         )}
 
         {tab === "logs" && (
-          <LogPanel logs={logs} onClear={() => setLogs([])} onOpenLogsDir={handleOpenLogsDir} />
+          <div className="panel-constrain">
+            <LogPanel logs={logs} onClear={() => setLogs([])} onOpenLogsDir={handleOpenLogsDir} />
+          </div>
         )}
 
         {tab === "suppliers" && settings && editingProfile && (
-          <div className="stack gap-8">
+          <div className="suppliers-layout">
             {/* 供应商列表：内置 OpenAI / Gemini 与可改名的自定义供应商 */}
             <section className="card">
-              <div className="row between mb-6">
+              <div className="row between wrap gap-6 mb-6">
                 <span className="label">AI 供应商 · 内置与自定义</span>
-                <button type="button" className="btn btn-xs btn-tint" onClick={() => addNewProfile()}>
-                  ＋ 自定义供应商
-                </button>
+                <div className="row gap-4">
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    title="导出便携 API 配置文件（JSON），可用于迁移到其他电脑"
+                    onClick={handleExportApiConfig}
+                  >
+                    导出 API
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    title="从导出的 API 配置文件导入并合并供应商与 Key（导入后本机自动加密）"
+                    onClick={handleImportApiConfig}
+                  >
+                    导入 API
+                  </button>
+                  <button type="button" className="btn btn-xs btn-tint" onClick={() => addNewProfile()}>
+                    ＋ 自定义
+                  </button>
+                </div>
+              </div>
+              <div className="backup-hint mb-6">
+                本机 API Key 已使用 Windows DPAPI 自动加密存储，无法直接拷贝到其他电脑解密；换机或备份请使用上方「导出 API / 导入 API」。
               </div>
               <div className="stack gap-6">
                 {supplierGroups.map((group) => (
@@ -1845,7 +2239,7 @@ export const App: React.FC = () => {
                 </label>
 
                 <label className="field">
-                  <span>API Key（仅保存在本机）</span>
+                  <span>API Key（本机 DPAPI 加密保存）</span>
                   <div className="row gap-6">
                     <input
                       className="input flex-1"
@@ -1927,13 +2321,32 @@ export const App: React.FC = () => {
         )}
 
         {tab === "settings" && settings && (
-          <div className="stack gap-8">
+          <div className="settings-layout">
+            <div className="settings-col">
             {/* 软件数据目录：设置/API Key/历史记录等小文件 */}
             <section className="card">
               <span className="label mb-6">软件数据目录</span>
               <div className="stack gap-8">
                 <div className="backup-hint">
-                  保存软件设置（含 API Key）、历史记录、提示词、预设与图片索引等小文件；图片大文件放在下面的「图片保存目录」。
+                  默认随软件安装目录落盘为 <code>&lt;安装目录&gt;\AppData</code>（默认 <code>D:\Canvas Bridge PS\AppData</code>），保存设置（API Key 已 DPAPI 加密）、历史记录、提示词、预设、图片索引与日志；图片大文件存放在下方的 <code>Images</code> 目录，二者清晰分离。
+                </div>
+                <div className="row wrap gap-4">
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-tint"
+                    title="导出便携 API 配置文件（JSON），方便迁移到其他电脑导入"
+                    onClick={handleExportApiConfig}
+                  >
+                    导出 API 配置 (.json)
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    title="导入便携 API 配置文件并自动加密保存到本机"
+                    onClick={handleImportApiConfig}
+                  >
+                    导入 API 配置 (.json)
+                  </button>
                 </div>
                 <div className="row gap-6">
                   <input
@@ -1987,11 +2400,23 @@ export const App: React.FC = () => {
                   <div className="row gap-6">
                     <input
                       className="input flex-1"
-                      value={settings.backupDir}
-                      onChange={(e) =>
-                        persistSettings({ ...settings, backupDir: e.target.value }, true)
-                      }
-                      placeholder="例如 D:\\AI备份\\CanvasBridgePS"
+                      value={backupDirDraft}
+                      onChange={(e) => setBackupDirDraft(e.target.value)}
+                      onBlur={() => {
+                        const trimmed = backupDirDraft.trim();
+                        if (trimmed !== settings.backupDir) {
+                          persistSettings({ ...settings, backupDir: trimmed }, true);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          const trimmed = backupDirDraft.trim();
+                          if (trimmed !== settings.backupDir) {
+                            persistSettings({ ...settings, backupDir: trimmed }, true);
+                          }
+                        }
+                      }}
+                      placeholder="例如 D:\\Canvas Bridge PS\\Images"
                     />
                     <button
                       type="button"
@@ -2089,6 +2514,82 @@ export const App: React.FC = () => {
               </div>
             </section>
 
+            {/* 软件更新与更新源选择 */}
+            <section className="card">
+              <div className="row between wrap gap-6 mb-6">
+                <span className="label">软件更新 · v{appVersion}</span>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-primary"
+                  disabled={checkingUpdate}
+                  onClick={() => handleCheckUpdate()}
+                >
+                  {checkingUpdate ? "检查中…" : "检查更新"}
+                </button>
+              </div>
+              <div className="stack gap-8">
+                <div className="field">
+                  <span>更新源（支持 GitHub 发版自动同步 Gitee 国内镜像）</span>
+                  <div className="segmented compact">
+                    {(
+                      [
+                        { id: "auto", label: "自动（Gitee 优先）" },
+                        { id: "gitee", label: "Gitee 国内镜像" },
+                        { id: "github", label: "GitHub" }
+                      ] as Array<{ id: UpdateSource; label: string }>
+                    ).map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`seg-btn ${(settings.updateSource || "auto") === item.id ? "active" : ""}`}
+                        onClick={() =>
+                          persistSettings({ ...settings, updateSource: item.id }, true)
+                        }
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="check-label">
+                  <input
+                    type="checkbox"
+                    checked={settings.autoCheckUpdate !== false}
+                    onChange={(e) =>
+                      persistSettings({ ...settings, autoCheckUpdate: e.target.checked }, true)
+                    }
+                  />
+                  <span>启动时自动检查新版本（通过 minisign 签名校验安全升级）</span>
+                </label>
+
+                <div className="backup-hint">
+                  <div>
+                    状态：{updateStatusHint || (availableUpdate ? `发现新版本 v${availableUpdate.version}` : "尚未检查")}
+                    {settings.lastUpdateCheckAt
+                      ? ` · 上次检查：${formatPromptHistoryTime(settings.lastUpdateCheckAt)}`
+                      : ""}
+                  </div>
+                  {settings.skippedUpdateVersion && (
+                    <div className="pt-4">
+                      已跳过版本：v{settings.skippedUpdateVersion}{" "}
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() =>
+                          persistSettings({ ...settings, skippedUpdateVersion: "" }, true)
+                        }
+                      >
+                        取消跳过
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </section>
+            </div>
+
+            <div className="settings-col">
             {/* Photoshop 置顶联动与捕获设置 */}
             <section className="card">
               <span className="label mb-6">Photoshop 置顶联动与捕获设置</span>
@@ -2109,12 +2610,47 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
+                <div className="row between wrap gap-6">
+                  <label className="check-label">
+                    <input
+                      type="checkbox"
+                      checked={!!settings.followPsAnchor}
+                      onChange={() => handleToggleLockPosition()}
+                    />
+                    <span>锁定当前相对位置，按比例跟随 PS 移动与缩放（类似插件停靠，不挡图层）</span>
+                  </label>
+                  {settings.followPsAnchor && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-tint"
+                      onClick={handleRelockPosition}
+                    >
+                      重新记录当前位置
+                    </button>
+                  )}
+                </div>
+                {settings.followPsAnchor && settings.followAnchor && (
+                  <div className="backup-hint">
+                    已锁定相对 PS 锚点：X {(settings.followAnchor.rx * 100).toFixed(1)}% · Y{" "}
+                    {(settings.followAnchor.ry * 100).toFixed(1)}% · 宽{" "}
+                    {(settings.followAnchor.rw * 100).toFixed(1)}% · 高{" "}
+                    {(settings.followAnchor.rh * 100).toFixed(1)}%（手动拖动/缩放伴侣窗口会自动更新锚点）
+                  </div>
+                )}
+
                 <label className="check-label">
                   <input
                     type="checkbox"
                     checked={settings.autoSnapPs}
                     onChange={(e) =>
-                      persistSettings({ ...settings, autoSnapPs: e.target.checked }, true)
+                      persistSettings(
+                        {
+                          ...settings,
+                          autoSnapPs: e.target.checked,
+                          followPsAnchor: e.target.checked ? false : settings.followPsAnchor
+                        },
+                        true
+                      )
                     }
                   />
                   <span>跟随 Photoshop 窗口移动/缩放自动贴齐右边缘</span>
@@ -2213,7 +2749,13 @@ export const App: React.FC = () => {
                     整图捕获与原图备份的原始像素体积上限，默认 128 MB；4K 画布约 67 MB，超大画布可继续调高。
                   </div>
                 </div>
+              </div>
+            </section>
 
+            {/* Photoshop 桥接插件与连接状态 */}
+            <section className="card">
+              <span className="label mb-6">Photoshop 桥接插件与本机连接</span>
+              <div className="stack gap-8">
                 <div className="bridge-plugin-box">
                   <div className="row between wrap gap-6">
                     <div>
@@ -2281,6 +2823,7 @@ export const App: React.FC = () => {
 
                 <div className="bridge-info-box">
                   <div>本机桥接端口：<code>http://127.0.0.1:{bridge.port}</code></div>
+                  {bridge.bindError && <div className="task-error">{bridge.bindError}</div>}
                   <div>PS 桥接插件状态：{bridge.connected ? "已连接" : "未连接（请在 PS 菜单「增效工具 → Canvas Bridge 桥接器」打开）"}</div>
                   <div>PS 窗口探测：{bridge.psWindowFound ? "已检测到 Photoshop 主窗口" : "未检测到运行中的 Photoshop"}</div>
                   <div className="row between wrap gap-6 pt-4">
@@ -2309,6 +2852,7 @@ export const App: React.FC = () => {
                 </div>
               </div>
             </section>
+            </div>
           </div>
         )}
       </main>
@@ -2422,6 +2966,9 @@ export const App: React.FC = () => {
       <CompareModal
         open={compareState.open}
         generated={compareState.image}
+        generatedFullUrl={
+          compareState.image ? fullImagePreviews[compareState.image.id] || null : null
+        }
         results={compareState.task?.results || []}
         originalUrl={originalUrlForTask(compareState.task)}
         modelName={compareState.image?.model || compareState.task?.model || ""}
@@ -2430,12 +2977,18 @@ export const App: React.FC = () => {
         onSwitchImage={(img) =>
           setCompareState((prev) => (prev.task ? { ...prev, image: img } : prev))
         }
-        onPlace={(fm) => {
+        onPlace={(fm, keepAspect) => {
           if (compareState.task && compareState.image) {
-            handlePlace(compareState.task, compareState.image, fm);
+            handlePlace(compareState.task, compareState.image, fm, keepAspect);
           }
         }}
         onClose={() => setCompareState({ open: false, image: null, task: null })}
+      />
+      <UpdateModal
+        open={updateModalOpen}
+        metadata={availableUpdate}
+        onSkip={handleSkipUpdateVersion}
+        onClose={() => setUpdateModalOpen(false)}
       />
     </div>
   );

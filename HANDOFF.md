@@ -37,8 +37,8 @@
 - `install-bridge.ps1` 为开发/备用脚本，正式流程使用应用内一键安装。
 
 ### 打包配置
-- `src-tauri/tauri.conf.json`：Windows NSIS 当前用户安装（`installMode: currentUser`，不需要管理员权限）。
-- `src-tauri/capabilities/default.json`：窗口与文件夹选择对话框权限。
+- `src-tauri/tauri.conf.json` + `src-tauri/nsis/installer-hooks.nsh`：Windows NSIS 当前用户安装（`installMode: currentUser`，默认安装到 `D:\Canvas Bridge PS`，无 D 盘时自动回退，并在安装目录预建 `AppData` 与 `Images` 目录）。
+- `src-tauri/capabilities/default.json`：窗口与文件夹/文件保存对话框权限。
 
 ## 3. 当前状态（2026-12-25）
 
@@ -51,7 +51,8 @@
 - [x] 桥接插件内嵌、一键安装/重装/手动指定目录、支持标准版与常见便携版用户 UXP 目录探测。
 - [x] 桥接稳定性：大图上传重试、请求超时、重置桥接按钮、轻量元数据回传、阻塞线程 PNG 编码。
 - [x] 日志增强：详细工作信息 + 持久化按天文件 + `app:log` 实时推送 + 复制日志 / 打开日志目录。
-- [x] 构建验证：`cargo test` 12/12 通过、`npm run build` 通过、NSIS 当前用户安装包可正常生成。
+- [x] API Key 安全与跨机迁移：本机 `settings.json` 使用 Windows DPAPI 自动加密保存，并提供「导出 / 导入 API 配置 (.json)」用于跨电脑迁移与合并。
+- [x] 桥接与任务加固：移除宽松 CORS 并增加本机 Origin 防护、单实例防双开、端口占用报错提示、回贴目标文档防错贴与等比缩放、`JoinSet` 真取消与 Gemini 多张并发、一键重试、历史原尺寸大图对比与原子写盘。
 
 ## 4. 常用命令
 
@@ -72,7 +73,7 @@ npm run tauri build -- --bundles nsis       # 当前用户 NSIS 安装包
 ## 5. 关键约定与后续方向
 
 ### 约定
-- **API Key 当前明文保存在 `settings.json`**，日志中不输出 Key；不要把该文件提交或外传。
+- **本机 API Key 已通过 Windows DPAPI 加密存储在 `settings.json`**；跨电脑迁移请使用应用内「导出 API 配置 / 导入 API 配置 (.json)」，导出的迁移文件含明文 Key 请勿提交或外传。
 - 图片缓存必须存放在图片保存目录，不要重新在 AppData 写大图。
 - 支持边界：Photoshop 2025（26.0）+ 且保留 UXP 运行时的版本；裁剪掉 UXP 的绿色版无法加载插件。
 - 改动 `uxp-bridge/` 后，用户侧需在设置里「重新安装」桥接插件并重启 Photoshop；版本保持与主程序联动。
@@ -80,6 +81,5 @@ npm run tauri build -- --bundles nsis       # 当前用户 NSIS 安装包
 ### 可继续推进
 1. Adobe 官方 `.ccx` 签名包与上架/私有分发流程（长期最稳）。
 2. 更换「图片保存目录」时自动迁移旧日期目录与 `.cache`。
-3. API Key 使用 Windows 凭据管理器 / DPAPI 加密存储。
-4. 折叠模式 / 全局热键呼出与更细的桥接诊断面板。
-5. 后续增加插件版本升级检测与半自动更新提示。
+3. 折叠模式 / 全局热键呼出与更细的桥接诊断面板。
+4. 后续增加插件版本升级检测与半自动更新提示。

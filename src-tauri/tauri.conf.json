@@ -30,6 +30,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": ["nsis"],
     "icon": [
       "icons/icon.ico",
@@ -37,8 +38,18 @@
     ],
     "windows": {
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerHooks": "./nsis/installer-hooks.nsh"
       }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEYyRUNFQTU0QTM5OEE0NjkKUldScHBKaWpWT3JzOGlWYlh0OUpNeklwMnhhVmM3OU9jcFJ3REYzOXNWRmR4QWlRSUFLVkhHSnkK",
+      "endpoints": [
+        "https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/raw/update/latest-cn.json",
+        "https://github.com/SkyblueeeLabs/Canvas-Bridge-PS-Releases/releases/latest/download/latest.json"
+      ]
     }
   }
 }

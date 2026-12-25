@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  ApiConfigImportResult,
   AppDataInfo,
   AppSettings,
   BridgePluginStatus,
@@ -11,12 +12,16 @@ import type {
   PromptHistoryItem,
   PromptPreset,
   ProviderProfile,
-  SelectionBounds
+  SelectionBounds,
+  UpdateMetadata,
+  UpdateSource
 } from "./types";
 
 export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings) => invoke<AppSettings>("save_settings", { settings }),
+  exportApiConfig: (path: string) => invoke<number>("export_api_config", { path }),
+  importApiConfig: (path: string) => invoke<ApiConfigImportResult>("import_api_config", { path }),
   getAppDataInfo: () => invoke<AppDataInfo>("get_app_data_info"),
   changeDataDir: (path: string) => invoke<AppDataInfo>("change_data_dir", { path }),
   openDataDir: () => invoke<void>("open_data_dir"),
@@ -39,19 +44,25 @@ export const api = {
     invoke<CapturedImage>("capture_from_ps", { mode, maxEdge }),
   getCapturePreview: (captureId: string) =>
     invoke<string>("get_capture_preview", { captureId }),
+  getImagePreview: (imageId: string) =>
+    invoke<string>("get_image_preview", { imageId }),
   placeImageToPs: (params: {
     imageId: string;
     layerName?: string;
     fitMode?: string;
     bounds?: SelectionBounds | null;
     taskId?: string;
+    expectedDocId?: number | null;
+    preserveAspect?: boolean;
   }) =>
     invoke<{ ok: boolean; layerName?: string }>("place_image_to_ps", {
       imageId: params.imageId,
       layerName: params.layerName,
       fitMode: params.fitMode,
       bounds: params.bounds ?? null,
-      taskId: params.taskId
+      taskId: params.taskId,
+      expectedDocId: params.expectedDocId ?? null,
+      preserveAspect: params.preserveAspect ?? false
     }),
   fetchProviderModels: (profile: ProviderProfile) =>
     invoke<FetchModelsResult>("fetch_provider_models", { profile }),
@@ -66,5 +77,10 @@ export const api = {
     invoke<GenerationTask>("submit_generation", { req }),
   cancelTask: (taskId: string) => invoke<void>("cancel_task", { taskId }),
   snapToPhotoshop: () => invoke<void>("snap_to_photoshop"),
-  focusPhotoshop: () => invoke<boolean>("focus_photoshop")
+  lockPsPosition: () => invoke<AppSettings>("lock_ps_position"),
+  unlockPsPosition: () => invoke<AppSettings>("unlock_ps_position"),
+  focusPhotoshop: () => invoke<boolean>("focus_photoshop"),
+  getAppVersion: () => invoke<string>("get_app_version"),
+  checkUpdate: (source?: UpdateSource) =>
+    invoke<UpdateMetadata | null>("check_update", { source: source ?? null })
 };

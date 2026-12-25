@@ -17,12 +17,32 @@ export interface ProviderProfile {
 
 export type DockMode = "smart-ps-top" | "always-on-top" | "normal";
 
+export interface FollowAnchor {
+  rx: number;
+  ry: number;
+  rw: number;
+  rh: number;
+}
+
+export type UpdateSource = "auto" | "gitee" | "github";
+
+export interface UpdateMetadata {
+  currentVersion: string;
+  version: string;
+  date?: string | null;
+  body?: string | null;
+  rawJson: Record<string, unknown>;
+  rid: number;
+}
+
 export interface AppSettings {
   profiles: ProviderProfile[];
   activeProfileId: string;
   activePolishProfileId: string;
   dockMode: DockMode;
   autoSnapPs: boolean;
+  followPsAnchor?: boolean;
+  followAnchor?: FollowAnchor | null;
   autoPlaceAfterGen: boolean;
   returnFocusToPs: boolean;
   captureMaxEdge: number;
@@ -36,6 +56,10 @@ export interface AppSettings {
   keepPlacedOnly: boolean;
   keepLatestOnly: boolean;
   builtinSeedVersion: number;
+  autoCheckUpdate?: boolean;
+  updateSource?: UpdateSource;
+  skippedUpdateVersion?: string;
+  lastUpdateCheckAt?: string | null;
 }
 
 export interface SelectionBounds {
@@ -64,6 +88,7 @@ export interface BridgeStatus {
   lastSeenMs?: number | null;
   doc: PsDocSnapshot;
   psWindowFound: boolean;
+  bindError?: string | null;
 }
 
 export interface BridgePluginStatus {
@@ -91,6 +116,7 @@ export interface CapturedImage {
   bounds: SelectionBounds;
   isSelection: boolean;
   docTitle: string;
+  docId?: number | null;
   previewDataUrl: string;
 }
 
@@ -119,6 +145,7 @@ export interface GenerateRequest {
   captureBounds?: SelectionBounds | null;
   referenceImages: Array<{ name: string; mime: string; base64: string }>;
   sourceName?: string | null;
+  captureDocId?: number | null;
   slots?: GenerationSlot[];
   autoPlace: boolean;
   fitMode: string;
@@ -147,10 +174,24 @@ export interface GenerationTask {
   results: GeneratedImage[];
   captureId?: string | null;
   captureBounds?: SelectionBounds | null;
+  captureDocId?: number | null;
   sourceName?: string | null;
+  profileId?: string;
+  slots?: GenerationSlot[];
+  aspectRatio?: string;
+  resolutionTier?: string;
+  count?: number;
+  autoPlace?: boolean;
   fitMode: string;
   placed: boolean;
   durationMs?: number | null;
+}
+
+export interface ApiConfigImportResult {
+  settings: AppSettings;
+  totalInFile: number;
+  updatedCount: number;
+  addedCount: number;
 }
 
 export interface PromptPreset {

@@ -6,16 +6,16 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use image::{ImageBuffer, ImageFormat, Rgb, Rgba};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, Mutex, Notify};
-use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 use crate::logger;
@@ -59,6 +59,7 @@ struct UploadCaptureQuery {
     bottom: i32,
     is_selection: String,
     doc_title: Option<String>,
+    doc_id: Option<String>,
 }
 
 struct BridgeInner {
@@ -67,6 +68,7 @@ struct BridgeInner {
     last_seen_ms: Option<i64>,
     doc: PsDocSnapshot,
     port: u16,
+    bind_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -86,6 +88,7 @@ impl PsBridgeHub {
                 last_seen_ms: None,
                 doc: PsDocSnapshot::default(),
                 port,
+                bind_error: None,
             })),
             notify: Arc::new(Notify::new()),
             storage,
@@ -126,6 +129,7 @@ impl PsBridgeHub {
             last_seen_ms: guard.last_seen_ms,
             doc: guard.doc.clone(),
             ps_window_found,
+            bind_error: guard.bind_error.clone(),
         }
     }
 
@@ -178,6 +182,7 @@ impl PsBridgeHub {
     pub fn spawn_server(self) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let port = { self.inner.lock().await.port };
+            let hub_for_err = self.clone();
             let app = Router::new()
                 .route("/bridge/health", get(health_handler))
                 .route("/bridge/poll", post(poll_handler))
@@ -188,21 +193,69 @@ impl PsBridgeHub {
                     post(upload_capture_handler).layer(DefaultBodyLimit::disable()),
                 )
                 .route("/bridge/image/{id}", get(get_image_handler))
-                .layer(CorsLayer::permissive())
+                .layer(middleware::from_fn(origin_guard))
                 .with_state(self);
 
             let addr = format!("127.0.0.1:{}", port);
             match tokio::net::TcpListener::bind(&addr).await {
                 Ok(listener) => {
+                    hub_for_err.inner.lock().await.bind_error = None;
                     let _ = axum::serve(listener, app).await;
                 }
                 Err(err) => {
+                    let msg = format!("本机桥接端口 {} 已被占用或无法监听：{}", addr, err);
+                    hub_for_err.inner.lock().await.bind_error = Some(msg.clone());
                     eprintln!("[CanvasBridge] Failed to bind {}: {}", addr, err);
-                    logger::error("本机桥接服务启动失败", Some(&format!("{} · {}", addr, err)));
+                    logger::error("本机桥接服务启动失败", Some(&msg));
                 }
             }
         })
     }
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    if o.is_empty() || o == "null" {
+        return true;
+    }
+    o == "tauri://localhost"
+        || o == "http://tauri.localhost"
+        || o == "https://tauri.localhost"
+        || o == "http://127.0.0.1"
+        || o.starts_with("http://127.0.0.1:")
+        || o == "http://localhost"
+        || o.starts_with("http://localhost:")
+}
+
+/// 拦截浏览器跨站请求，避免外部网页通过 localhost 访问桥接接口
+async fn origin_guard(req: Request, next: Next) -> Response {
+    if let Some(site) = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+    {
+        if site.eq_ignore_ascii_case("cross-site") {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Forbidden cross-site request" })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(origin) = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !is_allowed_origin(origin) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Forbidden origin" })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
 }
 
 async fn health_handler() -> impl IntoResponse {
@@ -326,7 +379,7 @@ async fn upload_capture_handler(
         }
         let png_bytes = cursor.into_inner();
         let capture_id = format!("cap_{}", Uuid::new_v4().simple());
-        storage.save_png(&capture_id, &png_bytes)?;
+        storage.save_png(&capture_id, png_bytes)?;
         Ok(capture_id)
     })
     .await
@@ -350,6 +403,11 @@ async fn upload_capture_handler(
         }
     };
 
+    let parsed_doc_id = q
+        .doc_id
+        .as_deref()
+        .and_then(|s| s.trim().parse::<i64>().ok());
+
     let captured = CapturedImage {
         id: capture_id,
         width: w,
@@ -366,6 +424,7 @@ async fn upload_capture_handler(
         },
         is_selection: q.is_selection == "1",
         doc_title: q.doc_title.unwrap_or_else(|| "Untitled".to_string()),
+        doc_id: parsed_doc_id,
         preview_data_url: String::new(),
     };
 
@@ -379,5 +438,21 @@ async fn get_image_handler(
     match hub.storage.read_png(&id) {
         Ok(bytes) => ([(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_origin_guard_allows_local_and_blocks_external() {
+        assert!(is_allowed_origin(""));
+        assert!(is_allowed_origin("null"));
+        assert!(is_allowed_origin("tauri://localhost"));
+        assert!(is_allowed_origin("http://127.0.0.1:1517"));
+        assert!(is_allowed_origin("http://localhost:1517"));
+        assert!(!is_allowed_origin("https://evil.example.com"));
+        assert!(!is_allowed_origin("http://127.0.0.1.evil.com"));
     }
 }

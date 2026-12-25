@@ -10,11 +10,12 @@
   },
   "icons": [
     {
-      "width": 64,
-      "height": 64,
-      "path": "icon.png",
+      "width": 24,
+      "height": 24,
+      "path": "icons/plugin.png",
       "scale": [1, 2],
-      "theme": ["all"]
+      "theme": ["darkest", "dark", "medium", "lightest", "light"],
+      "species": ["pluginList"]
     }
   ],
   "entrypoints": [
@@ -30,11 +31,12 @@
       "preferredFloatingSize": { "width": 260, "height": 160 },
       "icons": [
         {
-          "width": 64,
-          "height": 64,
-          "path": "icon.png",
+          "width": 23,
+          "height": 23,
+          "path": "icons/panel.png",
           "scale": [1, 2],
-          "theme": ["all"]
+          "theme": ["darkest", "dark", "medium", "lightest", "light"],
+          "species": ["toolbar", "generic"]
         }
       ]
     }

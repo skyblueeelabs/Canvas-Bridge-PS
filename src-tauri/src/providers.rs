@@ -1,4 +1,5 @@
 use std::io::Cursor;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
@@ -6,8 +7,13 @@ use image::ImageFormat;
 use reqwest::multipart::{Form, Part};
 use reqwest::Client;
 use serde_json::{json, Value};
+use tokio::task::JoinSet;
 
 use crate::models::{FetchModelsResult, GenerateRequest, ProviderProfile, ProviderProtocol};
+
+const TIMEOUT_MODELS: Duration = Duration::from_secs(35);
+const TIMEOUT_POLISH: Duration = Duration::from_secs(45);
+const TIMEOUT_IMAGE_GEN: Duration = Duration::from_secs(240);
 
 pub struct DecodedImage {
     pub png_bytes: Vec<u8>,
@@ -106,6 +112,7 @@ pub async fn fetch_models(client: &Client, profile: &ProviderProfile) -> Result<
             }
             let resp = client
                 .get(&url)
+                .timeout(TIMEOUT_MODELS)
                 .bearer_auth(profile.api_key.trim())
                 .send()
                 .await
@@ -137,6 +144,7 @@ pub async fn fetch_models(client: &Client, profile: &ProviderProfile) -> Result<
             };
             let resp = client
                 .get(&url)
+                .timeout(TIMEOUT_MODELS)
                 .header("x-goog-api-key", profile.api_key.trim())
                 .bearer_auth(profile.api_key.trim())
                 .send()
@@ -343,14 +351,20 @@ async fn generate_openai_compat(
     } else {
         // Image-to-Image via /v1/images/edits
         let url = openai_v1_url(&profile.base_url, "images/edits");
-        match edit_openai_multipart(client, &url, profile, model, req, input_images, count, size).await
-        {
+        let edit_ctx = OpenAiEditCtx {
+            url: &url,
+            profile,
+            model,
+            prompt: &req.prompt,
+            input_images,
+            count,
+            size,
+        };
+        match edit_openai_multipart(client, &edit_ctx).await {
             Ok(v) => v,
             Err(first) if first.is_encoding_mismatch() => {
                 // 部分中转（如蚂蚁 MaaS）无法转换 multipart，改为 JSON + data URL 提交
-                match edit_openai_json(client, &url, profile, model, req, input_images, count, size)
-                    .await
-                {
+                match edit_openai_json(client, &edit_ctx).await {
                     Ok(v) => v,
                     Err(second) => {
                         return Err(anyhow!(
@@ -372,7 +386,13 @@ async fn generate_openai_compat(
                 let raw = decode_base64_image(b64)?;
                 out.push(normalize_to_png(&raw)?);
             } else if let Some(img_url) = item.get("url").and_then(|v| v.as_str()) {
-                let dl = client.get(img_url).send().await?.bytes().await?;
+                let dl = client
+                    .get(img_url)
+                    .timeout(TIMEOUT_IMAGE_GEN)
+                    .send()
+                    .await?
+                    .bytes()
+                    .await?;
                 out.push(normalize_to_png(&dl)?);
             }
         }
@@ -387,6 +407,16 @@ async fn generate_openai_compat(
     Ok(out)
 }
 
+struct OpenAiEditCtx<'a> {
+    url: &'a str,
+    profile: &'a ProviderProfile,
+    model: &'a str,
+    prompt: &'a str,
+    input_images: &'a [(String, String, Vec<u8>)],
+    count: u8,
+    size: Option<&'a str>,
+}
+
 async fn generate_openai_text2image(
     client: &Client,
     profile: &ProviderProfile,
@@ -396,86 +426,100 @@ async fn generate_openai_text2image(
     size: Option<&str>,
 ) -> Result<Value, ApiFailure> {
     let url = openai_v1_url(&profile.base_url, "images/generations");
-    let mut payload = json!({
-        "model": model,
-        "prompt": req.prompt,
-        "n": count,
-    });
-    if let Some(obj) = payload.as_object_mut() {
-        if let Some(sz) = size {
-            // Only send size, never combine size + aspect_ratio
-            obj.insert("size".to_string(), Value::String(sz.to_string()));
+    let send_b64_param = !model.to_ascii_lowercase().starts_with("gpt-image");
+    let build_payload = |with_response_format: bool| {
+        let mut payload = json!({
+            "model": model,
+            "prompt": req.prompt,
+            "n": count,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(sz) = size {
+                // Only send size, never combine size + aspect_ratio
+                obj.insert("size".to_string(), Value::String(sz.to_string()));
+            }
+            if with_response_format {
+                obj.insert(
+                    "response_format".to_string(),
+                    Value::String("b64_json".to_string()),
+                );
+            }
         }
-        if !model.to_ascii_lowercase().starts_with("gpt-image") {
-            obj.insert("response_format".to_string(), Value::String("b64_json".to_string()));
-        }
-    }
+        payload
+    };
 
     let resp = client
         .post(&url)
+        .timeout(TIMEOUT_IMAGE_GEN)
         .bearer_auth(profile.api_key.trim())
-        .json(&payload)
+        .json(&build_payload(send_b64_param))
         .send()
         .await;
-    parse_api_response(resp, "文生图接口").await
+    match parse_api_response(resp, "文生图接口").await {
+        Ok(v) => Ok(v),
+        Err(first) if send_b64_param && matches!(first.status, Some(400) | Some(422)) => {
+            // 部分国产厂商/中转不支持 response_format=b64_json，自动去掉该字段重试一次
+            let retry = client
+                .post(&url)
+                .timeout(TIMEOUT_IMAGE_GEN)
+                .bearer_auth(profile.api_key.trim())
+                .json(&build_payload(false))
+                .send()
+                .await;
+            parse_api_response(retry, "文生图接口").await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn edit_openai_multipart(
     client: &Client,
-    url: &str,
-    profile: &ProviderProfile,
-    model: &str,
-    req: &GenerateRequest,
-    input_images: &[(String, String, Vec<u8>)],
-    count: u8,
-    size: Option<&str>,
+    ctx: &OpenAiEditCtx<'_>,
 ) -> Result<Value, ApiFailure> {
     let mut form = Form::new()
-        .text("model", model.to_string())
-        .text("prompt", req.prompt.clone())
-        .text("n", count.to_string());
-    if let Some(sz) = size {
+        .text("model", ctx.model.to_string())
+        .text("prompt", ctx.prompt.to_string())
+        .text("n", ctx.count.to_string());
+    if let Some(sz) = ctx.size {
         form = form.text("size", sz.to_string());
     }
-    let field_name = if input_images.len() > 1 { "image[]" } else { "image" };
-    for (fname, mime, bytes) in input_images {
-        let part = Part::bytes(bytes.clone())
-            .file_name(fname.clone())
-            .mime_str(mime)
-            .unwrap_or_else(|_| Part::bytes(Vec::new()));
+    let field_name = if ctx.input_images.len() > 1 {
+        "image[]"
+    } else {
+        "image"
+    };
+    for (fname, mime, bytes) in ctx.input_images {
+        let base_part = Part::bytes(bytes.clone()).file_name(fname.clone());
+        let part = match base_part.mime_str(mime) {
+            Ok(p) => p,
+            Err(_) => Part::bytes(bytes.clone()).file_name(fname.clone()),
+        };
         form = form.part(field_name.to_string(), part);
     }
 
     let resp = client
-        .post(url)
-        .bearer_auth(profile.api_key.trim())
+        .post(ctx.url)
+        .timeout(TIMEOUT_IMAGE_GEN)
+        .bearer_auth(ctx.profile.api_key.trim())
         .multipart(form)
         .send()
         .await;
     parse_api_response(resp, "图生图接口(multipart)").await
 }
 
-async fn edit_openai_json(
-    client: &Client,
-    url: &str,
-    profile: &ProviderProfile,
-    model: &str,
-    req: &GenerateRequest,
-    input_images: &[(String, String, Vec<u8>)],
-    count: u8,
-    size: Option<&str>,
-) -> Result<Value, ApiFailure> {
-    let images: Vec<String> = input_images
+async fn edit_openai_json(client: &Client, ctx: &OpenAiEditCtx<'_>) -> Result<Value, ApiFailure> {
+    let images: Vec<String> = ctx
+        .input_images
         .iter()
         .map(|(_, mime, bytes)| to_data_url(mime, bytes))
         .collect();
     let mut payload = json!({
-        "model": model,
-        "prompt": req.prompt,
-        "n": count,
+        "model": ctx.model,
+        "prompt": ctx.prompt,
+        "n": ctx.count,
     });
     if let Some(obj) = payload.as_object_mut() {
-        if let Some(sz) = size {
+        if let Some(sz) = ctx.size {
             obj.insert("size".to_string(), Value::String(sz.to_string()));
         }
         let image_value = if images.len() == 1 {
@@ -487,8 +531,9 @@ async fn edit_openai_json(
     }
 
     let resp = client
-        .post(url)
-        .bearer_auth(profile.api_key.trim())
+        .post(ctx.url)
+        .timeout(TIMEOUT_IMAGE_GEN)
+        .bearer_auth(ctx.profile.api_key.trim())
         .json(&payload)
         .send()
         .await;
@@ -525,6 +570,7 @@ async fn generate_gemini(
         });
         let resp = client
             .post(&url)
+            .timeout(TIMEOUT_IMAGE_GEN)
             .header("x-goog-api-key", profile.api_key.trim())
             .bearer_auth(profile.api_key.trim())
             .json(&body)
@@ -586,11 +632,55 @@ async fn generate_gemini(
         "generationConfig": gen_cfg
     });
 
+    let count = req.count.clamp(1, 4) as usize;
+    let api_key = profile.api_key.trim().to_string();
+
+    if count == 1 {
+        return call_gemini_generate_once(client, &url, &api_key, &body).await;
+    }
+
+    // Gemini generateContent 单次通常只返回 1 张图，选 2/4 张时并发发起多路请求并支持整体取消
+    let mut set = JoinSet::new();
+    for _ in 0..count {
+        let c = client.clone();
+        let u = url.clone();
+        let k = api_key.clone();
+        let b = body.clone();
+        set.spawn(async move { call_gemini_generate_once(&c, &u, &k, &b).await });
+    }
+
+    let mut out = Vec::new();
+    let mut last_err: Option<anyhow::Error> = None;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(mut imgs)) => {
+                if let Some(first) = imgs.drain(..).next() {
+                    out.push(first);
+                }
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(e) => last_err = Some(anyhow!("Gemini 并发任务异常: {}", e)),
+        }
+    }
+
+    if out.is_empty() {
+        return Err(last_err.unwrap_or_else(|| anyhow!("Gemini 响应中未包含图片")));
+    }
+    Ok(out)
+}
+
+async fn call_gemini_generate_once(
+    client: &Client,
+    url: &str,
+    api_key: &str,
+    body: &Value,
+) -> Result<Vec<DecodedImage>> {
     let resp = client
-        .post(&url)
-        .header("x-goog-api-key", profile.api_key.trim())
-        .bearer_auth(profile.api_key.trim())
-        .json(&body)
+        .post(url)
+        .timeout(TIMEOUT_IMAGE_GEN)
+        .header("x-goog-api-key", api_key)
+        .bearer_auth(api_key)
+        .json(body)
         .send()
         .await?;
     let status = resp.status();
@@ -614,7 +704,8 @@ async fn generate_gemini(
             {
                 for part in cparts {
                     let inline = part.get("inlineData").or_else(|| part.get("inline_data"));
-                    if let Some(data) = inline.and_then(|i| i.get("data")).and_then(|d| d.as_str()) {
+                    if let Some(data) = inline.and_then(|i| i.get("data")).and_then(|d| d.as_str())
+                    {
                         let raw = decode_base64_image(data)?;
                         out.push(normalize_to_png(&raw)?);
                     }
@@ -812,6 +903,7 @@ pub async fn polish_prompt(
             });
             let resp = client
                 .post(&url)
+                .timeout(TIMEOUT_POLISH)
                 .bearer_auth(profile.api_key.trim())
                 .json(&body)
                 .send()
@@ -848,6 +940,7 @@ pub async fn polish_prompt(
             });
             let resp = client
                 .post(&url)
+                .timeout(TIMEOUT_POLISH)
                 .header("x-goog-api-key", profile.api_key.trim())
                 .bearer_auth(profile.api_key.trim())
                 .json(&body)

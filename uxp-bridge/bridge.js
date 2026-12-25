@@ -24,6 +24,7 @@
 
   let running = true;
   let pollGeneration = 0;
+  let activePollAbort = null;
 
   function setStatus(state, text) {
     if (statusDot) {
@@ -36,15 +37,25 @@
     if (logText) logText.textContent = msg;
   }
 
-  function withTimeout(promise, ms, label) {
+  function fetchWithTimeout(url, options, ms, label, externalController) {
+    const controller =
+      externalController ||
+      (typeof AbortController !== "undefined" ? new AbortController() : null);
+    const opts = Object.assign({}, options || {});
+    if (controller && controller.signal) {
+      opts.signal = controller.signal;
+    }
     return new Promise((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
+        if (controller) {
+          try { controller.abort(); } catch (_) {}
+        }
         reject(new Error(`${label}超时`));
       }, ms);
-      Promise.resolve(promise).then(
+      Promise.resolve(fetch(url, opts)).then(
         (value) => {
           if (settled) return;
           settled = true;
@@ -191,7 +202,8 @@
       right: String(srcBounds.right),
       bottom: String(srcBounds.bottom),
       isSelection: useSelection ? "1" : "0",
-      docTitle: snap.title
+      docTitle: snap.title,
+      docId: snap.documentId != null ? String(snap.documentId) : ""
     });
 
     const uploadUrl = `${BRIDGE_BASE}/bridge/upload-capture?${qs.toString()}`;
@@ -199,12 +211,13 @@
     let lastError = null;
     for (let attempt = 0; attempt < 3 && !meta; attempt++) {
       try {
-        const up = await withTimeout(
-          fetch(uploadUrl, {
+        const up = await fetchWithTimeout(
+          uploadUrl,
+          {
             method: "POST",
             headers: { "Content-Type": "application/octet-stream" },
             body: pixelBytes
-          }),
+          },
           30000,
           "上传捕获像素"
         );
@@ -243,7 +256,7 @@
   }
 
   async function handlePlaceImage(payload) {
-    const doc = app.activeDocument;
+    let doc = app.activeDocument;
     if (!doc) {
       throw new Error("Photoshop 当前没有打开的文档，无法回贴图层");
     }
@@ -252,8 +265,39 @@
     const layerName = String((payload && payload.layerName) || "Canvas Bridge AI");
     const fitMode = String((payload && payload.fitMode) || "selection");
     const targetBounds = payload && payload.bounds ? payload.bounds : null;
+    const expectedDocId =
+      payload && typeof payload.expectedDocId === "number" ? payload.expectedDocId : null;
+    const preserveAspect = !!(payload && payload.preserveAspect);
 
-    const res = await fetch(`${BRIDGE_BASE}/bridge/image/${encodeURIComponent(imageId)}`);
+    if (expectedDocId !== null && doc.id !== expectedDocId) {
+      let matched = null;
+      try {
+        const docs = app.documents || [];
+        for (let i = 0; i < docs.length; i++) {
+          if (docs[i] && docs[i].id === expectedDocId) {
+            matched = docs[i];
+            break;
+          }
+        }
+      } catch (_) {}
+      if (!matched) {
+        throw new Error("原捕获文档已关闭，请切换到目标文档后手动回贴，避免贴错文档");
+      }
+      await core.executeAsModal(
+        async () => {
+          app.activeDocument = matched;
+        },
+        { commandName: "Canvas Bridge 切换目标文档" }
+      );
+      doc = app.activeDocument;
+    }
+
+    const res = await fetchWithTimeout(
+      `${BRIDGE_BASE}/bridge/image/${encodeURIComponent(imageId)}`,
+      {},
+      20000,
+      "拉取生成图片"
+    );
     if (!res.ok) throw new Error(`拉取生成图片失败 (HTTP ${res.status})`);
     const arrayBuf = await res.arrayBuffer();
 
@@ -301,8 +345,13 @@
         if (cur && cur.width > 0 && cur.height > 0) {
           const wantW = desired.right - desired.left;
           const wantH = desired.bottom - desired.top;
-          const scaleX = (wantW / cur.width) * 100;
-          const scaleY = (wantH / cur.height) * 100;
+          let scaleX = (wantW / cur.width) * 100;
+          let scaleY = (wantH / cur.height) * 100;
+          if (preserveAspect) {
+            const uniform = Math.min(scaleX, scaleY);
+            scaleX = uniform;
+            scaleY = uniform;
+          }
           const curCx = cur.left + cur.width / 2;
           const curCy = cur.top + cur.height / 2;
           const wantCx = desired.left + wantW / 2;
@@ -338,8 +387,9 @@
   }
 
   async function replyCommand(id, ok, data, error) {
-    await withTimeout(
-      fetch(`${BRIDGE_BASE}/bridge/reply`, {
+    await fetchWithTimeout(
+      `${BRIDGE_BASE}/bridge/reply`,
+      {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -348,7 +398,7 @@
           data: ok ? data : null,
           error: ok ? null : String(error || "Unknown error")
         })
-      }),
+      },
       10000,
       "回传结果"
     );
@@ -358,15 +408,21 @@
     while (running && gen === pollGeneration) {
       try {
         const snap = getDocSnapshot();
-        const res = await withTimeout(
-          fetch(`${BRIDGE_BASE}/bridge/poll`, {
+        const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+        activePollAbort = ctrl;
+        const res = await fetchWithTimeout(
+          `${BRIDGE_BASE}/bridge/poll`,
+          {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ doc: snap })
-          }),
+          },
           28000,
-          "桥接轮询"
+          "桥接轮询",
+          ctrl
         );
+        if (activePollAbort === ctrl) activePollAbort = null;
+        if (gen !== pollGeneration) return;
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         setStatus("ok", "已连接桌面端");
         const msg = await res.json();
@@ -392,6 +448,7 @@
         }
         setStatus("ok", "已连接桌面端");
       } catch (_) {
+        if (gen !== pollGeneration) return;
         setStatus("idle", "等待桌面端启动...");
         await new Promise((r) => setTimeout(r, 1500));
       }
@@ -400,6 +457,10 @@
 
   function restartPoll() {
     pollGeneration += 1;
+    if (activePollAbort) {
+      try { activePollAbort.abort(); } catch (_) {}
+      activePollAbort = null;
+    }
     setStatus("idle", "正在重连...");
     pollLoop(pollGeneration);
   }

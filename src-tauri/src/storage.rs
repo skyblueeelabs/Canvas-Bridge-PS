@@ -1,20 +1,22 @@
-use std::fs;
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Utc};
 
 use crate::models::{
-    builtin_domestic_profiles, default_backup_dir, AppSettings, CapturedImage, GenerationTask,
-    PromptHistoryItem, PromptPreset, BUILTIN_SEED_VERSION,
+    builtin_domestic_profiles, default_backup_dir, ApiConfigExport, ApiConfigImportResult,
+    AppSettings, CapturedImage, GenerationTask, PromptHistoryItem, PromptPreset, ProviderProfile,
+    BUILTIN_SEED_VERSION,
 };
 
 const HISTORY_LIMIT: usize = 80;
 const PROMPT_HISTORY_LIMIT: usize = 50;
 const DATA_POINTER_NAME: &str = "canvas-bridge-ps.data-dir";
+const DPAPI_PREFIX: &str = "dpapi:";
 const DATA_FILES: [&str; 5] = [
     "settings.json",
     "history.json",
@@ -22,6 +24,153 @@ const DATA_FILES: [&str; 5] = [
     "prompt_history.json",
     "image_index.json",
 ];
+
+/// 原子写文件：先写同目录临时文件，再 rename 替换，避免崩溃/断电导致 JSON 损坏
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        file_name,
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, bytes).with_context(|| format!("写入临时文件 {:?} 失败", tmp_path))?;
+    if fs::rename(&tmp_path, path).is_err() {
+        // Windows 上目标文件已存在时 rename 可能失败，先覆盖写入再清临时文件
+        let res = fs::write(path, bytes).with_context(|| format!("写入 {:?} 失败", path));
+        let _ = fs::remove_file(&tmp_path);
+        return res;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+mod secret {
+    use anyhow::{anyhow, Result};
+    use base64::Engine;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    use super::DPAPI_PREFIX;
+
+    pub fn encrypt_api_key(plain: &str) -> Result<String> {
+        let trimmed = plain.trim();
+        if trimmed.is_empty() || trimmed.starts_with(DPAPI_PREFIX) {
+            return Ok(trimmed.to_string());
+        }
+        let mut input = trimmed.as_bytes().to_vec();
+        let in_blob = CRYPT_INTEGER_BLOB {
+            cbData: input.len() as u32,
+            pbData: input.as_mut_ptr(),
+        };
+        let mut out_blob = CRYPT_INTEGER_BLOB::default();
+        unsafe {
+            CryptProtectData(
+                &in_blob,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+            .map_err(|e| anyhow!("DPAPI 加密失败: {}", e))?;
+            let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+            let encoded = base64::engine::general_purpose::STANDARD.encode(slice);
+            let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut core::ffi::c_void)));
+            Ok(format!("{}{}", DPAPI_PREFIX, encoded))
+        }
+    }
+
+    pub fn decrypt_api_key(stored: &str) -> Result<String> {
+        let trimmed = stored.trim();
+        let Some(b64) = trimmed.strip_prefix(DPAPI_PREFIX) else {
+            return Ok(trimmed.to_string());
+        };
+        let mut cipher = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| anyhow!("DPAPI 密文 Base64 解码失败: {}", e))?;
+        let in_blob = CRYPT_INTEGER_BLOB {
+            cbData: cipher.len() as u32,
+            pbData: cipher.as_mut_ptr(),
+        };
+        let mut out_blob = CRYPT_INTEGER_BLOB::default();
+        unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+            .map_err(|e| anyhow!("DPAPI 解密失败（可能来自其他电脑或 Windows 账户）: {}", e))?;
+            let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+            let plain = String::from_utf8(slice.to_vec())
+                .map_err(|e| anyhow!("DPAPI 明文 UTF-8 解码失败: {}", e))?;
+            let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut core::ffi::c_void)));
+            Ok(plain)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod secret {
+    use anyhow::Result;
+
+    pub fn encrypt_api_key(plain: &str) -> Result<String> {
+        Ok(plain.trim().to_string())
+    }
+
+    pub fn decrypt_api_key(stored: &str) -> Result<String> {
+        Ok(stored.trim().to_string())
+    }
+}
+
+fn encrypt_settings_for_disk(settings: &AppSettings) -> AppSettings {
+    let mut disk = settings.clone();
+    for p in &mut disk.profiles {
+        if !p.api_key.trim().is_empty() {
+            if let Ok(enc) = secret::encrypt_api_key(&p.api_key) {
+                p.api_key = enc;
+            }
+        }
+    }
+    disk
+}
+
+/// 解密磁盘读取到的设置；返回 `(是否发现需自动升级的明文 Key)`
+fn decrypt_settings_from_disk(settings: &mut AppSettings) -> bool {
+    let mut had_plaintext_key = false;
+    for p in &mut settings.profiles {
+        let raw = p.api_key.trim().to_string();
+        if raw.is_empty() {
+            continue;
+        }
+        if raw.starts_with(DPAPI_PREFIX) {
+            match secret::decrypt_api_key(&raw) {
+                Ok(plain) => p.api_key = plain,
+                Err(_) => {
+                    // 跨电脑直接拷贝了加密 settings.json 时清空无法解密的密文，提示使用「导入 API 配置」
+                    p.api_key = String::new();
+                }
+            }
+        } else {
+            had_plaintext_key = true;
+        }
+    }
+    had_plaintext_key
+}
 
 fn sanitize_component(raw: &str) -> String {
     let cleaned: String = raw
@@ -143,10 +292,132 @@ fn find_file_in_tree(
     None
 }
 
-fn default_data_root() -> PathBuf {
-    dirs::config_dir()
+fn is_cargo_build_dir(dir: &Path) -> bool {
+    let norm = dir.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    norm.ends_with("\\target\\debug")
+        || norm.ends_with("\\target\\release")
+        || norm.contains("\\target\\debug\\")
+        || norm.contains("\\target\\release\\")
+}
+
+/// 软件默认根目录：优先跟随程序安装目录（便携落盘）；开发调试或安装目录只读时默认落到 D:\Canvas Bridge PS
+pub fn default_app_base_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if !is_cargo_build_dir(dir) && ensure_dir_writable(dir) {
+                return dir.to_path_buf();
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if Path::new("D:\\").is_dir() {
+            let d_root = PathBuf::from(r"D:\Canvas Bridge PS");
+            if ensure_dir_writable(&d_root) {
+                return d_root;
+            }
+        }
+    }
+    dirs::data_local_dir()
+        .or_else(dirs::config_dir)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("CanvasBridgePS")
+        .join("Canvas Bridge PS")
+}
+
+/// 默认软件数据目录：<安装目录>\AppData（默认 D:\Canvas Bridge PS\AppData）
+fn default_data_root() -> PathBuf {
+    default_app_base_dir().join("AppData")
+}
+
+/// 默认图片保存目录（缓存与备份）：<安装目录>\Images（默认 D:\Canvas Bridge PS\Images）
+pub fn default_images_root() -> PathBuf {
+    default_app_base_dir().join("Images")
+}
+
+fn legacy_appdata_roots() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(roam) = dirs::config_dir() {
+        out.push(roam.join("CanvasBridgePS"));
+    }
+    if let Some(local) = dirs::data_local_dir() {
+        let p = local.join("CanvasBridgePS");
+        if !out.iter().any(|x| paths_equal(x, &p)) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn legacy_pictures_root() -> Option<PathBuf> {
+    dirs::picture_dir().map(|p| p.join("CanvasBridgePS"))
+}
+
+fn copy_dir_tree_missing(src: &Path, dst: &Path) {
+    let Ok(entries) = fs::read_dir(src) else {
+        return;
+    };
+    let _ = fs::create_dir_all(dst);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            copy_dir_tree_missing(&path, &target);
+        } else if ft.is_file() && !target.exists() {
+            let _ = fs::copy(&path, &target);
+        }
+    }
+}
+
+fn move_dir_tree_into_place(src: &Path, dst: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(src) else {
+        return 0;
+    };
+    let _ = fs::create_dir_all(dst);
+    let mut moved = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            moved += move_dir_tree_into_place(&path, &target);
+            let _ = fs::remove_dir(&path);
+        } else if ft.is_file() && move_file_into_place(&path, &target).is_ok() {
+            moved += 1;
+        }
+    }
+    let _ = fs::remove_dir(src);
+    moved
+}
+
+fn rewrite_path_prefix(path: &Path, old_prefix: &Path, new_prefix: &Path) -> Option<PathBuf> {
+    let p_str = path.to_string_lossy();
+    let old_str = old_prefix
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_string();
+    #[cfg(windows)]
+    let matched = p_str.len() >= old_str.len()
+        && p_str[..old_str.len()].eq_ignore_ascii_case(&old_str)
+        && (p_str.len() == old_str.len()
+            || matches!(p_str.as_bytes()[old_str.len()], b'\\' | b'/'));
+    #[cfg(not(windows))]
+    let matched = p_str.starts_with(&old_str)
+        && (p_str.len() == old_str.len()
+            || matches!(p_str.as_bytes()[old_str.len()], b'\\' | b'/'));
+    if !matched {
+        return None;
+    }
+    let rest = p_str[old_str.len()..].trim_start_matches(['\\', '/']);
+    if rest.is_empty() {
+        Some(new_prefix.to_path_buf())
+    } else {
+        Some(new_prefix.join(rest))
+    }
 }
 
 fn ensure_dir_writable(dir: &Path) -> bool {
@@ -210,6 +481,14 @@ fn write_data_pointer(dir: &Path) -> bool {
     any_ok
 }
 
+fn clear_data_pointers() {
+    for path in pointer_candidates() {
+        if path.is_file() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 fn resolve_initial_data_root() -> PathBuf {
     if let Ok(env_dir) = std::env::var("CANVAS_BRIDGE_PS_DATA_DIR") {
         let trimmed = env_dir.trim();
@@ -225,18 +504,20 @@ fn resolve_initial_data_root() -> PathBuf {
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
     candidates.push(default_data_root());
+    #[cfg(windows)]
+    if Path::new("D:\\").is_dir() {
+        candidates.push(PathBuf::from(r"D:\Canvas Bridge PS\AppData"));
+    }
     if let Some(local) = dirs::data_local_dir() {
-        candidates.push(local.join("CanvasBridgePS"));
+        candidates.push(local.join("Canvas Bridge PS").join("AppData"));
+    }
+    if let Some(roam) = dirs::config_dir() {
+        candidates.push(roam.join("CanvasBridgePS"));
     }
     if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join("CanvasBridgePS"));
+        candidates.push(home.join("CanvasBridgePS").join("AppData"));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("CanvasBridgePS-data"));
-        }
-    }
-    candidates.push(std::env::temp_dir().join("CanvasBridgePS-data"));
+    candidates.push(std::env::temp_dir().join("CanvasBridgePS-AppData"));
     for cand in &candidates {
         if ensure_dir_writable(cand) {
             return cand.clone();
@@ -245,7 +526,7 @@ fn resolve_initial_data_root() -> PathBuf {
     candidates
         .into_iter()
         .next()
-        .unwrap_or_else(|| PathBuf::from("CanvasBridgePS"))
+        .unwrap_or_else(|| PathBuf::from("AppData"))
 }
 
 fn copy_missing_metadata(from: &Path, to: &Path) {
@@ -255,6 +536,10 @@ fn copy_missing_metadata(from: &Path, to: &Path) {
         if src.is_file() && !dst.exists() {
             let _ = fs::copy(&src, &dst);
         }
+    }
+    let old_logs = from.join("logs");
+    if old_logs.is_dir() {
+        copy_dir_tree_missing(&old_logs, &to.join("logs"));
     }
 }
 
@@ -272,12 +557,17 @@ pub struct AppStorage {
 impl AppStorage {
     pub fn new() -> Result<Self> {
         let base = resolve_initial_data_root();
-        let default_root = default_data_root();
-        if !paths_equal(&base, &default_root) && !base.join("settings.json").exists() {
-            copy_missing_metadata(&default_root, &base);
-        }
         fs::create_dir_all(&base)
             .with_context(|| format!("Failed to create storage directory {:?}", base))?;
+        // 首次从旧版 C 盘 AppData 迁移到 <安装目录>\AppData（默认 D:\Canvas Bridge PS\AppData）
+        if !base.join("settings.json").exists() {
+            for old_root in legacy_appdata_roots() {
+                if !paths_equal(&base, &old_root) && old_root.join("settings.json").is_file() {
+                    copy_missing_metadata(&old_root, &base);
+                    break;
+                }
+            }
+        }
         Ok(Self::from_root(base))
     }
 
@@ -293,7 +583,7 @@ impl AppStorage {
     }
 
     fn root_dir(&self) -> PathBuf {
-        self.root.read().unwrap().clone()
+        self.root.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn data_root(&self) -> PathBuf {
@@ -325,11 +615,57 @@ impl AppStorage {
                 }
             }
         }
-        if !write_data_pointer(&new_root) {
-            return Err(anyhow!("无法记录新的数据目录位置，请检查程序目录或用户目录写权限"));
+        if paths_equal(&new_root, &default_data_root()) {
+            clear_data_pointers();
+        } else if !write_data_pointer(&new_root) {
+            return Err(anyhow!(
+                "无法记录新的数据目录位置，请检查程序目录或用户目录写权限"
+            ));
         }
-        *self.root.write().unwrap() = new_root.clone();
+        *self.root.write().unwrap_or_else(|e| e.into_inner()) = new_root.clone();
         Ok(new_root)
+    }
+
+    /// 将旧版默认 C 盘图片目录（Pictures\CanvasBridgePS）自动迁移到当前默认图片目录（<安装目录>\Images）
+    pub fn migrate_legacy_backup_dir(&self, settings: &mut AppSettings) -> usize {
+        let Some(old_pic_dir) = legacy_pictures_root() else {
+            return 0;
+        };
+        let target_dir = default_images_root();
+        if paths_equal(&old_pic_dir, &target_dir) {
+            return 0;
+        }
+        let current = settings.backup_dir.trim();
+        let points_to_legacy = current.is_empty() || paths_equal(Path::new(current), &old_pic_dir);
+        if !points_to_legacy {
+            return 0;
+        }
+        let moved = self.migrate_backup_dir_from_to(&old_pic_dir, &target_dir);
+        settings.backup_dir = target_dir.to_string_lossy().to_string();
+        let _ = self.save_settings(settings);
+        moved
+    }
+
+    fn migrate_backup_dir_from_to(&self, old_dir: &Path, new_dir: &Path) -> usize {
+        let moved = if old_dir.is_dir() && !paths_equal(old_dir, new_dir) {
+            move_dir_tree_into_place(old_dir, new_dir)
+        } else {
+            0
+        };
+        let mut changed = false;
+        {
+            let mut map = self.image_index.write().unwrap_or_else(|e| e.into_inner());
+            for path in map.values_mut() {
+                if let Some(rewritten) = rewrite_path_prefix(path, old_dir, new_dir) {
+                    *path = rewritten;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.save_index();
+        }
+        moved
     }
 
     fn index_path(&self) -> PathBuf {
@@ -350,15 +686,17 @@ impl AppStorage {
 
     fn save_index(&self) {
         let map: HashMap<String, String> = {
-            let guard = self.image_index.read().unwrap();
+            let guard = self.image_index.read().unwrap_or_else(|e| e.into_inner());
             guard
                 .iter()
                 .map(|(k, v)| (k.clone(), v.to_string_lossy().to_string()))
                 .collect()
         };
-        let _ = fs::write(
-            self.index_path(),
-            serde_json::to_string_pretty(&map).unwrap_or_default(),
+        let _ = atomic_write(
+            &self.index_path(),
+            serde_json::to_string_pretty(&map)
+                .unwrap_or_default()
+                .as_bytes(),
         );
     }
 
@@ -369,11 +707,14 @@ impl AppStorage {
         } else {
             trimmed.to_string()
         };
-        *self.backup_root.write().unwrap() = Some(PathBuf::from(base));
+        *self.backup_root.write().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(base));
     }
 
     fn backup_base(&self) -> Option<PathBuf> {
-        self.backup_root.read().unwrap().clone()
+        self.backup_root
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn cache_dir(&self) -> Option<PathBuf> {
@@ -384,18 +725,27 @@ impl AppStorage {
         {
             self.image_index
                 .write()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(id.to_string(), path.to_path_buf());
         }
         self.save_index();
     }
 
     fn lookup_path(&self, id: &str) -> Option<PathBuf> {
-        self.image_index.read().unwrap().get(id).cloned()
+        self.image_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
     }
 
     fn forget_path(&self, id: &str) {
-        let removed = self.image_index.write().unwrap().remove(id).is_some();
+        let removed = self
+            .image_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+            .is_some();
         if removed {
             self.save_index();
         }
@@ -403,7 +753,7 @@ impl AppStorage {
 
     fn forget_index_for_file(&self, path: &Path) {
         let changed = {
-            let mut map = self.image_index.write().unwrap();
+            let mut map = self.image_index.write().unwrap_or_else(|e| e.into_inner());
             let before = map.len();
             map.retain(|_, p| !paths_equal(p, path));
             map.len() != before
@@ -461,6 +811,8 @@ impl AppStorage {
                     }
                     parsed.capture_upload_limit_mb = parsed.capture_upload_limit_mb.clamp(16, 2048);
                     parsed.capture_max_edge = parsed.capture_max_edge.clamp(256, 4096);
+                    let had_plaintext = decrypt_settings_from_disk(&mut parsed);
+                    let mut needs_save = had_plaintext;
                     if parsed.builtin_seed_version < BUILTIN_SEED_VERSION {
                         for preset in builtin_domestic_profiles() {
                             if let Some(existing) = parsed.profiles.iter_mut().find(|p| p.id == preset.id) {
@@ -481,6 +833,9 @@ impl AppStorage {
                             }
                         }
                         parsed.builtin_seed_version = BUILTIN_SEED_VERSION;
+                        needs_save = true;
+                    }
+                    if needs_save {
                         let _ = self.save_settings(&parsed);
                     }
                     return parsed;
@@ -493,9 +848,114 @@ impl AppStorage {
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
-        let json = serde_json::to_string_pretty(settings)?;
-        fs::write(self.settings_path(), json)?;
+        let disk = encrypt_settings_for_disk(settings);
+        let json = serde_json::to_string_pretty(&disk)?;
+        atomic_write(&self.settings_path(), json.as_bytes())?;
         Ok(())
+    }
+
+    /// 导出可跨电脑迁移的便携 API 配置文件（JSON，仅含供应商、模型与当前启用项）
+    pub fn export_api_config(&self, settings: &AppSettings, path: &Path) -> Result<usize> {
+        let bundle = ApiConfigExport {
+            schema_version: 1,
+            app: "Canvas Bridge PS".to_string(),
+            exported_at: Utc::now().to_rfc3339(),
+            active_profile_id: settings.active_profile_id.clone(),
+            active_polish_profile_id: settings.active_polish_profile_id.clone(),
+            profiles: settings.profiles.clone(),
+        };
+        let json = serde_json::to_string_pretty(&bundle)?;
+        atomic_write(path, json.as_bytes())?;
+        Ok(bundle.profiles.len())
+    }
+
+    /// 从导出的 API 配置文件（或旧版明文 settings.json）导入并合并供应商配置，本机落盘时自动 DPAPI 加密
+    pub fn import_api_config(
+        &self,
+        current: &AppSettings,
+        path: &Path,
+    ) -> Result<ApiConfigImportResult> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("读取 API 配置文件失败: {:?}", path))?;
+        let trimmed = raw.trim_start_matches('\u{feff}').trim();
+
+        let (imported_profiles, imported_active, imported_polish): (
+            Vec<ProviderProfile>,
+            Option<String>,
+            Option<String>,
+        ) = if let Ok(bundle) = serde_json::from_str::<ApiConfigExport>(trimmed) {
+            (
+                bundle.profiles,
+                if bundle.active_profile_id.trim().is_empty() {
+                    None
+                } else {
+                    Some(bundle.active_profile_id)
+                },
+                if bundle.active_polish_profile_id.trim().is_empty() {
+                    None
+                } else {
+                    Some(bundle.active_polish_profile_id)
+                },
+            )
+        } else if let Ok(mut old_settings) = serde_json::from_str::<AppSettings>(trimmed) {
+            let _ = decrypt_settings_from_disk(&mut old_settings);
+            (
+                old_settings.profiles,
+                Some(old_settings.active_profile_id),
+                Some(old_settings.active_polish_profile_id),
+            )
+        } else {
+            return Err(anyhow!(
+                "无法解析该 JSON 文件：请确认是由本软件「导出 API 配置」生成的文件"
+            ));
+        };
+
+        if imported_profiles.is_empty() {
+            return Err(anyhow!("配置文件中没有可用的供应商条目"));
+        }
+
+        let mut next = current.clone();
+        let mut updated_count = 0usize;
+        let mut added_count = 0usize;
+        let total_in_file = imported_profiles.len();
+
+        for mut incoming in imported_profiles {
+            if incoming.api_key.trim().starts_with(DPAPI_PREFIX) {
+                incoming.api_key = secret::decrypt_api_key(&incoming.api_key).unwrap_or_default();
+            }
+            if let Some(existing) = next.profiles.iter_mut().find(|p| p.id == incoming.id) {
+                // 如果导入文件里某条自带 Key，完整更新；若导入项没填 Key 而本地已有 Key，保留本地 Key 避免被空白覆盖
+                let incoming_has_key = !incoming.api_key.trim().is_empty();
+                let local_key = existing.api_key.clone();
+                *existing = incoming;
+                if !incoming_has_key && !local_key.trim().is_empty() {
+                    existing.api_key = local_key;
+                }
+                updated_count += 1;
+            } else {
+                next.profiles.push(incoming);
+                added_count += 1;
+            }
+        }
+
+        if let Some(aid) = imported_active {
+            if next.profiles.iter().any(|p| p.id == aid && p.supports_image) {
+                next.active_profile_id = aid;
+            }
+        }
+        if let Some(pid) = imported_polish {
+            if next.profiles.iter().any(|p| p.id == pid && p.supports_text) {
+                next.active_polish_profile_id = pid;
+            }
+        }
+
+        self.save_settings(&next)?;
+        Ok(ApiConfigImportResult {
+            settings: next,
+            total_in_file,
+            updated_count,
+            added_count,
+        })
     }
 
     pub fn load_presets(&self) -> Vec<PromptPreset> {
@@ -520,7 +980,7 @@ impl AppStorage {
 
     pub fn save_presets(&self, presets: &[PromptPreset]) -> Result<()> {
         let json = serde_json::to_string_pretty(presets)?;
-        fs::write(self.presets_path(), json)?;
+        atomic_write(&self.presets_path(), json.as_bytes())?;
         Ok(())
     }
 
@@ -547,7 +1007,7 @@ impl AppStorage {
 
     pub fn save_prompt_history(&self, items: &[PromptHistoryItem]) -> Result<()> {
         let json = serde_json::to_string_pretty(&items.iter().take(PROMPT_HISTORY_LIMIT).collect::<Vec<_>>())?;
-        fs::write(self.prompt_history_path(), json)?;
+        atomic_write(&self.prompt_history_path(), json.as_bytes())?;
         Ok(())
     }
 
@@ -577,7 +1037,7 @@ impl AppStorage {
             items.push(value);
         }
         let json = serde_json::to_string_pretty(&items)?;
-        fs::write(self.history_path(), json)?;
+        atomic_write(&self.history_path(), json.as_bytes())?;
         Ok(())
     }
 
@@ -690,7 +1150,7 @@ impl AppStorage {
         }
         if !removed_paths.is_empty() {
             {
-                let mut map = self.image_index.write().unwrap();
+                let mut map = self.image_index.write().unwrap_or_else(|e| e.into_inner());
                 map.retain(|_, p| !removed_paths.iter().any(|removed| paths_equal(p, removed)));
             }
             self.save_index();
@@ -892,9 +1352,11 @@ impl AppStorage {
                 })
                 .collect::<Vec<_>>(),
         });
-        fs::write(
+        atomic_write(
             &record_path,
-            serde_json::to_string_pretty(&record).unwrap_or_default(),
+            serde_json::to_string_pretty(&record)
+                .unwrap_or_default()
+                .as_bytes(),
         )?;
 
         if prune_older {
@@ -922,10 +1384,9 @@ impl AppStorage {
                     } else if name.starts_with("gen_")
                         && name.ends_with(".png")
                         && !keep_files.contains(name)
+                        && fs::remove_file(&path).is_ok()
                     {
-                        if fs::remove_file(&path).is_ok() {
-                            self.forget_index_for_file(&path);
-                        }
+                        self.forget_index_for_file(&path);
                     }
                 }
             }
@@ -984,7 +1445,14 @@ mod tests {
             }],
             capture_id: None,
             capture_bounds: None,
+            capture_doc_id: None,
             source_name: Some("sample.jpg".to_string()),
+            profile_id: "profile-test".to_string(),
+            slots: vec![],
+            aspect_ratio: "auto".to_string(),
+            resolution_tier: "1K".to_string(),
+            count: 1,
+            auto_place: false,
             fit_mode: "selection".to_string(),
             placed: false,
             duration_ms: None,
@@ -1067,6 +1535,85 @@ mod tests {
         assert!(!cap_path.exists());
         storage.remove_image(gen_id);
         assert!(gen_path.is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_settings_dpapi_and_export_import() {
+        let base = std::env::temp_dir().join(format!("cb_secret_test_{}", uuid::Uuid::new_v4()));
+        let appdata = base.join("appdata");
+        fs::create_dir_all(&appdata).unwrap();
+        let storage = AppStorage::from_root(appdata.clone());
+
+        let mut settings = AppSettings::default();
+        settings.profiles[0].api_key = "sk-secret-demo-123456".to_string();
+        settings.profiles[0].name = "我的中转".to_string();
+        storage.save_settings(&settings).unwrap();
+
+        let disk_raw = fs::read_to_string(appdata.join("settings.json")).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(!disk_raw.contains("sk-secret-demo-123456"));
+            assert!(disk_raw.contains("dpapi:"));
+        }
+
+        let loaded = storage.load_settings();
+        assert_eq!(loaded.profiles[0].api_key, "sk-secret-demo-123456");
+
+        // 导出便携 API 配置文件
+        let export_path = base.join("api-export.json");
+        let count = storage.export_api_config(&loaded, &export_path).unwrap();
+        assert_eq!(count, loaded.profiles.len());
+        let export_raw = fs::read_to_string(&export_path).unwrap();
+        assert!(export_raw.contains("sk-secret-demo-123456"));
+
+        // 在另一份干净配置上导入并合并
+        let fresh_dir = base.join("fresh");
+        fs::create_dir_all(&fresh_dir).unwrap();
+        let storage2 = AppStorage::from_root(fresh_dir.clone());
+        let fresh_defaults = AppSettings::default();
+        let res = storage2
+            .import_api_config(&fresh_defaults, &export_path)
+            .unwrap();
+        assert_eq!(res.settings.profiles[0].api_key, "sk-secret-demo-123456");
+        assert_eq!(res.settings.profiles[0].name, "我的中转");
+        assert!(res.updated_count >= 1);
+
+        // 导入后新电脑本地 settings.json 自动 DPAPI 加密
+        let disk_raw2 = fs::read_to_string(fresh_dir.join("settings.json")).unwrap();
+        #[cfg(windows)]
+        assert!(!disk_raw2.contains("sk-secret-demo-123456"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_migrate_backup_dir_rewrites_index() {
+        let base = std::env::temp_dir().join(format!("cb_move_bak_{}", uuid::Uuid::new_v4()));
+        let appdata = base.join("AppData");
+        let old_pic = base.join("OldPictures");
+        let new_img = base.join("Images");
+        fs::create_dir_all(&appdata).unwrap();
+        fs::create_dir_all(old_pic.join(".cache")).unwrap();
+        fs::create_dir_all(old_pic.join("2026-12-25").join("demo")).unwrap();
+        let old_cap = old_pic.join(".cache").join("cap_1.png");
+        let old_gen = old_pic.join("2026-12-25").join("demo").join("gen_1.png");
+        fs::write(&old_cap, b"CAP1").unwrap();
+        fs::write(&old_gen, b"GEN1").unwrap();
+
+        let storage = AppStorage::from_root(appdata);
+        storage.set_backup_dir(old_pic.to_str().unwrap());
+        storage.register_path("cap_1", &old_cap);
+        storage.register_path("gen_1", &old_gen);
+
+        let moved = storage.migrate_backup_dir_from_to(&old_pic, &new_img);
+        assert_eq!(moved, 2);
+        storage.set_backup_dir(new_img.to_str().unwrap());
+        assert!(new_img.join(".cache").join("cap_1.png").is_file());
+        assert!(new_img.join("2026-12-25").join("demo").join("gen_1.png").is_file());
+        assert_eq!(storage.read_png("cap_1").unwrap(), b"CAP1");
+        assert_eq!(storage.read_png("gen_1").unwrap(), b"GEN1");
+
         let _ = fs::remove_dir_all(&base);
     }
 }

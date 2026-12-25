@@ -4,9 +4,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
-use chrono::{Local, Utc};
+use chrono::{Duration, Local, NaiveDate, Utc};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
+
+const LOG_RETENTION_DAYS: i64 = 14;
 
 static LOG_DIR: OnceLock<RwLock<PathBuf>> = OnceLock::new();
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
@@ -23,7 +25,34 @@ pub struct LogEntry {
     pub detail: Option<String>,
 }
 
+fn prune_old_logs(dir: &PathBuf) {
+    let cutoff = Local::now().date_naive() - Duration::days(LOG_RETENTION_DAYS);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(date_str) = name
+            .strip_prefix("app-")
+            .and_then(|s| s.strip_suffix(".log"))
+        {
+            if let Ok(d) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
+                if d < cutoff {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
 pub fn set_dir(dir: PathBuf) {
+    prune_old_logs(&dir);
     match LOG_DIR.get() {
         Some(lock) => {
             if let Ok(mut guard) = lock.write() {

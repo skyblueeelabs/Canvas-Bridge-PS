@@ -9,13 +9,6 @@ export function hostOf(url: string): string {
   }
 }
 
-export function profileTone(p: ProviderProfile | null | undefined): "openai" | "gemini" | "custom" {
-  if (!p) return "custom";
-  if (p.presetTag === "openai") return "openai";
-  if (p.protocol === "gemini") return "gemini";
-  return "custom";
-}
-
 const PRESET_META: Record<string, { short: string; glyph: string }> = {
   openai: { short: "OpenAI", glyph: "O" },
   gemini: { short: "Gemini", glyph: "G" },
@@ -30,14 +23,6 @@ const PRESET_META: Record<string, { short: string; glyph: string }> = {
   longcat: { short: "LongCat", glyph: "龙" },
   mimo: { short: "MiMo", glyph: "米" }
 };
-
-export function profileGlyph(p: ProviderProfile | null | undefined): string {
-  if (!p) return "?";
-  const meta = PRESET_META[p.presetTag];
-  if (meta) return meta.glyph;
-  if (p.protocol === "gemini") return "G";
-  return "⇄";
-}
 
 const ICON_BG: Record<string, string> = {
   openai: "#10a37f",

@@ -4,6 +4,7 @@ mod models;
 mod plugin_install;
 mod providers;
 mod storage;
+mod updater;
 mod win32_dock;
 
 use std::collections::{HashMap, HashSet};
@@ -20,9 +21,9 @@ use uuid::Uuid;
 
 use crate::bridge::PsBridgeHub;
 use crate::models::{
-    AppSettings, BridgeStatus, CapturedImage, FetchModelsResult, GenerateRequest, GeneratedImage,
-    GenerationSlot, GenerationTask, PromptHistoryItem, PromptPreset, ProviderProfile,
-    SelectionBounds, TaskStatus,
+    ApiConfigImportResult, AppSettings, BridgeStatus, CapturedImage, DockMode, FetchModelsResult,
+    GenerateRequest, GeneratedImage, GenerationSlot, GenerationTask, PromptHistoryItem,
+    PromptPreset, ProviderProfile, SelectionBounds, TaskStatus,
 };
 use crate::storage::AppStorage;
 
@@ -35,6 +36,7 @@ struct SharedState {
     prompt_history: Mutex<Vec<PromptHistoryItem>>,
     tasks: Mutex<Vec<GenerationTask>>,
     running_handles: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    backed_up_docs: Mutex<HashSet<String>>,
     ps_window_found: RwLock<bool>,
 }
 
@@ -66,6 +68,58 @@ async fn save_settings(
         .set_max_upload_bytes(capture_upload_limit_bytes(&settings));
     *state.settings.write().await = settings.clone();
     Ok(settings)
+}
+
+#[tauri::command]
+async fn export_api_config(
+    state: State<'_, Arc<SharedState>>,
+    path: String,
+) -> Result<usize, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("请选择导出文件路径".to_string());
+    }
+    let settings = state.settings.read().await.clone();
+    let count = state
+        .storage
+        .export_api_config(&settings, std::path::Path::new(trimmed))
+        .map_err(|e| {
+            logger::error("导出 API 配置失败", Some(&e.to_string()));
+            e.to_string()
+        })?;
+    logger::ok(
+        "已导出便携 API 配置",
+        Some(&format!("{} 个供应商 · {}", count, trimmed)),
+    );
+    Ok(count)
+}
+
+#[tauri::command]
+async fn import_api_config(
+    state: State<'_, Arc<SharedState>>,
+    path: String,
+) -> Result<ApiConfigImportResult, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("请选择要导入的 API 配置文件".to_string());
+    }
+    let current = state.settings.read().await.clone();
+    let res = state
+        .storage
+        .import_api_config(&current, std::path::Path::new(trimmed))
+        .map_err(|e| {
+            logger::error("导入 API 配置失败", Some(&e.to_string()));
+            e.to_string()
+        })?;
+    *state.settings.write().await = res.settings.clone();
+    logger::ok(
+        "已导入 API 配置（本机自动加密保存）",
+        Some(&format!(
+            "文件内 {} 个 · 更新 {} · 新增 {} · {}",
+            res.total_in_file, res.updated_count, res.added_count, trimmed
+        )),
+    );
+    Ok(res)
 }
 
 #[tauri::command]
@@ -322,7 +376,10 @@ async fn get_bridge_plugin_status(
     } else {
         Some(manual)
     };
-    plugin_install::bridge_plugin_status(manual.as_deref()).map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || plugin_install::bridge_plugin_status(manual.as_deref()))
+        .await
+        .map_err(|e| format!("检测插件状态任务异常: {}", e))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -336,12 +393,16 @@ async fn install_bridge_plugin(
         Some(manual)
     };
     logger::info("开始安装桥接插件", manual.as_deref());
-    match plugin_install::install_bridge_plugin(manual.as_deref()) {
+    let result =
+        tokio::task::spawn_blocking(move || plugin_install::install_bridge_plugin(manual.as_deref()))
+            .await
+            .map_err(|e| format!("安装桥接插件任务异常: {}", e))?;
+    match result {
         Ok(status) => {
             logger::ok(
                 "桥接插件安装完成",
                 Some(&format!(
-                    "版本={} · {}", 
+                    "版本={} · {}",
                     status.version,
                     status.installed_paths.join(" · ")
                 )),
@@ -367,11 +428,31 @@ async fn get_capture_preview(
     state: State<'_, Arc<SharedState>>,
     capture_id: String,
 ) -> Result<String, String> {
-    let bytes = state
-        .storage
-        .read_png(&capture_id)
-        .map_err(|e| format!("原图已不存在: {}", e))?;
-    Ok(AppStorage::make_preview_data_url(&bytes))
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let bytes = storage
+            .read_png(&capture_id)
+            .map_err(|e| format!("原图已不存在: {}", e))?;
+        Ok(AppStorage::make_preview_data_url(&bytes))
+    })
+    .await
+    .map_err(|e| format!("读取原图任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn get_image_preview(
+    state: State<'_, Arc<SharedState>>,
+    image_id: String,
+) -> Result<String, String> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let bytes = storage
+            .read_png(&image_id)
+            .map_err(|e| format!("原尺寸图片已不存在: {}", e))?;
+        Ok(AppStorage::make_preview_data_url(&bytes))
+    })
+    .await
+    .map_err(|e| format!("读取图片任务异常: {}", e))?
 }
 
 #[tauri::command]
@@ -418,31 +499,46 @@ async fn capture_from_ps(
         }
     }
     if settings.backup_original && !settings.backup_dir.trim().is_empty() {
-        // 原图备份保存完整画布（而不是选区裁图）：选区捕获或低分辨率时额外抓一张整图
-        let need_separate_full = captured.is_selection || edge < 4096;
-        let full = if need_separate_full {
-            match state
-                .bridge
-                .call_ps("capture", json!({ "mode": "document", "maxEdge": 4096 }), 45)
-                .await
-            {
-                Ok(v) => serde_json::from_value::<CapturedImage>(v)
-                    .ok()
-                    .map(|orig| (orig, true)),
-                Err(e) => {
-                    logger::warn("备份整图原图失败", Some(&e.to_string()));
-                    None
-                }
-            }
-        } else {
-            Some((captured.clone(), false))
+        // 原图备份保存完整画布（而不是选区裁图）：同一文档会话内只备份一次，选区捕获时放到后台异步执行避免阻塞返回
+        let doc_key = format!(
+            "{}::{}x{}::{}",
+            captured.doc_title, captured.doc_width, captured.doc_height, settings.backup_dir
+        );
+        let first_backup_for_doc = {
+            let mut guard = state.backed_up_docs.lock().await;
+            guard.insert(doc_key)
         };
-        if let Some((orig, is_temp)) = full {
-            if let Err(e) = state.storage.backup_capture_image(&settings.backup_dir, &orig) {
+        if first_backup_for_doc {
+            let need_separate_full = captured.is_selection || edge < 4096;
+            if need_separate_full {
+                let shared = state.inner().clone();
+                let backup_dir = settings.backup_dir.clone();
+                tokio::spawn(async move {
+                    match shared
+                        .bridge
+                        .call_ps("capture", json!({ "mode": "document", "maxEdge": 4096 }), 45)
+                        .await
+                    {
+                        Ok(v) => {
+                            if let Ok(orig) = serde_json::from_value::<CapturedImage>(v) {
+                                if let Err(e) =
+                                    shared.storage.backup_capture_image(&backup_dir, &orig)
+                                {
+                                    logger::warn("保存 original.png 失败", Some(&e.to_string()));
+                                }
+                                shared.storage.remove_image(&orig.id);
+                            }
+                        }
+                        Err(e) => {
+                            logger::warn("后台备份整图原图失败", Some(&e.to_string()));
+                        }
+                    }
+                });
+            } else if let Err(e) = state
+                .storage
+                .backup_capture_image(&settings.backup_dir, &captured)
+            {
                 logger::warn("保存 original.png 失败", Some(&e.to_string()));
-            }
-            if is_temp {
-                state.storage.remove_image(&orig.id);
             }
         }
     }
@@ -462,6 +558,7 @@ async fn capture_from_ps(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn place_image_to_ps(
     state: State<'_, Arc<SharedState>>,
     image_id: String,
@@ -469,18 +566,22 @@ async fn place_image_to_ps(
     fit_mode: Option<String>,
     bounds: Option<SelectionBounds>,
     task_id: Option<String>,
+    expected_doc_id: Option<i64>,
+    preserve_aspect: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let started = Instant::now();
     let settings = state.settings.read().await.clone();
     let layer = layer_name.unwrap_or_else(|| "Canvas Bridge AI".to_string());
     let fit = fit_mode.unwrap_or_else(|| settings.default_fit_mode.clone());
+    let keep_aspect = preserve_aspect.unwrap_or(false);
     logger::info(
         "开始回贴 PS",
         Some(&format!(
-            "image={} · task={} · fit={} · layer={} · bounds={}",
+            "image={} · task={} · fit={} · 等比={} · layer={} · bounds={}",
             image_id,
             task_id.as_deref().unwrap_or("-"),
             fit,
+            keep_aspect,
             layer,
             bounds
                 .as_ref()
@@ -497,6 +598,8 @@ async fn place_image_to_ps(
                 "layerName": layer,
                 "fitMode": fit,
                 "bounds": bounds,
+                "expectedDocId": expected_doc_id,
+                "preserveAspect": keep_aspect,
             }),
             30,
         )
@@ -796,7 +899,14 @@ async fn submit_generation(
         results: vec![],
         capture_id: req.capture_id.clone(),
         capture_bounds: req.capture_bounds.clone(),
+        capture_doc_id: req.capture_doc_id,
         source_name: req.source_name.clone(),
+        profile_id: req.profile_id.clone(),
+        slots: slots.clone(),
+        aspect_ratio: req.aspect_ratio.clone(),
+        resolution_tier: req.resolution_tier.clone(),
+        count: slots.len().clamp(1, 4) as u8,
+        auto_place: req.auto_place,
         fit_mode: req.fit_mode.clone(),
         placed: false,
         duration_ms: None,
@@ -879,7 +989,8 @@ async fn submit_generation(
             }
         }
 
-        let mut handles = Vec::new();
+        // 使用 JoinSet：当外层任务被 cancel_task abort 时，JoinSet drop 会自动 abort 所有上游 HTTP 请求
+        let mut join_set = tokio::task::JoinSet::new();
         for group in groups {
             let client = shared.http.clone();
             let profile = group.profile;
@@ -891,21 +1002,21 @@ async fn submit_generation(
             group_req.count = indices.len().clamp(1, 4) as u8;
             group_req.slots = Vec::new();
             let images = input_images.clone();
-            handles.push(tokio::spawn(async move {
+            join_set.spawn(async move {
                 let res = providers::generate_images(&client, &profile, &group_req, images).await;
                 (indices, model, provider_name, res)
-            }));
+            });
         }
 
         let mut slot_results: Vec<Option<(providers::DecodedImage, String, String)>> =
             (0..slot_count).map(|_| None).collect();
         let mut errors: Vec<String> = Vec::new();
-        for h in handles {
-            match h.await {
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
                 Ok((indices, model, provider_name, Ok(decoded_list))) => {
                     let expected = indices.len();
                     let returned = decoded_list.len();
-                    for (idx, dec) in indices.into_iter().zip(decoded_list.into_iter()) {
+                    for (idx, dec) in indices.into_iter().zip(decoded_list) {
                         if idx < slot_results.len() {
                             slot_results[idx] = Some((dec, model.clone(), provider_name.clone()));
                         }
@@ -1008,6 +1119,7 @@ async fn submit_generation(
                                 "layerName": layer_name,
                                 "fitMode": req.fit_mode,
                                 "bounds": req.capture_bounds,
+                                "expectedDocId": req.capture_doc_id,
                             }),
                             30,
                         )
@@ -1145,21 +1257,127 @@ async fn cancel_task(
 }
 
 #[tauri::command]
-async fn snap_to_photoshop(app: AppHandle) -> Result<(), String> {
+async fn snap_to_photoshop(
+    app: AppHandle,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<(), String> {
+    let win = app
+        .get_webview_window("main")
+        .ok_or_else(|| "主窗口不可用".to_string())?;
+    let keep_topmost = state.settings.read().await.dock_mode != DockMode::Normal;
+    #[cfg(windows)]
+    {
+        let hwnd = win.hwnd().map_err(|e| e.to_string())?;
+        win32_dock::snap_to_photoshop(hwnd.0 as isize, keep_topmost)?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (win, keep_topmost);
+    }
+    Ok(())
+}
+
+/// 记录当前伴侣窗口相对于 PS 窗口的比例锚点，并开启「锁定位置按比例跟随 PS」
+#[tauri::command]
+async fn lock_ps_position(
+    app: AppHandle,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<AppSettings, String> {
     let win = app
         .get_webview_window("main")
         .ok_or_else(|| "主窗口不可用".to_string())?;
     #[cfg(windows)]
-    {
+    let anchor = {
         let hwnd = win.hwnd().map_err(|e| e.to_string())?;
-        win32_dock::snap_to_photoshop(hwnd.0 as isize)?;
-    }
-    Ok(())
+        win32_dock::compute_relative_anchor(hwnd.0 as isize)?
+    };
+    #[cfg(not(windows))]
+    let anchor = {
+        let _ = win;
+        return Err("仅 Windows 支持相对位置锁定跟随".to_string());
+    };
+
+    let mut next = state.settings.read().await.clone();
+    next.follow_ps_anchor = true;
+    next.auto_snap_ps = false;
+    next.follow_anchor = Some(anchor.clone());
+    state
+        .storage
+        .save_settings(&next)
+        .map_err(|e| e.to_string())?;
+    *state.settings.write().await = next.clone();
+    logger::ok(
+        "已锁定相对位置跟随 PS",
+        Some(&format!(
+            "x={:.1}% · y={:.1}% · w={:.1}% · h={:.1}%",
+            anchor.rx * 100.0,
+            anchor.ry * 100.0,
+            anchor.rw * 100.0,
+            anchor.rh * 100.0
+        )),
+    );
+    Ok(next)
+}
+
+#[tauri::command]
+async fn unlock_ps_position(
+    state: State<'_, Arc<SharedState>>,
+) -> Result<AppSettings, String> {
+    let mut next = state.settings.read().await.clone();
+    next.follow_ps_anchor = false;
+    state
+        .storage
+        .save_settings(&next)
+        .map_err(|e| e.to_string())?;
+    *state.settings.write().await = next.clone();
+    logger::info("已解除 PS 相对位置锁定", None);
+    Ok(next)
 }
 
 #[tauri::command]
 async fn focus_photoshop() -> Result<bool, String> {
     Ok(win32_dock::focus_photoshop())
+}
+
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+async fn check_update(
+    webview: tauri::Webview,
+    source: Option<String>,
+    state: State<'_, Arc<SharedState>>,
+) -> Result<Option<updater::UpdateMetadata>, String> {
+    let raw_source = match source {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => state.settings.read().await.update_source.clone(),
+    };
+    let parsed = updater::UpdateSource::parse(&raw_source);
+    logger::info("开始检查软件更新", Some(parsed.label()));
+    let res = updater::check(webview, parsed).await;
+    // 记录上次检查时间
+    {
+        let mut guard = state.settings.write().await;
+        guard.last_update_check_at = Some(Utc::now().to_rfc3339());
+        let _ = state.storage.save_settings(&guard);
+    }
+    match &res {
+        Ok(Some(meta)) => {
+            logger::ok(
+                "发现新版本",
+                Some(&format!("v{} → v{} · {}", meta.current_version, meta.version, parsed.label())),
+            );
+        }
+        Ok(None) => {
+            logger::info("当前已是最新版本", Some(parsed.label()));
+        }
+        Err(e) => {
+            logger::warn("检查软件更新失败", Some(&format!("{} · {}", parsed.label(), e)));
+        }
+    }
+    res
 }
 
 /// 上游生图模型普遍要求输入图片短边 >= 240px。选区很小时等比放大到 384px（最多 4 倍），
@@ -1187,17 +1405,26 @@ fn upscale_if_too_small(bytes: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if !win32_dock::acquire_single_instance() {
+        return;
+    }
     let storage = AppStorage::new().expect("Failed to initialize local storage");
-    let settings = storage.load_settings();
+    let mut settings = storage.load_settings();
+    let migrated_backup_files = storage.migrate_legacy_backup_dir(&mut settings);
     storage.set_backup_dir(&settings.backup_dir);
     logger::set_dir(storage.data_root().join("logs"));
     let startup_log_detail = format!(
-        "版本 {} · 软件数据目录 {} · 图片保存目录 {} · 桥接端口 {} · 上传上限 {}MB",
+        "版本 {} · 软件数据目录 {} · 图片保存目录 {} · 桥接端口 {} · 上传上限 {}MB{}",
         env!("CARGO_PKG_VERSION"),
         storage.data_root().display(),
         settings.backup_dir,
         settings.bridge_port,
-        settings.capture_upload_limit_mb
+        settings.capture_upload_limit_mb,
+        if migrated_backup_files > 0 {
+            format!(" · 已迁移旧图片 {} 个", migrated_backup_files)
+        } else {
+            String::new()
+        }
     );
     let presets = storage.load_presets();
     let prompt_history = storage.load_prompt_history();
@@ -1223,7 +1450,7 @@ pub fn run() {
         capture_upload_limit_bytes(&settings),
     );
     let http = Client::builder()
-        .timeout(Duration::from_secs(180))
+        .timeout(Duration::from_secs(240))
         .build()
         .expect("Failed to build HTTP client");
 
@@ -1236,6 +1463,7 @@ pub fn run() {
         prompt_history: Mutex::new(prompt_history),
         tasks: Mutex::new(history),
         running_handles: Mutex::new(HashMap::new()),
+        backed_up_docs: Mutex::new(HashSet::new()),
         ps_window_found: RwLock::new(false),
     });
 
@@ -1243,6 +1471,8 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(shared)
         .setup(move |app| {
             logger::attach_app(app.handle().clone());
@@ -1255,31 +1485,53 @@ pub fn run() {
                 bridge.spawn_server().await.ok();
             });
 
-            // Start Win32 smart PS-top & status watcher loop
+            // Start Win32 smart PS-top, relative anchor follow & status watcher loop
             let app_handle = app.handle().clone();
             let state_clone = shared_for_setup.clone();
             tauri::async_runtime::spawn(async move {
-                let mut last_rect = None;
-                let mut last_topmost = None;
+                let mut tracker = win32_dock::DockSyncTracker::default();
+                let mut pending_anchor_save: Option<Instant> = None;
                 let mut tick: u64 = 0;
                 loop {
                     tokio::time::sleep(Duration::from_millis(180)).await;
                     tick += 1;
-                    let (mode, auto_snap) = {
+                    let (mode, auto_snap, follow_enabled, anchor) = {
                         let s = state_clone.settings.read().await;
-                        (s.dock_mode.clone(), s.auto_snap_ps)
+                        (
+                            s.dock_mode.clone(),
+                            s.auto_snap_ps,
+                            s.follow_ps_anchor,
+                            s.follow_anchor.clone(),
+                        )
                     };
                     let mut ps_found = win32_dock::find_photoshop_window().is_some();
+                    let mut dragged_anchor = None;
                     #[cfg(windows)]
                     if let Some(win) = app_handle.get_webview_window("main") {
                         if let Ok(hwnd) = win.hwnd() {
-                            ps_found = win32_dock::sync_dock_state(
+                            let (found, updated) = win32_dock::sync_dock_state(
                                 hwnd.0 as isize,
                                 &mode,
                                 auto_snap,
-                                &mut last_rect,
-                                &mut last_topmost,
+                                follow_enabled,
+                                anchor.as_ref(),
+                                &mut tracker,
                             );
+                            ps_found = found;
+                            dragged_anchor = updated;
+                        }
+                    }
+                    if let Some(new_anc) = dragged_anchor {
+                        let mut s = state_clone.settings.write().await;
+                        if s.follow_ps_anchor {
+                            s.follow_anchor = Some(new_anc);
+                            pending_anchor_save = Some(Instant::now());
+                        }
+                    } else if let Some(since) = pending_anchor_save {
+                        if since.elapsed() >= Duration::from_millis(500) {
+                            let snapshot = state_clone.settings.read().await.clone();
+                            let _ = state_clone.storage.save_settings(&snapshot);
+                            pending_anchor_save = None;
                         }
                     }
                     *state_clone.ps_window_found.write().await = ps_found;
@@ -1296,6 +1548,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
+            export_api_config,
+            import_api_config,
             get_presets,
             save_presets,
             get_prompt_history,
@@ -1316,13 +1570,18 @@ pub fn run() {
             resolve_uxp_dir,
             capture_from_ps,
             get_capture_preview,
+            get_image_preview,
             place_image_to_ps,
             fetch_provider_models,
             polish_prompt,
             submit_generation,
             cancel_task,
             snap_to_photoshop,
+            lock_ps_position,
+            unlock_ps_position,
             focus_photoshop,
+            get_app_version,
+            check_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Canvas Bridge PS");

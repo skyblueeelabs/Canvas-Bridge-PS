@@ -23,6 +23,7 @@ interface ModelPickerProps {
   loading: boolean;
   kind?: "image" | "chat";
   compact?: boolean;
+  slotVariant?: boolean;
   prefix?: string;
   placeholder?: string;
   onSelect: (model: string) => void;
@@ -36,6 +37,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
   loading,
   kind = "image",
   compact = false,
+  slotVariant = false,
   prefix,
   placeholder,
   onSelect,
@@ -63,6 +65,14 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
     };
   }, [open]);
 
+  useEffect(() => {
+    if (!open) {
+      setKeyword("");
+      setManualInput("");
+      setShowAll(false);
+    }
+  }, [open]);
+
   const chatModels = useMemo(() => chatModelsFrom(allModels), [allModels]);
   const primaryModels = kind === "chat" ? chatModels : imageModels;
   const primaryLabel = kind === "chat" ? "对话" : "生图";
@@ -88,10 +98,17 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
       : "没有匹配的模型，可切换「全部」或清空搜索词。";
 
   return (
-    <div className={`dropdown model-dd ${compact ? "compact" : "flex-1"}`} ref={rootRef}>
+    <div
+      className={
+        slotVariant
+          ? "dropdown model-select-dd"
+          : `dropdown model-dd ${compact ? "compact" : "flex-1"}`
+      }
+      ref={rootRef}
+    >
       <button
         type="button"
-        className="selector-btn model-selector"
+        className={slotVariant ? "slot-model-btn" : "selector-btn model-selector"}
         title={
           selectedModel
             ? `${selectedModel}（点击切换${kind === "chat" ? "润饰" : ""}模型）`
@@ -110,7 +127,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
       </button>
 
       {open && (
-        <div className="dropdown-menu model-menu">
+        <div className={`dropdown-menu ${slotVariant ? "model-select-menu" : "model-menu"}`}>
           <div className="model-menu-top">
             <input
               className="input input-sm"
@@ -148,7 +165,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
             </button>
           </div>
 
-          <div className="model-list compact">
+          <div className={slotVariant ? "model-select-list" : "model-list compact"}>
             {list.length === 0 ? (
               <div className="menu-empty">{emptyHint}</div>
             ) : (

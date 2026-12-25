@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect } from "react";
 import type { GeneratedImage } from "../types";
 
 interface MultiCompareModalProps {
@@ -20,6 +20,15 @@ export const MultiCompareModal: React.FC<MultiCompareModalProps> = ({
   onPlace,
   onClose
 }) => {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   return (

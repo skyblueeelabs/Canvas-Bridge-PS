@@ -8,11 +8,14 @@ fn default_capture_upload_limit_mb() -> u32 {
     128
 }
 
+fn default_update_source() -> String {
+    "auto".to_string()
+}
+
 pub fn default_backup_dir() -> String {
-    dirs::picture_dir()
-        .or_else(dirs::home_dir)
-        .map(|p| p.join("CanvasBridgePS").to_string_lossy().to_string())
-        .unwrap_or_else(|| "CanvasBridgePS".to_string())
+    crate::storage::default_images_root()
+        .to_string_lossy()
+        .to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,181 +53,184 @@ pub struct ProviderProfile {
 /// 内置供应商预设版本：老配置升级时自动补充一次国内主流厂商
 pub const BUILTIN_SEED_VERSION: u32 = 3;
 
-fn make_preset(
-    id: &str,
-    name: &str,
-    preset_tag: &str,
-    base_url: &str,
-    default_model: &str,
-    image_models: &[&str],
-    polish_model: &str,
-    extra_text_models: &[&str],
+struct PresetSpec<'a> {
+    id: &'a str,
+    name: &'a str,
+    preset_tag: &'a str,
+    base_url: &'a str,
+    default_model: &'a str,
+    image_models: &'a [&'a str],
+    polish_model: &'a str,
+    extra_text_models: &'a [&'a str],
     supports_image: bool,
     supports_text: bool,
-) -> ProviderProfile {
+}
+
+fn make_preset(spec: PresetSpec<'_>) -> ProviderProfile {
     let mut all_models: Vec<String> = Vec::new();
-    for m in image_models
+    for m in spec
+        .image_models
         .iter()
-        .chain([polish_model].iter())
-        .chain(extra_text_models.iter())
+        .chain([spec.polish_model].iter())
+        .chain(spec.extra_text_models.iter())
     {
         if !m.is_empty() && !all_models.iter().any(|x| x == m) {
             all_models.push((*m).to_string());
         }
     }
     ProviderProfile {
-        id: id.to_string(),
-        name: name.to_string(),
+        id: spec.id.to_string(),
+        name: spec.name.to_string(),
         protocol: ProviderProtocol::OpenAiCompat,
-        preset_tag: preset_tag.to_string(),
-        base_url: base_url.to_string(),
+        preset_tag: spec.preset_tag.to_string(),
+        base_url: spec.base_url.to_string(),
         api_key: String::new(),
-        default_model: default_model.to_string(),
-        image_models: image_models.iter().map(|s| s.to_string()).collect(),
+        default_model: spec.default_model.to_string(),
+        image_models: spec.image_models.iter().map(|s| s.to_string()).collect(),
         all_models,
-        polish_model: polish_model.to_string(),
-        supports_image,
-        supports_text,
+        polish_model: spec.polish_model.to_string(),
+        supports_image: spec.supports_image,
+        supports_text: spec.supports_text,
     }
 }
 
 /// 国内主流生图 / 大模型供应商（API Key 留空，由用户自行填写）
 pub fn builtin_domestic_profiles() -> Vec<ProviderProfile> {
     vec![
-        make_preset(
-            "profile-dashscope",
-            "阿里云百炼（通义）",
-            "dashscope",
-            "https://dashscope.aliyuncs.com/compatible-mode/v1",
-            "qwen-image-3.0-pro",
-            &[
+        make_preset(PresetSpec {
+            id: "profile-dashscope",
+            name: "阿里云百炼（通义）",
+            preset_tag: "dashscope",
+            base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            default_model: "qwen-image-3.0-pro",
+            image_models: &[
                 "qwen-image-3.0-pro",
                 "qwen-image-3.0",
                 "wan2.7-image-pro",
                 "wan2.7-image",
             ],
-            "qwen3.7-plus",
-            &["qwen4-max", "qwen3.7-plus"],
-            true,
-            true,
-        ),
-        make_preset(
-            "profile-ark",
-            "火山方舟（豆包）",
-            "ark",
-            "https://ark.cn-beijing.volces.com/api/v3",
-            "doubao-seedream-5-0-pro-260628",
-            &[
+            polish_model: "qwen3.7-plus",
+            extra_text_models: &["qwen4-max", "qwen3.7-plus"],
+            supports_image: true,
+            supports_text: true,
+        }),
+        make_preset(PresetSpec {
+            id: "profile-ark",
+            name: "火山方舟（豆包）",
+            preset_tag: "ark",
+            base_url: "https://ark.cn-beijing.volces.com/api/v3",
+            default_model: "doubao-seedream-5-0-pro-260628",
+            image_models: &[
                 "doubao-seedream-5-0-pro-260628",
                 "doubao-seedream-5.0-flash",
                 "doubao-seededit-3-0-i2i-250628",
             ],
-            "doubao-seed-evolving",
-            &["doubao-seed-1-6-250615"],
-            true,
-            true,
-        ),
-        make_preset(
-            "profile-bigmodel",
-            "智谱 BigModel",
-            "bigmodel",
-            "https://open.bigmodel.cn/api/paas/v4",
-            "GLM-Image",
-            &["GLM-Image", "cogview-4-250304", "cogview-3-flash"],
-            "GLM-5.3-Flash",
-            &["GLM-5.4", "glm-4-flash"],
-            true,
-            true,
-        ),
-        make_preset(
-            "profile-siliconflow",
-            "硅基流动 SiliconFlow",
-            "siliconflow",
-            "https://api.siliconflow.cn/v1",
-            "Qwen/Qwen-Image",
-            &[
+            polish_model: "doubao-seed-evolving",
+            extra_text_models: &["doubao-seed-1-6-250615"],
+            supports_image: true,
+            supports_text: true,
+        }),
+        make_preset(PresetSpec {
+            id: "profile-bigmodel",
+            name: "智谱 BigModel",
+            preset_tag: "bigmodel",
+            base_url: "https://open.bigmodel.cn/api/paas/v4",
+            default_model: "GLM-Image",
+            image_models: &["GLM-Image", "cogview-4-250304", "cogview-3-flash"],
+            polish_model: "GLM-5.3-Flash",
+            extra_text_models: &["GLM-5.4", "glm-4-flash"],
+            supports_image: true,
+            supports_text: true,
+        }),
+        make_preset(PresetSpec {
+            id: "profile-siliconflow",
+            name: "硅基流动 SiliconFlow",
+            preset_tag: "siliconflow",
+            base_url: "https://api.siliconflow.cn/v1",
+            default_model: "Qwen/Qwen-Image",
+            image_models: &[
                 "Qwen/Qwen-Image",
                 "Qwen/Qwen-Image-Edit-2509",
                 "black-forest-labs/FLUX-1.1-pro",
                 "black-forest-labs/FLUX.1-Kontext-pro",
             ],
-            "Qwen/Qwen3-8B",
-            &["deepseek-ai/DeepSeek-V3", "zai-org/GLM-5.3"],
-            true,
-            true,
-        ),
-        make_preset(
-            "profile-hunyuan",
-            "腾讯混元",
-            "hunyuan",
-            "https://api.hunyuan.cloud.tencent.com/v1",
-            "hunyuan-image",
-            &["hunyuan-image"],
-            "hunyuan-turbos-latest",
-            &["hunyuan-t1-vision-20250916", "hunyuan-standard"],
-            true,
-            true,
-        ),
-        make_preset(
-            "profile-deepseek",
-            "DeepSeek",
-            "deepseek",
-            "https://api.deepseek.com/v1",
-            "",
-            &[],
-            "deepseek-flash",
-            &["deepseek-v4-pro"],
-            false,
-            true,
-        ),
-        make_preset(
-            "profile-moonshot",
-            "月之暗面 Kimi",
-            "moonshot",
-            "https://api.moonshot.cn/v1",
-            "",
-            &[],
-            "kimi-k3.1-pro",
-            &["kimi-k3", "kimi-k2.7-code", "moonshot-v1-8k"],
-            false,
-            true,
-        ),
-        make_preset(
-            "profile-minimax",
-            "MiniMax",
-            "minimax",
-            "https://api.minimax.chat/v1",
-            "",
-            &[],
-            "MiniMax-M4",
-            &["MiniMax-M3.1-Flash", "MiniMax-M2.5"],
-            false,
-            true,
-        ),
-        make_preset(
-            "profile-longcat",
-            "美团 LongCat",
-            "longcat",
-            "https://api.longcat.chat/openai/v1",
-            "",
-            &[],
-            "LongCat-2.6-Flash-Preview",
-            &["LongCat-2.5", "LongCat-Flash-Thinking-2601"],
-            false,
-            true,
-        ),
-        make_preset(
-            "profile-mimo",
-            "小米 MiMo",
-            "mimo",
-            "https://api.xiaomimimo.com/v1",
-            "",
-            &[],
-            "mimo-v2.6-flash",
-            &["mimo-v2.6-pro", "mimo-v2.6-pro-ultraspeed"],
-            false,
-            true,
-        ),
+            polish_model: "Qwen/Qwen3-8B",
+            extra_text_models: &["deepseek-ai/DeepSeek-V3", "zai-org/GLM-5.3"],
+            supports_image: true,
+            supports_text: true,
+        }),
+        make_preset(PresetSpec {
+            id: "profile-hunyuan",
+            name: "腾讯混元",
+            preset_tag: "hunyuan",
+            base_url: "https://api.hunyuan.cloud.tencent.com/v1",
+            default_model: "hunyuan-image",
+            image_models: &["hunyuan-image"],
+            polish_model: "hunyuan-turbos-latest",
+            extra_text_models: &["hunyuan-t1-vision-20250916", "hunyuan-standard"],
+            supports_image: true,
+            supports_text: true,
+        }),
+        make_preset(PresetSpec {
+            id: "profile-deepseek",
+            name: "DeepSeek",
+            preset_tag: "deepseek",
+            base_url: "https://api.deepseek.com/v1",
+            default_model: "",
+            image_models: &[],
+            polish_model: "deepseek-flash",
+            extra_text_models: &["deepseek-v4-pro"],
+            supports_image: false,
+            supports_text: true,
+        }),
+        make_preset(PresetSpec {
+            id: "profile-moonshot",
+            name: "月之暗面 Kimi",
+            preset_tag: "moonshot",
+            base_url: "https://api.moonshot.cn/v1",
+            default_model: "",
+            image_models: &[],
+            polish_model: "kimi-k3.1-pro",
+            extra_text_models: &["kimi-k3", "kimi-k2.7-code", "moonshot-v1-8k"],
+            supports_image: false,
+            supports_text: true,
+        }),
+        make_preset(PresetSpec {
+            id: "profile-minimax",
+            name: "MiniMax",
+            preset_tag: "minimax",
+            base_url: "https://api.minimax.chat/v1",
+            default_model: "",
+            image_models: &[],
+            polish_model: "MiniMax-M4",
+            extra_text_models: &["MiniMax-M3.1-Flash", "MiniMax-M2.5"],
+            supports_image: false,
+            supports_text: true,
+        }),
+        make_preset(PresetSpec {
+            id: "profile-longcat",
+            name: "美团 LongCat",
+            preset_tag: "longcat",
+            base_url: "https://api.longcat.chat/openai/v1",
+            default_model: "",
+            image_models: &[],
+            polish_model: "LongCat-2.6-Flash-Preview",
+            extra_text_models: &["LongCat-2.5", "LongCat-Flash-Thinking-2601"],
+            supports_image: false,
+            supports_text: true,
+        }),
+        make_preset(PresetSpec {
+            id: "profile-mimo",
+            name: "小米 MiMo",
+            preset_tag: "mimo",
+            base_url: "https://api.xiaomimimo.com/v1",
+            default_model: "",
+            image_models: &[],
+            polish_model: "mimo-v2.6-flash",
+            extra_text_models: &["mimo-v2.6-pro", "mimo-v2.6-pro-ultraspeed"],
+            supports_image: false,
+            supports_text: true,
+        }),
     ]
 }
 
@@ -234,6 +240,19 @@ pub enum DockMode {
     SmartPsTop,
     AlwaysOnTop,
     Normal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowAnchor {
+    /// 窗口左上角相对 PS 客户/窗口区域的水平比例 (our_x - ps_left) / ps_width
+    pub rx: f64,
+    /// 窗口左上角相对 PS 窗口区域的垂直比例 (our_y - ps_top) / ps_height
+    pub ry: f64,
+    /// 窗口宽度相对 PS 窗口宽度的比例 our_width / ps_width
+    pub rw: f64,
+    /// 窗口高度相对 PS 窗口高度的比例 our_height / ps_height
+    pub rh: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +265,12 @@ pub struct AppSettings {
     pub active_polish_profile_id: String,
     pub dock_mode: DockMode,
     pub auto_snap_ps: bool,
+    /// 按当前相对比例锁定跟随 PS 移动/缩放（不强行贴右边缘）
+    #[serde(default)]
+    pub follow_ps_anchor: bool,
+    /// 锁定跟随 PS 时记录的相对位置与尺寸比例
+    #[serde(default)]
+    pub follow_anchor: Option<FollowAnchor>,
     pub auto_place_after_gen: bool,
     pub return_focus_to_ps: bool,
     pub capture_max_edge: u32,
@@ -275,6 +300,18 @@ pub struct AppSettings {
     /// 已内置预设的版本，用于老配置一次性补充新增内建供应商
     #[serde(default)]
     pub builtin_seed_version: u32,
+    /// 启动时自动检查更新
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
+    /// 更新源：auto（Gitee 优先 → GitHub）/ gitee / github
+    #[serde(default = "default_update_source")]
+    pub update_source: String,
+    /// 用户主动跳过的版本号
+    #[serde(default)]
+    pub skipped_update_version: String,
+    /// 上次检查更新的 ISO 时间戳
+    #[serde(default)]
+    pub last_update_check_at: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -347,6 +384,8 @@ impl Default for AppSettings {
             active_polish_profile_id: custom_id,
             dock_mode: DockMode::SmartPsTop,
             auto_snap_ps: false,
+            follow_ps_anchor: false,
+            follow_anchor: None,
             auto_place_after_gen: true,
             return_focus_to_ps: true,
             capture_max_edge: 1536,
@@ -360,6 +399,10 @@ impl Default for AppSettings {
             keep_placed_only: false,
             keep_latest_only: false,
             builtin_seed_version: BUILTIN_SEED_VERSION,
+            auto_check_update: true,
+            update_source: default_update_source(),
+            skipped_update_version: String::new(),
+            last_update_check_at: None,
         }
     }
 }
@@ -396,6 +439,8 @@ pub struct BridgeStatus {
     pub last_seen_ms: Option<i64>,
     pub doc: PsDocSnapshot,
     pub ps_window_found: bool,
+    #[serde(default)]
+    pub bind_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,6 +454,8 @@ pub struct CapturedImage {
     pub bounds: SelectionBounds,
     pub is_selection: bool,
     pub doc_title: String,
+    #[serde(default)]
+    pub doc_id: Option<i64>,
     #[serde(default)]
     pub preview_data_url: String,
 }
@@ -445,6 +492,9 @@ pub struct GenerateRequest {
     /// 捕获来源文档/原图名，用于备份文件夹归类
     #[serde(default)]
     pub source_name: Option<String>,
+    /// 捕获来源的 PS 文档 ID，用于回贴防贴错文档
+    #[serde(default)]
+    pub capture_doc_id: Option<i64>,
     /// 多张生成时每张独立指定的供应商与模型；为空时全部沿用 profile_id / model
     #[serde(default)]
     pub slots: Vec<GenerationSlot>,
@@ -493,10 +543,47 @@ pub struct GenerationTask {
     pub capture_id: Option<String>,
     pub capture_bounds: Option<SelectionBounds>,
     #[serde(default)]
+    pub capture_doc_id: Option<i64>,
+    #[serde(default)]
     pub source_name: Option<String>,
+    #[serde(default)]
+    pub profile_id: String,
+    #[serde(default)]
+    pub slots: Vec<GenerationSlot>,
+    #[serde(default)]
+    pub aspect_ratio: String,
+    #[serde(default)]
+    pub resolution_tier: String,
+    #[serde(default)]
+    pub count: u8,
+    #[serde(default)]
+    pub auto_place: bool,
     pub fit_mode: String,
     pub placed: bool,
     pub duration_ms: Option<u64>,
+}
+
+/// 可跨设备迁移的便携 API 配置文件结构
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiConfigExport {
+    pub schema_version: u32,
+    pub app: String,
+    pub exported_at: String,
+    #[serde(default)]
+    pub active_profile_id: String,
+    #[serde(default)]
+    pub active_polish_profile_id: String,
+    pub profiles: Vec<ProviderProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiConfigImportResult {
+    pub settings: AppSettings,
+    pub total_in_file: usize,
+    pub updated_count: usize,
+    pub added_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

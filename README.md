@@ -58,15 +58,19 @@ npm run tauri build -- --bundles nsis
 
 ## 数据位置
 
-- **软件数据目录**：默认 `%APPDATA%\CanvasBridgePS`，不可写时自动回退到 `%LOCALAPPDATA%\CanvasBridgePS`、用户主目录、程序目录或临时目录；可在「设置 → 软件数据目录」更改（会复制设置/历史等小文件）。
-  - `settings.json`（含供应商地址与 API Key，当前为明文 JSON，请勿外传）、`history.json`、`presets.json`、`prompt_history.json`、`image_index.json`、`logs\`
-- **图片保存目录**：默认 `C:\Users\<用户>\Pictures\CanvasBridgePS`，可在「设置 → 图片保存目录」更改（新图片与 `.cache` 立即跟随新目录，旧文件不自动搬家）。
+安装程序默认安装到 `D:\Canvas Bridge PS`（若本机无 D 盘则自动回退到 `%LOCALAPPDATA%\Canvas Bridge PS`），两个数据目录默认**随软件安装目录自动落盘**，并按用途清晰分文件夹存放：
+
+- **软件数据目录（`AppData`）**：默认 `<安装目录>\AppData`（如 `D:\Canvas Bridge PS\AppData`）；安装目录只读时自动回退到 D 盘或用户目录；可在「设置 → 软件数据目录」更改。
+  - `settings.json`（API Key 本机通过 Windows DPAPI 自动加密存储，不可直接跨电脑解密）、`history.json`、`presets.json`、`prompt_history.json`、`image_index.json`、`logs\`（自动清理 14 天前旧日志）
+- **跨电脑迁移 API 配置**：在「供应商」或「设置」页面点击 **「导出 API 配置」** 生成便携 `.json` 文件，在新电脑点击 **「导入 API 配置」** 即可合并恢复全部供应商、模型与 API Key，导入后本机自动以 DPAPI 加密保存。
+- **图片保存目录（`Images`）**：默认 `<安装目录>\Images`（如 `D:\Canvas Bridge PS\Images`），可在「设置 → 图片保存目录」更改（新图片与 `.cache` 立即跟随新目录，旧文件不自动搬家）。
   - `<日期>\<原图名>\original.png`、`gen_xxx.png`、`task_xxx.json`
   - `.cache\`：捕获裁切图与未归档生图
+- 旧版位于 C 盘 `%APPDATA%\CanvasBridgePS` 与 `Pictures\CanvasBridgePS` 的历史数据会在启动时自动迁移到新的 `AppData` 与 `Images` 目录。
 - 删除 / 清空历史记录只会清理 `.cache` 里的临时文件，已归档到日期目录的 `original.png`、`gen_xxx.png` 会保留。
 
 ## 注意事项
 
 - Photoshop 需为 **2025（26.0）及以上** 并保留 UXP 运行时；不依赖正版激活或 Adobe 安装器，但裁剪掉 UXP 的精简版无法加载插件。
-- API Key 保存在本地 `settings.json` 中，请勿分享该文件或日志目录；如使用共享电脑，建议后续改用系统凭据加密。
+- 本机 `settings.json` 中的 API Key 已通过 Windows DPAPI 加密；导出的便携 API 配置文件（`.json`）包含明文 Key 以便跨电脑迁移，请仅保存在个人受信任位置，切勿上传公开仓库或分享给他人。
 - 更换「图片保存目录」后旧文件不会自动迁移；如需彻底搬迁，可手动把旧 `日期` 文件夹和 `.cache` 移到新目录，或后续扩展自动迁移功能。

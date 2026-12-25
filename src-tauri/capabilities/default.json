@@ -11,6 +11,9 @@
     "core:window:allow-outer-size",
     "core:window:allow-outer-position",
     "core:window:allow-start-dragging",
-    "dialog:allow-open"
+    "dialog:allow-open",
+    "dialog:allow-save",
+    "updater:default",
+    "process:allow-restart"
   ]
 }
