@@ -1,0 +1,48 @@
+{
+  "id": "dev.canvasbridge.ps",
+  "name": "Canvas Bridge PS 桥接器",
+  "version": "0.1.0",
+  "main": "index.html",
+  "manifestVersion": 5,
+  "host": {
+    "app": "PS",
+    "minVersion": "26.0.0"
+  },
+  "icons": [
+    {
+      "width": 64,
+      "height": 64,
+      "path": "icon.png",
+      "scale": [1, 2],
+      "theme": ["all"]
+    }
+  ],
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "canvasBridgePanel",
+      "label": {
+        "default": "Canvas Bridge 桥接器"
+      },
+      "minimumSize": { "width": 210, "height": 120 },
+      "maximumSize": { "width": 600, "height": 420 },
+      "preferredDockedSize": { "width": 240, "height": 150 },
+      "preferredFloatingSize": { "width": 260, "height": 160 },
+      "icons": [
+        {
+          "width": 64,
+          "height": 64,
+          "path": "icon.png",
+          "scale": [1, 2],
+          "theme": ["all"]
+        }
+      ]
+    }
+  ],
+  "requiredPermissions": {
+    "localFileSystem": "plugin",
+    "network": {
+      "domains": "all"
+    }
+  }
+}

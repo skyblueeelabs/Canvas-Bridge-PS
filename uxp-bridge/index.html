@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Canvas Bridge PS 桥接器</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="bridge-root">
+    <div class="row header">
+      <div class="status-wrap">
+        <span id="statusDot" class="dot"></span>
+        <span id="statusText" class="title">等待桌面端连接...</span>
+      </div>
+      <span class="badge">v0.1.0</span>
+    </div>
+    <div id="docText" class="meta">当前文档：未打开</div>
+    <div id="logText" class="log">监听端口 http://127.0.0.1:27182</div>
+    <div class="row actions">
+      <button id="btnReconnect" class="btn">重连</button>
+      <button id="btnPingDoc" class="btn">刷新文档</button>
+    </div>
+  </div>
+  <script src="bridge.js"></script>
+</body>
+</html>
