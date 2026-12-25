@@ -76,11 +76,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          cp src-tauri/target/release/bundle/nsis/*_x64-setup.exe release-assets/
-          cp src-tauri/target/release/bundle/nsis/*_x64-setup.exe.sig release-assets/
+          NSIS_SRC="$(ls src-tauri/target/release/bundle/nsis/*_x64-setup.exe | head -n 1)"
+          cp "${NSIS_SRC}" "release-assets/Canvas-Bridge-PS_${VERSION}_x64-setup.exe"
+          cp "${NSIS_SRC}.sig" "release-assets/Canvas-Bridge-PS_${VERSION}_x64-setup.exe.sig"
           cp src-tauri/target/release/canvas-bridge-ps.exe "release-assets/Canvas-Bridge-PS_${VERSION}_portable.exe"
 
-          # 统一把带空格的安装包名复制/保留原名（Tauri 默认产出含空格，manifest 自动 encodeURIComponent）
+          # 统一使用无空格文件名，避免 GitHub 自动把空格转为点号导致 latest.json 链接 404
           node scripts/build-update-manifest.mjs \
             --version "${VERSION}" \
             --repo "${RELEASE_REPO}" \
