@@ -22,10 +22,10 @@ mod imp {
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     };
 
-    fn process_exe_name(pid: u32) -> Option<String> {
+    fn process_exe_path(pid: u32) -> Option<String> {
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-            let mut buf = [0u16; 512];
+            let mut buf = [0u16; 1024];
             let mut len = buf.len() as u32;
             let ok = QueryFullProcessImageNameW(
                 handle,
@@ -38,9 +38,14 @@ mod imp {
             if !ok || len == 0 {
                 return None;
             }
-            let full = String::from_utf16_lossy(&buf[..len as usize]);
-            full.rsplit(['\\', '/']).next().map(|s| s.to_ascii_lowercase())
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
         }
+    }
+
+    fn process_exe_name(pid: u32) -> Option<String> {
+        process_exe_path(pid).and_then(|full| {
+            full.rsplit(['\\', '/']).next().map(|s| s.to_ascii_lowercase())
+        })
     }
 
     struct SearchCtx {
@@ -89,6 +94,11 @@ mod imp {
             let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut SearchCtx as isize));
         }
         ctx.best.map(|(_, info)| info)
+    }
+
+    pub fn photoshop_exe_path() -> Option<String> {
+        let ps = find_photoshop_window()?;
+        process_exe_path(ps.pid)
     }
 
     fn set_topmost(hwnd_raw: isize, topmost: bool) {
@@ -203,6 +213,9 @@ mod imp {
     pub fn find_photoshop_window() -> Option<PsWindowInfo> {
         None
     }
+    pub fn photoshop_exe_path() -> Option<String> {
+        None
+    }
     pub fn snap_to_photoshop(_our_hwnd: isize) -> Result<(), String> {
         Err("仅 Windows 支持贴边吸附".to_string())
     }
@@ -220,4 +233,7 @@ mod imp {
     }
 }
 
-pub use imp::{find_photoshop_window, focus_photoshop, snap_to_photoshop, sync_dock_state};
+pub use imp::{
+    find_photoshop_window, focus_photoshop, photoshop_exe_path, snap_to_photoshop,
+    sync_dock_state,
+};
