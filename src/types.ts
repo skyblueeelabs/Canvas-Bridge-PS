@@ -1,4 +1,4 @@
-export type ProviderProtocol = "open-ai-compat" | "gemini";
+export type ProviderProtocol = "open-ai-compat" | "gemini" | "running-hub" | "sd-web-ui";
 
 export interface ProviderProfile {
   id: string;
@@ -13,6 +13,11 @@ export interface ProviderProfile {
   polishModel: string;
   supportsImage: boolean;
   supportsText: boolean;
+  websiteUrl?: string;
+  customModels?: string[];
+  enabledImageModels?: string[];
+  enabledTextModels?: string[];
+  authCode?: string;
 }
 
 export type DockMode = "smart-ps-top" | "always-on-top" | "normal";
@@ -152,6 +157,10 @@ export interface GenerateRequest {
   autoPlace: boolean;
   fitMode: string;
   lockShape?: boolean;
+  denoisingStrength?: number;
+  negativePrompt?: string;
+  steps?: number;
+  cfgScale?: number;
 }
 
 export type TaskStatus = "pending" | "running" | "succeeded" | "failed" | "cancelled";
@@ -216,6 +225,13 @@ export interface FetchModelsResult {
   imageModels: string[];
   allModels: string[];
   total: number;
+}
+
+export interface ProviderBalance {
+  supported: boolean;
+  summary: string;
+  detail?: string;
+  checkedAt?: string;
 }
 
 export type LogLevel = "info" | "ok" | "warn" | "error";

@@ -8,9 +8,9 @@ use base64::Engine;
 use chrono::{DateTime, Local, Utc};
 
 use crate::models::{
-    builtin_domestic_profiles, default_backup_dir, ApiConfigExport, ApiConfigImportResult,
-    AppSettings, CapturedImage, GenerationTask, PromptHistoryItem, PromptPreset, ProviderProfile,
-    BUILTIN_SEED_VERSION,
+    builtin_domestic_profiles, default_backup_dir, default_website_url_for_preset, ApiConfigExport,
+    ApiConfigImportResult, AppSettings, CapturedImage, GenerationTask, PromptHistoryItem,
+    PromptPreset, ProviderProfile, BUILTIN_SEED_VERSION,
 };
 
 const HISTORY_LIMIT: usize = 80;
@@ -825,9 +825,40 @@ impl AppStorage {
                                     existing.polish_model = preset.polish_model;
                                     existing.supports_image = preset.supports_image;
                                     existing.supports_text = preset.supports_text;
+                                } else if existing.preset_tag == "runninghub" {
+                                    // RunningHub 升级时同步为最新官方真实端点列表，同时完整保留用户 Key 与手动添加模型
+                                    let mut next_models = preset.image_models;
+                                    for c in &existing.custom_models {
+                                        if !next_models.iter().any(|x| x == c) {
+                                            next_models.push(c.clone());
+                                        }
+                                    }
+                                    existing.image_models = next_models.clone();
+                                    existing.all_models = next_models;
+                                    if existing.default_model.trim().is_empty()
+                                        || existing.default_model == "nano-banana-pro"
+                                        || existing.default_model == "rhart-image-n-pro-official"
+                                    {
+                                        existing.default_model = preset.default_model;
+                                    }
+                                }
+                                if existing.website_url.trim().is_empty()
+                                    && !preset.website_url.trim().is_empty()
+                                {
+                                    existing.website_url = preset.website_url;
                                 }
                             } else {
                                 parsed.profiles.push(preset);
+                            }
+                        }
+                        // 为既有预设与 Tokeness 等中转补充空白官网链接，不覆盖用户已填写的链接
+                        for p in &mut parsed.profiles {
+                            if p.website_url.trim().is_empty() {
+                                if let Some(url) =
+                                    default_website_url_for_preset(&p.preset_tag, &p.base_url)
+                                {
+                                    p.website_url = url.to_string();
+                                }
                             }
                         }
                         parsed.builtin_seed_version = BUILTIN_SEED_VERSION;
@@ -925,12 +956,57 @@ impl AppStorage {
                 // 如果导入文件里某条自带 Key，完整更新；若导入项没填 Key 而本地已有 Key，保留本地 Key 避免被空白覆盖
                 let incoming_has_key = !incoming.api_key.trim().is_empty();
                 let local_key = existing.api_key.clone();
+                let local_website_url = existing.website_url.clone();
+                let local_custom_models = existing.custom_models.clone();
+                let local_enabled_image = existing.enabled_image_models.clone();
+                let local_enabled_text = existing.enabled_text_models.clone();
+                let local_auth_code = existing.auth_code.clone();
+
                 *existing = incoming;
                 if !incoming_has_key && !local_key.trim().is_empty() {
                     existing.api_key = local_key;
                 }
+                if existing.website_url.trim().is_empty() {
+                    if !local_website_url.trim().is_empty() {
+                        existing.website_url = local_website_url;
+                    } else if let Some(url) =
+                        default_website_url_for_preset(&existing.preset_tag, &existing.base_url)
+                    {
+                        existing.website_url = url.to_string();
+                    }
+                }
+                if existing.auth_code.trim().is_empty() && !local_auth_code.trim().is_empty() {
+                    existing.auth_code = local_auth_code;
+                }
+                // 合并用户手动模型列表（去重并保留双方手动项）
+                let mut merged_custom: Vec<String> = Vec::new();
+                for m in existing
+                    .custom_models
+                    .iter()
+                    .chain(local_custom_models.iter())
+                {
+                    let t = m.trim();
+                    if !t.is_empty() && !merged_custom.iter().any(|x| x == t) {
+                        merged_custom.push(t.to_string());
+                    }
+                }
+                existing.custom_models = merged_custom;
+                // 若导入项未配置启用模型筛选，保留本地已有筛选
+                if existing.enabled_image_models.is_empty() && !local_enabled_image.is_empty() {
+                    existing.enabled_image_models = local_enabled_image;
+                }
+                if existing.enabled_text_models.is_empty() && !local_enabled_text.is_empty() {
+                    existing.enabled_text_models = local_enabled_text;
+                }
                 updated_count += 1;
             } else {
+                if incoming.website_url.trim().is_empty() {
+                    if let Some(url) =
+                        default_website_url_for_preset(&incoming.preset_tag, &incoming.base_url)
+                    {
+                        incoming.website_url = url.to_string();
+                    }
+                }
                 next.profiles.push(incoming);
                 added_count += 1;
             }
@@ -1647,6 +1723,100 @@ mod tests {
         assert!(new_img.join("2026-12-25").join("demo").join("gen_1.png").is_file());
         assert_eq!(storage.read_png("cap_1").unwrap(), b"CAP1");
         assert_eq!(storage.read_png("gen_1").unwrap(), b"GEN1");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_seed_upgrade_backfills_website_and_runninghub() {
+        let base = std::env::temp_dir().join(format!("cb_seed_test_{}", uuid::Uuid::new_v4()));
+        let appdata = base.join("appdata");
+        fs::create_dir_all(&appdata).unwrap();
+        let storage = AppStorage::from_root(appdata.clone());
+
+        // 模拟旧版本配置：无 RunningHub、无 websiteUrl、且有一个 Tokeness 自定义中转
+        let mut old = AppSettings {
+            builtin_seed_version: 2,
+            ..Default::default()
+        };
+        old.profiles.retain(|p| p.id != "profile-runninghub");
+        for p in &mut old.profiles {
+            p.website_url.clear();
+        }
+        old.profiles[0].base_url = "https://n.tokeness.dev/v1".to_string();
+        // 用户自定义过的官网链接不应被覆盖
+        if let Some(ark) = old.profiles.iter_mut().find(|p| p.preset_tag == "ark") {
+            ark.website_url = "https://custom.ark.local".to_string();
+            ark.api_key = "sk-ark-keep".to_string();
+        }
+        storage.save_settings(&old).unwrap();
+
+        let upgraded = storage.load_settings();
+        assert_eq!(upgraded.builtin_seed_version, BUILTIN_SEED_VERSION);
+        assert!(upgraded
+            .profiles
+            .iter()
+            .any(|p| p.id == "profile-runninghub"
+                && p.website_url == "https://www.runninghub.cn/console"));
+        assert_eq!(upgraded.profiles[0].website_url, "https://tokeness.ai");
+        let openai = upgraded
+            .profiles
+            .iter()
+            .find(|p| p.preset_tag == "openai")
+            .unwrap();
+        assert_eq!(
+            openai.website_url,
+            "https://platform.openai.com/settings/organization/billing/overview"
+        );
+        let ark = upgraded
+            .profiles
+            .iter()
+            .find(|p| p.preset_tag == "ark")
+            .unwrap();
+        assert_eq!(ark.website_url, "https://custom.ark.local");
+        assert_eq!(ark.api_key, "sk-ark-keep");
+
+        // 测试 import_api_config 合并新增字段（website_url / custom_models / enabled_* / auth_code）
+        let export_path = base.join("merge-export.json");
+        let mut exported = upgraded.clone();
+        if let Some(rh) = exported
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == "profile-runninghub")
+        {
+            rh.api_key = "rh-key-123".to_string();
+            rh.auth_code = "1877265245566922753:3:9".to_string();
+            rh.custom_models = vec!["my-custom-rh".to_string()];
+            rh.enabled_image_models = vec!["rhart-image-n-pro-official".to_string()];
+        }
+        storage.export_api_config(&exported, &export_path).unwrap();
+
+        let mut local = upgraded.clone();
+        if let Some(rh) = local
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == "profile-runninghub")
+        {
+            rh.custom_models = vec!["local-only-rh".to_string()];
+        }
+        let imported = storage.import_api_config(&local, &export_path).unwrap();
+        let rh = imported
+            .settings
+            .profiles
+            .iter()
+            .find(|p| p.id == "profile-runninghub")
+            .unwrap();
+        assert_eq!(rh.api_key, "rh-key-123");
+        assert_eq!(rh.auth_code, "1877265245566922753:3:9");
+        assert_eq!(rh.website_url, "https://www.runninghub.cn/console");
+        assert_eq!(
+            rh.custom_models,
+            vec!["my-custom-rh".to_string(), "local-only-rh".to_string()]
+        );
+        assert_eq!(
+            rh.enabled_image_models,
+            vec!["rhart-image-n-pro-official".to_string()]
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

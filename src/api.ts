@@ -11,6 +11,7 @@ import type {
   GenerationTask,
   PromptHistoryItem,
   PromptPreset,
+  ProviderBalance,
   ProviderProfile,
   SelectionBounds,
   UpdateMetadata,
@@ -26,6 +27,7 @@ export const api = {
   changeDataDir: (path: string) => invoke<AppDataInfo>("change_data_dir", { path }),
   openDataDir: () => invoke<void>("open_data_dir"),
   openLogsDir: () => invoke<void>("open_logs_dir"),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   getPresets: () => invoke<PromptPreset[]>("get_presets"),
   savePresets: (presets: PromptPreset[]) => invoke<PromptPreset[]>("save_presets", { presets }),
   resetDefaultPresets: () => invoke<PromptPreset[]>("reset_default_presets"),
@@ -75,6 +77,8 @@ export const api = {
     }),
   fetchProviderModels: (profile: ProviderProfile) =>
     invoke<FetchModelsResult>("fetch_provider_models", { profile }),
+  queryProviderBalance: (profile: ProviderProfile) =>
+    invoke<ProviderBalance>("query_provider_balance", { profile }),
   polishPrompt: (params: {
     profileId: string;
     prompt: string;

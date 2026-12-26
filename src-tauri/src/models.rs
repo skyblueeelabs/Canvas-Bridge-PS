@@ -29,6 +29,8 @@ pub fn default_backup_dir() -> String {
 pub enum ProviderProtocol {
     OpenAiCompat,
     Gemini,
+    RunningHub,
+    SdWebUi,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,12 +41,27 @@ pub struct ProviderProfile {
     pub protocol: ProviderProtocol,
     pub preset_tag: String,
     pub base_url: String,
+    /// 供应商官网 / 控制台 / 计费页链接
+    #[serde(default)]
+    pub website_url: String,
     pub api_key: String,
     pub default_model: String,
     #[serde(default)]
     pub image_models: Vec<String>,
     #[serde(default)]
     pub all_models: Vec<String>,
+    /// 用户手动添加的模型 ID（刷新模型列表时永不删除）
+    #[serde(default)]
+    pub custom_models: Vec<String>,
+    /// CC-Switch 风格：用户勾选启用的生图模型子集
+    #[serde(default)]
+    pub enabled_image_models: Vec<String>,
+    /// CC-Switch 风格：用户勾选启用的对话/润饰模型子集
+    #[serde(default)]
+    pub enabled_text_models: Vec<String>,
+    /// 可选附加授权码 / RunningHub AI App webappId
+    #[serde(default)]
+    pub auth_code: String,
     /// AI 润饰提示词所用的对话模型
     #[serde(default)]
     pub polish_model: String,
@@ -56,14 +73,58 @@ pub struct ProviderProfile {
     pub supports_text: bool,
 }
 
-/// 内置供应商预设版本：老配置升级时自动补充一次国内主流厂商
-pub const BUILTIN_SEED_VERSION: u32 = 3;
+/// 内置供应商预设版本：老配置升级时自动补充新增内建供应商、官网链接与 RunningHub/本地 SD 预设
+pub const BUILTIN_SEED_VERSION: u32 = 7;
+
+/// RunningHub OpenAPI v2 真实官方端点列表（前端按此 ID 同步展示中文模型名 + 真实接口路径）
+pub const RUNNINGHUB_DEFAULT_MODELS: &[&str] = &[
+    "rhart-image-n-pro-official/edit",
+    "rhart-image-n-pro-official/text-to-image",
+    "rhart-image-n-g31-flash-official/image-to-image",
+    "rhart-image-n-g31-flash-official/text-to-image",
+    "rhart-image-n-g31-flash/image-to-image",
+    "rhart-image-n-g31-flash/text-to-image",
+    "rhart-image-v1-official/text-to-image",
+    "rhart-image/f-2-dev/edit",
+    "rhart-image-g-2-official/image-to-image",
+    "rhart-image-g-2-official/text-to-image",
+    "qwen-image-edit",
+    "seedream-v4",
+];
+
+/// 按内置预设标签或已知中转域名返回默认官网 / 控制台链接
+pub fn default_website_url_for_preset(preset_tag: &str, base_url: &str) -> Option<&'static str> {
+    match preset_tag.trim().to_ascii_lowercase().as_str() {
+        "openai" => Some("https://platform.openai.com/settings/organization/billing/overview"),
+        "gemini" => Some("https://aistudio.google.com/apikey"),
+        "dashscope" => Some("https://bailian.console.aliyun.com/"),
+        "ark" => Some("https://console.volcengine.com/ark"),
+        "bigmodel" => Some("https://open.bigmodel.cn/usercenter/apikeys"),
+        "siliconflow" => Some("https://cloud.siliconflow.cn/account/ak"),
+        "hunyuan" => Some("https://console.cloud.tencent.com/hunyuan"),
+        "deepseek" => Some("https://platform.deepseek.com/api_keys"),
+        "moonshot" => Some("https://platform.moonshot.cn/console/api-keys"),
+        "minimax" => Some("https://platform.minimaxi.com/user-center/basic-information/interface-key"),
+        "longcat" => Some("https://longcat.chat/platform/api_keys"),
+        "mimo" => Some("https://platform.xiaomimimo.com/"),
+        "runninghub" => Some("https://www.runninghub.cn/console"),
+        "sdwebui" => Some("http://127.0.0.1:7860"),
+        _ => {
+            if base_url.to_ascii_lowercase().contains("tokeness") {
+                Some("https://tokeness.ai")
+            } else {
+                None
+            }
+        }
+    }
+}
 
 struct PresetSpec<'a> {
     id: &'a str,
     name: &'a str,
     preset_tag: &'a str,
     base_url: &'a str,
+    website_url: &'a str,
     default_model: &'a str,
     image_models: &'a [&'a str],
     polish_model: &'a str,
@@ -90,10 +151,15 @@ fn make_preset(spec: PresetSpec<'_>) -> ProviderProfile {
         protocol: ProviderProtocol::OpenAiCompat,
         preset_tag: spec.preset_tag.to_string(),
         base_url: spec.base_url.to_string(),
+        website_url: spec.website_url.to_string(),
         api_key: String::new(),
         default_model: spec.default_model.to_string(),
         image_models: spec.image_models.iter().map(|s| s.to_string()).collect(),
         all_models,
+        custom_models: vec![],
+        enabled_image_models: vec![],
+        enabled_text_models: vec![],
+        auth_code: String::new(),
         polish_model: spec.polish_model.to_string(),
         supports_image: spec.supports_image,
         supports_text: spec.supports_text,
@@ -102,12 +168,17 @@ fn make_preset(spec: PresetSpec<'_>) -> ProviderProfile {
 
 /// 国内主流生图 / 大模型供应商（API Key 留空，由用户自行填写）
 pub fn builtin_domestic_profiles() -> Vec<ProviderProfile> {
+    let rh_models: Vec<String> = RUNNINGHUB_DEFAULT_MODELS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     vec![
         make_preset(PresetSpec {
             id: "profile-dashscope",
             name: "阿里云百炼（通义）",
             preset_tag: "dashscope",
             base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            website_url: "https://bailian.console.aliyun.com/",
             default_model: "qwen-image-3.0-pro",
             image_models: &[
                 "qwen-image-3.0-pro",
@@ -125,6 +196,7 @@ pub fn builtin_domestic_profiles() -> Vec<ProviderProfile> {
             name: "火山方舟（豆包）",
             preset_tag: "ark",
             base_url: "https://ark.cn-beijing.volces.com/api/v3",
+            website_url: "https://console.volcengine.com/ark",
             default_model: "doubao-seedream-5-0-pro-260628",
             image_models: &[
                 "doubao-seedream-5-0-pro-260628",
@@ -141,6 +213,7 @@ pub fn builtin_domestic_profiles() -> Vec<ProviderProfile> {
             name: "智谱 BigModel",
             preset_tag: "bigmodel",
             base_url: "https://open.bigmodel.cn/api/paas/v4",
+            website_url: "https://open.bigmodel.cn/usercenter/apikeys",
             default_model: "GLM-Image",
             image_models: &["GLM-Image", "cogview-4-250304", "cogview-3-flash"],
             polish_model: "GLM-5.3-Flash",
@@ -153,6 +226,7 @@ pub fn builtin_domestic_profiles() -> Vec<ProviderProfile> {
             name: "硅基流动 SiliconFlow",
             preset_tag: "siliconflow",
             base_url: "https://api.siliconflow.cn/v1",
+            website_url: "https://cloud.siliconflow.cn/account/ak",
             default_model: "Qwen/Qwen-Image",
             image_models: &[
                 "Qwen/Qwen-Image",
@@ -170,6 +244,7 @@ pub fn builtin_domestic_profiles() -> Vec<ProviderProfile> {
             name: "腾讯混元",
             preset_tag: "hunyuan",
             base_url: "https://api.hunyuan.cloud.tencent.com/v1",
+            website_url: "https://console.cloud.tencent.com/hunyuan",
             default_model: "hunyuan-image",
             image_models: &["hunyuan-image"],
             polish_model: "hunyuan-turbos-latest",
@@ -177,11 +252,50 @@ pub fn builtin_domestic_profiles() -> Vec<ProviderProfile> {
             supports_image: true,
             supports_text: true,
         }),
+        ProviderProfile {
+            id: "profile-runninghub".to_string(),
+            name: "RunningHub".to_string(),
+            protocol: ProviderProtocol::RunningHub,
+            preset_tag: "runninghub".to_string(),
+            base_url: "https://www.runninghub.cn".to_string(),
+            website_url: "https://www.runninghub.cn/console".to_string(),
+            api_key: String::new(),
+            default_model: "rhart-image-n-pro-official/edit".to_string(),
+            image_models: rh_models.clone(),
+            all_models: rh_models,
+            custom_models: vec![],
+            enabled_image_models: vec![],
+            enabled_text_models: vec![],
+            auth_code: String::new(),
+            polish_model: String::new(),
+            supports_image: true,
+            supports_text: false,
+        },
+        ProviderProfile {
+            id: "profile-sd-webui".to_string(),
+            name: "本地 SD WebUI / Forge".to_string(),
+            protocol: ProviderProtocol::SdWebUi,
+            preset_tag: "sdwebui".to_string(),
+            base_url: "http://127.0.0.1:7860".to_string(),
+            website_url: "http://127.0.0.1:7860".to_string(),
+            api_key: String::new(),
+            default_model: String::new(),
+            image_models: vec![],
+            all_models: vec![],
+            custom_models: vec![],
+            enabled_image_models: vec![],
+            enabled_text_models: vec![],
+            auth_code: String::new(),
+            polish_model: String::new(),
+            supports_image: true,
+            supports_text: false,
+        },
         make_preset(PresetSpec {
             id: "profile-deepseek",
             name: "DeepSeek",
             preset_tag: "deepseek",
             base_url: "https://api.deepseek.com/v1",
+            website_url: "https://platform.deepseek.com/api_keys",
             default_model: "",
             image_models: &[],
             polish_model: "deepseek-flash",
@@ -194,6 +308,7 @@ pub fn builtin_domestic_profiles() -> Vec<ProviderProfile> {
             name: "月之暗面 Kimi",
             preset_tag: "moonshot",
             base_url: "https://api.moonshot.cn/v1",
+            website_url: "https://platform.moonshot.cn/console/api-keys",
             default_model: "",
             image_models: &[],
             polish_model: "kimi-k3.1-pro",
@@ -206,6 +321,7 @@ pub fn builtin_domestic_profiles() -> Vec<ProviderProfile> {
             name: "MiniMax",
             preset_tag: "minimax",
             base_url: "https://api.minimax.chat/v1",
+            website_url: "https://platform.minimaxi.com/user-center/basic-information/interface-key",
             default_model: "",
             image_models: &[],
             polish_model: "MiniMax-M4",
@@ -218,6 +334,7 @@ pub fn builtin_domestic_profiles() -> Vec<ProviderProfile> {
             name: "美团 LongCat",
             preset_tag: "longcat",
             base_url: "https://api.longcat.chat/openai/v1",
+            website_url: "https://longcat.chat/platform/api_keys",
             default_model: "",
             image_models: &[],
             polish_model: "LongCat-2.6-Flash-Preview",
@@ -230,6 +347,7 @@ pub fn builtin_domestic_profiles() -> Vec<ProviderProfile> {
             name: "小米 MiMo",
             preset_tag: "mimo",
             base_url: "https://api.xiaomimimo.com/v1",
+            website_url: "https://platform.xiaomimimo.com/",
             default_model: "",
             image_models: &[],
             polish_model: "mimo-v2.6-flash",
@@ -321,8 +439,8 @@ pub struct AppSettings {
     /// 历史记录收藏分组列表（默认含「默认收藏」）
     #[serde(default = "default_favorite_groups")]
     pub favorite_groups: Vec<String>,
-    /// 局部修图/图生图时自动附加防变形、保轮廓与保边缘约束
-    #[serde(default = "default_true")]
+    /// 局部修图/图生图时自动附加防变形、保轮廓与保边缘约束（默认关闭，按需勾选）
+    #[serde(default)]
     pub lock_shape_on_edit: bool,
 }
 
@@ -336,10 +454,15 @@ impl Default for AppSettings {
                     protocol: ProviderProtocol::OpenAiCompat,
                     preset_tag: "custom".to_string(),
                     base_url: "https://api.example.com/v1".to_string(),
+                    website_url: String::new(),
                     api_key: String::new(),
                     default_model: String::new(),
                     image_models: vec![],
                     all_models: vec![],
+                    custom_models: vec![],
+                    enabled_image_models: vec![],
+                    enabled_text_models: vec![],
+                    auth_code: String::new(),
                     polish_model: String::new(),
                     supports_image: true,
                     supports_text: true,
@@ -350,6 +473,7 @@ impl Default for AppSettings {
                     protocol: ProviderProtocol::OpenAiCompat,
                     preset_tag: "openai".to_string(),
                     base_url: "https://api.openai.com/v1".to_string(),
+                    website_url: "https://platform.openai.com/settings/organization/billing/overview".to_string(),
                     api_key: String::new(),
                     default_model: "gpt-image-1".to_string(),
                     image_models: vec![
@@ -362,6 +486,10 @@ impl Default for AppSettings {
                         "gpt-image-1-mini".to_string(),
                         "dall-e-3".to_string(),
                     ],
+                    custom_models: vec![],
+                    enabled_image_models: vec![],
+                    enabled_text_models: vec![],
+                    auth_code: String::new(),
                     polish_model: "gpt-4o-mini".to_string(),
                     supports_image: true,
                     supports_text: true,
@@ -372,6 +500,7 @@ impl Default for AppSettings {
                     protocol: ProviderProtocol::Gemini,
                     preset_tag: "gemini".to_string(),
                     base_url: "https://generativelanguage.googleapis.com".to_string(),
+                    website_url: "https://aistudio.google.com/apikey".to_string(),
                     api_key: String::new(),
                     default_model: "gemini-2.5-flash-image-preview".to_string(),
                     image_models: vec![
@@ -384,6 +513,10 @@ impl Default for AppSettings {
                         "gemini-2.0-flash-exp-image-generation".to_string(),
                         "imagen-3.0-generate-002".to_string(),
                     ],
+                    custom_models: vec![],
+                    enabled_image_models: vec![],
+                    enabled_text_models: vec![],
+                    auth_code: String::new(),
                     polish_model: "gemini-2.0-flash".to_string(),
                     supports_image: true,
                     supports_text: true,
@@ -416,7 +549,7 @@ impl Default for AppSettings {
             skipped_update_version: String::new(),
             last_update_check_at: None,
             favorite_groups: default_favorite_groups(),
-            lock_shape_on_edit: true,
+            lock_shape_on_edit: false,
         }
     }
 }
@@ -517,6 +650,18 @@ pub struct GenerateRequest {
     /// 图生图/选区修图时自动附加锁形保边约束（仅对发给上游模型的提示词生效）
     #[serde(default)]
     pub lock_shape: bool,
+    /// 本地 SD WebUI 图生图重绘幅度 (0.05 ~ 1.0，默认 0.45)
+    #[serde(default)]
+    pub denoising_strength: Option<f64>,
+    /// 本地 SD WebUI 可选反向提示词
+    #[serde(default)]
+    pub negative_prompt: String,
+    /// 本地 SD WebUI 采样步数（默认 24）
+    #[serde(default)]
+    pub steps: Option<u32>,
+    /// 本地 SD WebUI 提示词相关性 CFG Scale（默认 7.0）
+    #[serde(default)]
+    pub cfg_scale: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -631,4 +776,15 @@ pub struct FetchModelsResult {
     pub image_models: Vec<String>,
     pub all_models: Vec<String>,
     pub total: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderBalance {
+    pub supported: bool,
+    pub summary: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub checked_at: String,
 }

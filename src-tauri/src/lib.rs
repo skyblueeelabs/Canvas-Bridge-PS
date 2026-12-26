@@ -23,7 +23,7 @@ use crate::bridge::PsBridgeHub;
 use crate::models::{
     ApiConfigImportResult, AppSettings, BridgeStatus, CapturedImage, DockMode, FetchModelsResult,
     GenerateRequest, GeneratedImage, GenerationSlot, GenerationTask, PromptHistoryItem,
-    PromptPreset, ProviderProfile, SelectionBounds, TaskStatus,
+    PromptPreset, ProviderBalance, ProviderProfile, ProviderProtocol, SelectionBounds, TaskStatus,
 };
 use crate::storage::AppStorage;
 
@@ -609,6 +609,49 @@ async fn open_logs_dir() -> Result<(), String> {
     reveal_in_file_manager(&dir)
 }
 
+fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("链接地址不能为空".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err("仅支持打开 http:// 或 https:// 链接".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("链接地址格式无效: {}", e))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("仅支持打开 http:// 或 https:// 链接".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    let validated = validate_external_url(&url)?;
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&validated)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&validated)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {}", e))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&validated)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {}", e))?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn get_bridge_plugin_status(
     state: State<'_, Arc<SharedState>>,
@@ -985,6 +1028,37 @@ async fn fetch_provider_models(
 }
 
 #[tauri::command]
+async fn query_provider_balance(
+    state: State<'_, Arc<SharedState>>,
+    profile: ProviderProfile,
+) -> Result<ProviderBalance, String> {
+    let started = Instant::now();
+    match providers::fetch_provider_balance(&state.http, &profile).await {
+        Ok(res) => {
+            if res.supported {
+                logger::ok(
+                    "查询渠道余额成功",
+                    Some(&format!(
+                        "provider={} · {} · 耗时={}ms",
+                        profile.name,
+                        res.summary,
+                        started.elapsed().as_millis()
+                    )),
+                );
+            }
+            Ok(res)
+        }
+        Err(e) => {
+            logger::warn(
+                "查询渠道余额失败",
+                Some(&format!("provider={} · {}", profile.name, e)),
+            );
+            Err(e.to_string())
+        }
+    }
+}
+
+#[tauri::command]
 async fn polish_prompt(
     state: State<'_, Arc<SharedState>>,
     profile_id: String,
@@ -1122,19 +1196,26 @@ async fn submit_generation(
             .find(|p| p.id == slot.profile_id)
             .cloned()
             .ok_or_else(|| format!("第 {} 张：未找到供应商配置", idx + 1))?;
-        if prof.base_url.trim().is_empty() {
+        if prof.base_url.trim().is_empty() && prof.protocol != ProviderProtocol::RunningHub {
             return Err(format!("第 {} 张：供应商「{}」未填写 Base URL", idx + 1, prof.name));
         }
-        if prof.api_key.trim().is_empty() {
+        if prof.api_key.trim().is_empty() && prof.protocol != ProviderProtocol::SdWebUi {
             return Err(format!("第 {} 张：供应商「{}」未填写 API Key", idx + 1, prof.name));
         }
         if !prof.supports_image {
             return Err(format!("第 {} 张：供应商「{}」未开启支持图像能力", idx + 1, prof.name));
         }
-        if slot.model.trim().is_empty() {
+        let allow_empty_model = prof.protocol == ProviderProtocol::SdWebUi
+            || (prof.protocol == ProviderProtocol::RunningHub && !prof.auth_code.trim().is_empty());
+        if slot.model.trim().is_empty() && !allow_empty_model {
             return Err(format!("第 {} 张：未选择模型", idx + 1));
         }
-        resolved.push((prof, slot.model.clone()));
+        let slot_model = if slot.model.trim().is_empty() && prof.protocol == ProviderProtocol::SdWebUi {
+            "本地当前模型".to_string()
+        } else {
+            slot.model.clone()
+        };
+        resolved.push((prof, slot_model));
     }
 
     let mut model_names: Vec<String> = Vec::new();
@@ -1883,6 +1964,7 @@ pub fn run() {
             change_data_dir,
             open_data_dir,
             open_logs_dir,
+            open_external_url,
             get_tasks,
             clear_history,
             delete_task,
@@ -1902,6 +1984,7 @@ pub fn run() {
             get_image_preview,
             place_image_to_ps,
             fetch_provider_models,
+            query_provider_balance,
             polish_prompt,
             submit_generation,
             cancel_task,
@@ -1965,5 +2048,17 @@ mod tests {
         trim_history_preserving_favorites(&mut tasks, 2);
         let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["new1", "new2", "old_fav", "old_running"]);
+    }
+
+    #[test]
+    fn test_validate_external_url() {
+        assert_eq!(
+            validate_external_url(" https://tokeness.ai/ ").unwrap(),
+            "https://tokeness.ai/"
+        );
+        assert!(validate_external_url("http://example.com/a?b=1").is_ok());
+        assert!(validate_external_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("").is_err());
     }
 }
