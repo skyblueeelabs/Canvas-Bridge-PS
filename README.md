@@ -7,9 +7,12 @@
 **面向 Windows Photoshop（2025 / 26.0+）的 0 像素误差 AI 局部修图与图层回贴伴侣**
 （Rust + Tauri 2 + Photoshop UXP 本机桥接）
 
-[![产品官网](https://img.shields.io/badge/产品官网-GitHub%20Pages-6366f1?style=for-the-badge)](https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/)
+[![国内镜像官网](https://img.shields.io/badge/国内镜像官网-MiniMax%20Space-10b981?style=for-the-badge)](https://1j8rgqux2ygtj.space.mcode.cn)
+[![国际官网](https://img.shields.io/badge/国际官网-GitHub%20Pages-6366f1?style=for-the-badge)](https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/)
 [![GitHub Releases](https://img.shields.io/github/v/release/SkyblueeeLabs/Canvas-Bridge-PS-Releases?style=for-the-badge&color=06b6d4&label=Releases)](https://github.com/SkyblueeeLabs/Canvas-Bridge-PS-Releases/releases/latest)
-[![Gitee 国内镜像](https://img.shields.io/badge/国内镜像-Gitee%20Releases-c71d23?style=for-the-badge)](https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases)
+[![Gitee 国内镜像](https://img.shields.io/badge/国内下载-Gitee%20Releases-c71d23?style=for-the-badge)](https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases)
+
+> 镜像官网部署记录（MiniMax Space）：`https://1j8rgqux2ygtj.space.mcode.cn`（`node_id: 478129896026889`，原地更新保持原域名不变）
 
 </div>
 
