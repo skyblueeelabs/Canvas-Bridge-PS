@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { getModelDisplayInfo } from "../constants/runninghubModels";
 
 const CHAT_EXCLUDED = [
   "embedding", "whisper", "tts", "audio", "asr", "moderation", "transcribe", "realtime",
@@ -18,6 +19,8 @@ export function chatModelsFrom(allModels: string[]): string[] {
 
 interface ModelPickerProps {
   selectedModel: string;
+  enabledModels?: string[];
+  customModels?: string[];
   imageModels: string[];
   allModels: string[];
   loading: boolean;
@@ -27,11 +30,14 @@ interface ModelPickerProps {
   prefix?: string;
   placeholder?: string;
   onSelect: (model: string) => void;
+  onManualAdd?: (model: string) => void;
   onRefresh: () => void;
 }
 
 export const ModelPicker: React.FC<ModelPickerProps> = ({
   selectedModel,
+  enabledModels,
+  customModels,
   imageModels,
   allModels,
   loading,
@@ -41,6 +47,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
   prefix,
   placeholder,
   onSelect,
+  onManualAdd,
   onRefresh
 }) => {
   const [open, setOpen] = useState(false);
@@ -101,16 +108,58 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
     }
   }, [open]);
 
-  const chatModels = useMemo(() => chatModelsFrom(allModels), [allModels]);
-  const primaryModels = kind === "chat" ? chatModels : imageModels;
-  const primaryLabel = kind === "chat" ? "对话" : "生图";
+  const customSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const m of customModels || []) {
+      const clean = m.trim();
+      if (clean) s.add(clean);
+    }
+    return s;
+  }, [customModels]);
+
+  const curatedModels = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const m of enabledModels || []) {
+      const clean = m.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    return out;
+  }, [enabledModels]);
+
+  const mergedAllModels = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const m of [...allModels, ...curatedModels, ...(customModels || [])]) {
+      const clean = m.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    return out;
+  }, [allModels, curatedModels, customModels]);
+
+  const hasCurated = curatedModels.length > 0;
+  const chatModels = useMemo(() => chatModelsFrom(mergedAllModels), [mergedAllModels]);
+  const primaryModels = hasCurated
+    ? curatedModels
+    : kind === "chat"
+      ? chatModels
+      : imageModels;
+  const primaryLabel = hasCurated ? "已启用" : kind === "chat" ? "对话" : "生图";
 
   const list = useMemo(() => {
-    const base = showAll || primaryModels.length === 0 ? allModels : primaryModels;
+    const base = showAll || primaryModels.length === 0 ? mergedAllModels : primaryModels;
     const kw = keyword.trim().toLowerCase();
     if (!kw) return base;
-    return base.filter((m) => m.toLowerCase().includes(kw));
-  }, [showAll, primaryModels, allModels, keyword]);
+    return base.filter((m) => getModelDisplayInfo(m).searchText.includes(kw));
+  }, [showAll, primaryModels, mergedAllModels, keyword]);
+
+  const selectedDisplay = selectedModel ? getModelDisplayInfo(selectedModel) : null;
 
   const pick = (model: string) => {
     onSelect(model);
@@ -118,10 +167,23 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
     setKeyword("");
   };
 
+  const submitManual = () => {
+    const clean = manualInput.trim();
+    if (!clean) return;
+    if (onManualAdd) {
+      onManualAdd(clean);
+    } else {
+      onSelect(clean);
+    }
+    setManualInput("");
+    setOpen(false);
+    setKeyword("");
+  };
+
   const emptyHint =
-    allModels.length === 0
+    mergedAllModels.length === 0
       ? kind === "chat"
-        ? "尚未获取模型，点「获取」拉取当前渠道的模型列表。"
+        ? "尚未获取模型，点「获取」拉取或直接在下方输入模型 ID。"
         : "尚未拉取模型，点「刷新」或直接在下方输入模型 ID。"
       : "没有匹配的模型，可切换「全部」或清空搜索词。";
 
@@ -138,8 +200,8 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
         type="button"
         className={slotVariant ? "slot-model-btn" : "selector-btn model-selector"}
         title={
-          selectedModel
-            ? `${selectedModel}（点击切换${kind === "chat" ? "润饰" : ""}模型）`
+          selectedDisplay
+            ? `${selectedDisplay.title}${selectedDisplay.subtitle ? `\n${selectedDisplay.subtitle}` : ""}（点击切换${kind === "chat" ? "润饰" : ""}模型）`
             : kind === "chat"
               ? "点击选择 AI 润饰用的对话模型"
               : "点击选择生图模型"
@@ -149,7 +211,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
         <span className="model-glyph">✦</span>
         {prefix && <span className="selector-prefix">{prefix}</span>}
         <span className="selector-text">
-          {selectedModel || placeholder || (kind === "chat" ? "选择润饰模型" : "选择模型")}
+          {selectedDisplay?.title || placeholder || (kind === "chat" ? "选择润饰模型" : "选择模型")}
         </span>
         <span className="caret">▾</span>
       </button>
@@ -194,7 +256,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
               className={`model-tab ${showAll ? "active" : ""}`}
               onClick={() => setShowAll(true)}
             >
-              全部 {allModels.length}
+              全部 {mergedAllModels.length}
             </button>
           </div>
 
@@ -204,16 +266,30 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
             ) : (
               list.map((m) => {
                 const active = m === selectedModel;
+                const isCustom = customSet.has(m);
+                const info = getModelDisplayInfo(m);
                 return (
                   <button
                     key={m}
                     type="button"
                     className={`model-row ${active ? "active" : ""}`}
-                    title={m}
+                    title={
+                      info.subtitle
+                        ? `${info.title}\n${info.subtitle}${isCustom ? "（手动添加）" : ""}`
+                        : isCustom
+                          ? `${m}（手动添加，刷新不丢失）`
+                          : m
+                    }
                     onClick={() => pick(m)}
                   >
-                    <span className="model-name">{m}</span>
-                    {active && <span className="tick">✓</span>}
+                    <span className="model-row-text">
+                      <span className="model-name">{info.title}</span>
+                      {info.subtitle && <span className="model-sub-endpoint">{info.subtitle}</span>}
+                    </span>
+                    <span className="row gap-4">
+                      {isCustom && <span className="model-custom-pill">手</span>}
+                      {active && <span className="tick">✓</span>}
+                    </span>
                   </button>
                 );
               })
@@ -226,11 +302,11 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
               type="text"
               value={manualInput}
               onChange={(e) => setManualInput(e.target.value)}
-              placeholder="手动输入模型 ID..."
+              placeholder="手动输入模型 ID（自动保存）..."
               onKeyDown={(e) => {
                 if (e.key === "Enter" && manualInput.trim()) {
-                  pick(manualInput.trim());
-                  setManualInput("");
+                  e.preventDefault();
+                  submitManual();
                 }
               }}
             />
@@ -238,11 +314,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
               type="button"
               className="btn btn-xs btn-primary"
               disabled={!manualInput.trim()}
-              onClick={() => {
-                if (!manualInput.trim()) return;
-                pick(manualInput.trim());
-                setManualInput("");
-              }}
+              onClick={submitManual}
             >
               使用
             </button>

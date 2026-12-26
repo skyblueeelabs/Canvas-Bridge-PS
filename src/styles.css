@@ -1304,7 +1304,7 @@ body,
 .toast {
   position: fixed;
   left: 50%;
-  bottom: 14px;
+  bottom: 34px;
   transform: translateX(-50%);
   z-index: 200;
   padding: 6px 14px;
@@ -2873,7 +2873,8 @@ body,
   box-sizing: border-box;
   overflow: hidden;
 }
-.prov-badge img {
+.prov-badge img,
+.prov-badge svg {
   width: 100%;
   height: 100%;
   object-fit: contain;
@@ -2899,4 +2900,818 @@ body,
 .supplier-refresh-info strong {
   font-size: 11.5px;
   color: var(--text-strong);
+}
+
+/* CC-Switch Style Model Management */
+.supplier-model-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--field-bg);
+}
+.supplier-model-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.supplier-model-head .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.model-manual-add-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.model-manual-add-row .input {
+  flex: 1 1 150px;
+  min-width: 0;
+  width: auto;
+}
+.model-manual-add-row .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.manual-kind-seg {
+  flex-shrink: 0;
+  width: 84px;
+}
+.enabled-chips-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 124px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.enabled-model-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  background: var(--surface);
+  color: var(--text);
+  overflow: hidden;
+  transition: border-color 0.14s, background 0.14s;
+}
+.enabled-model-chip:hover {
+  border-color: var(--border-strong);
+}
+.enabled-model-chip.active {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.enabled-model-chip.active-chat {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: var(--sky-soft);
+  color: var(--sky-text);
+}
+.enabled-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 6px 3px 8px;
+  cursor: pointer;
+}
+.enabled-chip-text {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chip-manual-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: rgba(245, 158, 11, 0.22);
+  color: var(--warn-text);
+  font-size: 9px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.chip-kind-tag {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--sky-soft);
+  color: var(--sky-text);
+  flex-shrink: 0;
+}
+.enabled-chip-x {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+  padding: 3px 7px 3px 2px;
+  cursor: pointer;
+}
+.enabled-chip-x:hover {
+  color: var(--danger);
+}
+
+.model-custom-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  height: 15px;
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.18);
+  color: var(--warn-text);
+  font-size: 9.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+/* Model Manager Modal */
+.model-manager-sheet {
+  max-width: 590px;
+  max-height: 86vh;
+}
+.model-manager-sheet .modal-head {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.model-manager-sheet .modal-head .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.model-manager-heading {
+  font-size: 13.5px;
+  color: var(--text-strong);
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-manager-head-actions {
+  flex-shrink: 0;
+}
+.model-manager-sub {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  margin-top: -2px;
+  white-space: normal;
+}
+.model-manager-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.model-manager-search-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.model-manager-search-row .input {
+  flex: 1 1 160px;
+  min-width: 0;
+  width: auto;
+}
+.model-manager-bulk-btns {
+  flex-shrink: 0;
+}
+.model-manager-bulk-btns .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.model-manager-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.model-manager-list {
+  flex: 1;
+  min-height: 210px;
+  max-height: 48vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-right: 2px;
+}
+.model-manager-list::-webkit-scrollbar,
+.enabled-chips-wrap::-webkit-scrollbar {
+  width: 6px;
+}
+.model-manager-list::-webkit-scrollbar-thumb,
+.enabled-chips-wrap::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 99px;
+}
+.model-manager-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: var(--field-bg);
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.12s, background 0.12s;
+}
+.model-manager-row:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+.model-manager-row.checked {
+  border-color: rgba(16, 185, 129, 0.48);
+  background: var(--accent-soft);
+  color: var(--text-strong);
+}
+.model-manager-check {
+  margin: 0;
+  accent-color: var(--accent);
+  pointer-events: none;
+  flex-shrink: 0;
+}
+.model-manager-name-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.model-manager-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-manager-endpoint {
+  font-size: 10.5px;
+  font-family: Consolas, "Segoe UI", monospace;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-row-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  text-align: left;
+}
+.model-sub-endpoint {
+  font-size: 10px;
+  font-family: Consolas, "Segoe UI", monospace;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-manager-id {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-family: Consolas, "Segoe UI", monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-manager-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.mm-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 99px;
+  border: 1px solid transparent;
+}
+.mm-badge-custom {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.35);
+  color: var(--warn-text);
+}
+.mm-badge-img {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--muted);
+}
+.mm-badge-img-on {
+  background: var(--accent-soft);
+  border-color: rgba(16, 185, 129, 0.4);
+  color: var(--accent-text);
+}
+.mm-badge-chat {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--muted);
+}
+.mm-badge-chat-on {
+  background: var(--sky-soft);
+  border-color: rgba(56, 189, 248, 0.4);
+  color: var(--sky-text);
+}
+.mm-del-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.mm-del-btn:hover {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+.model-manager-foot {
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+/* Local SD WebUI / Forge parameter block */
+.sd-params-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(249, 115, 22, 0.28);
+  background: rgba(249, 115, 22, 0.06);
+}
+.sd-params-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.sd-params-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-strong);
+}
+.sd-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.sd-param-label {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.sd-slider {
+  flex: 1;
+  min-width: 0;
+  accent-color: #f97316;
+  cursor: pointer;
+}
+.sd-slider-val {
+  min-width: 34px;
+  text-align: right;
+  font-size: 11.5px;
+  font-weight: 700;
+  font-family: Consolas, "Segoe UI", monospace;
+  color: var(--text-strong);
+}
+.sd-num-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.sd-num-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.sd-num-field > span {
+  white-space: nowrap;
+}
+.sd-num-field > .input {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Reserved workspace top single-row balance capsules & supplier balance badge */
+.balance-capsules {
+  display: grid;
+  gap: 6px;
+}
+.balance-capsules.single {
+  grid-template-columns: minmax(0, 1fr);
+}
+.balance-capsules.dual {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.balance-pill {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  min-width: 0;
+  padding: 0 6px 0 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--field-bg);
+  position: relative;
+  overflow: hidden;
+}
+.balance-pill.tone-img {
+  border-left: 2.5px solid var(--accent);
+}
+.balance-pill.tone-txt {
+  border-left: 2.5px solid var(--sky);
+}
+.balance-pill-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+}
+.balance-pill-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.balance-mini-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1;
+  padding: 3px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s;
+}
+.balance-mini-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text-strong);
+}
+.balance-mini-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.balance-value {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.balance-detail {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.balance-muted {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.balance-err {
+  font-size: 11px;
+  color: var(--danger-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.supplier-balance-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--field-bg);
+  font-size: 11.5px;
+}
+
+/* Bottom slim desktop status bar (Version / Check Update + Official Site Links) */
+.app-statusbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 25px;
+  padding: 0 10px;
+  background: var(--topbar-bg);
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.statusbar-ver {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-family: Consolas, "Segoe UI", monospace;
+  padding: 2px 5px;
+  margin-left: -5px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 0.12s, color 0.12s;
+}
+.statusbar-ver:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text-strong);
+}
+.statusbar-ver.has-update {
+  color: var(--accent-text);
+  font-weight: 700;
+}
+.statusbar-ver:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.statusbar-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--border-strong);
+  flex-shrink: 0;
+}
+.statusbar-dot.update {
+  background: var(--accent);
+  box-shadow: 0 0 6px rgba(16, 185, 129, 0.8);
+}
+.statusbar-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.statusbar-link {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10.5px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s;
+}
+.statusbar-link:hover {
+  background: var(--surface-2);
+  color: var(--text-strong);
+}
+.statusbar-sep {
+  color: var(--border-strong);
+  user-select: none;
+}
+
+/* Redesigned Settings Page — Clean 4-card structured layout */
+.settings-card {
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.settings-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.settings-card-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-strong);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.settings-card-sub {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.settings-ver-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: Consolas, "Segoe UI", monospace;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  padding: 0 6px;
+  border-radius: 99px;
+}
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.settings-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 2px 0;
+}
+.settings-list {
+  display: flex;
+  flex-direction: column;
+}
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border);
+}
+.setting-row:first-child {
+  padding-top: 2px;
+}
+.setting-row:last-child {
+  padding-bottom: 2px;
+  border-bottom: 0;
+}
+.setting-row-plain {
+  border-bottom: 0;
+  padding: 2px 0;
+}
+.setting-row-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.setting-row-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.setting-row-desc {
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+.settings-inline-control {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.settings-num-unit {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.settings-num-unit > .input {
+  width: 72px;
+  text-align: right;
+  font-family: Consolas, "Segoe UI", monospace;
+}
+.settings-num-unit > span {
+  font-size: 11px;
+  color: var(--muted);
+}
+.mono-input {
+  font-family: Consolas, "Segoe UI", monospace;
+  font-size: 11px;
+}
+.mono-text {
+  font-family: Consolas, "Segoe UI", monospace;
+}
+.ml-4 {
+  margin-left: 4px;
+}
+.settings-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.settings-kv-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--field-bg);
+  min-width: 0;
+}
+.settings-kv-label {
+  font-size: 10px;
+  color: var(--muted);
+}
+.settings-kv-val {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.settings-action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.settings-footnote {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* Modern Toggle Switch for Settings rows */
+.switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.switch input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+.switch-track {
+  width: 32px;
+  height: 18px;
+  border-radius: 99px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  position: relative;
+  transition: background 0.16s, border-color 0.16s;
+}
+.switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: transform 0.16s, background 0.16s;
+}
+.switch input:checked + .switch-track {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.switch input:checked + .switch-track::after {
+  transform: translateX(14px);
+  background: #ffffff;
+}
+.switch input:focus-visible + .switch-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }

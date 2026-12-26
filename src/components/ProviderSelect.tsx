@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import type { ProviderProfile } from "../types";
 import openaiIcon from "../assets/providers/openai.svg";
 import geminiIcon from "../assets/providers/gemini.svg";
@@ -21,7 +21,7 @@ export function hostOf(url: string): string {
   }
 }
 
-const PRESET_META: Record<string, { short: string; icon: string }> = {
+const PRESET_META: Record<string, { short: string; icon?: string }> = {
   openai: { short: "OpenAI", icon: openaiIcon },
   gemini: { short: "Gemini", icon: geminiIcon },
   dashscope: { short: "百炼", icon: dashscopeIcon },
@@ -33,7 +33,10 @@ const PRESET_META: Record<string, { short: string; icon: string }> = {
   moonshot: { short: "Kimi", icon: moonshotIcon },
   minimax: { short: "MiniMax", icon: minimaxIcon },
   longcat: { short: "LongCat", icon: longcatIcon },
-  mimo: { short: "MiMo", icon: mimoIcon }
+  mimo: { short: "MiMo", icon: mimoIcon },
+  runninghub: { short: "RunningHub" },
+  tokeness: { short: "Tokeness" },
+  sdwebui: { short: "本地 SD" }
 };
 
 function resolveBrandTag(profile?: ProviderProfile | null): string {
@@ -41,7 +44,12 @@ function resolveBrandTag(profile?: ProviderProfile | null): string {
   if (profile.presetTag && PRESET_META[profile.presetTag]) {
     return profile.presetTag;
   }
+  if (profile.protocol === "running-hub") return "runninghub";
+  if (profile.protocol === "sd-web-ui") return "sdwebui";
   const url = (profile.baseUrl || "").toLowerCase();
+  if (url.includes(":7860") || url.includes("sdapi")) return "sdwebui";
+  if (url.includes("runninghub.cn") || url.includes("runninghub.ai")) return "runninghub";
+  if (url.includes("tokeness")) return "tokeness";
   if (url.includes("openai.com")) return "openai";
   if (url.includes("googleapis.com") || profile.protocol === "gemini") return "gemini";
   if (url.includes("dashscope.aliyuncs.com")) return "dashscope";
@@ -61,10 +69,97 @@ export const ProviderIcon: React.FC<{ profile?: ProviderProfile | null; size?: n
   profile,
   size = 18
 }) => {
+  const uid = useId();
   const tag = resolveBrandTag(profile);
   const meta = PRESET_META[tag];
 
-  if (meta) {
+  if (tag === "runninghub") {
+    const gradId = `rh-grad-${uid}`;
+    return (
+      <span
+        className="prov-badge"
+        style={{ width: size, height: size }}
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#3B82F6" />
+              <stop offset="55%" stopColor="#6366F1" />
+              <stop offset="100%" stopColor="#8B5CF6" />
+            </linearGradient>
+          </defs>
+          <path
+            d="M12 12L12 5M12 12L18 15.6M12 12L6 15.6"
+            stroke={`url(#${gradId})`}
+            strokeWidth="2.2"
+            strokeLinecap="round"
+          />
+          <circle cx="12" cy="12" r="3.4" fill={`url(#${gradId})`} />
+          <circle cx="12" cy="4.6" r="2.3" fill="#3B82F6" />
+          <circle cx="18.3" cy="15.8" r="2.3" fill="#6366F1" />
+          <circle cx="5.7" cy="15.8" r="2.3" fill="#8B5CF6" />
+        </svg>
+      </span>
+    );
+  }
+
+  if (tag === "tokeness") {
+    const gradId = `tk-grad-${uid}`;
+    return (
+      <span
+        className="prov-badge"
+        style={{ width: size, height: size }}
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#0EA5E9" />
+              <stop offset="100%" stopColor="#4F46E5" />
+            </linearGradient>
+          </defs>
+          <rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill={`url(#${gradId})`} />
+          <path
+            d="M6.8 8h10.4M12 8v9"
+            stroke="#FFFFFF"
+            strokeWidth="2.7"
+            strokeLinecap="round"
+          />
+        </svg>
+      </span>
+    );
+  }
+
+  if (tag === "sdwebui") {
+    const gradId = `sd-grad-${uid}`;
+    return (
+      <span
+        className="prov-badge"
+        style={{ width: size, height: size }}
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#F97316" />
+              <stop offset="100%" stopColor="#EC4899" />
+            </linearGradient>
+          </defs>
+          <rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill={`url(#${gradId})`} />
+          <path
+            d="M7.5 8.5h9M7.5 12h9M7.5 15.5h5.5"
+            stroke="#FFFFFF"
+            strokeWidth="2.1"
+            strokeLinecap="round"
+          />
+          <circle cx="16.2" cy="15.5" r="1.6" fill="#FEF08A" />
+        </svg>
+      </span>
+    );
+  }
+
+  if (meta?.icon) {
     return (
       <span
         className="prov-badge"
@@ -127,9 +222,11 @@ export const ProviderSelect: React.FC<ProviderSelectProps> = ({
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const active = profiles.find((p) => p.id === activeId) || profiles[0] || null;
+  const isConfigured = (p: ProviderProfile) =>
+    p.protocol === "sd-web-ui" ? p.baseUrl.trim() !== "" : p.apiKey.trim() !== "";
   const groups = [
-    { label: "已配置 API", items: profiles.filter((p) => p.apiKey.trim() !== "") },
-    { label: "未配置 API", items: profiles.filter((p) => p.apiKey.trim() === "") }
+    { label: "已配置 API", items: profiles.filter(isConfigured) },
+    { label: "未配置 API", items: profiles.filter((p) => !isConfigured(p)) }
   ].filter((g) => g.items.length > 0);
 
   useEffect(() => {

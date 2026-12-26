@@ -2,8 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { api } from "./api";
+import { normalizeManualModelId } from "./constants/runninghubModels";
 import { ModelPicker } from "./components/ModelPicker";
-import { ModelSelect } from "./components/ModelSelect";
+import { ModelManagerModal } from "./components/ModelManagerModal";
 import { CompareModal } from "./components/CompareModal";
 import { MultiCompareModal } from "./components/MultiCompareModal";
 import { ProviderSelect, ProviderIcon, capabilityText, hostOf, profileShortName } from "./components/ProviderSelect";
@@ -23,6 +24,7 @@ import type {
   LogLevel,
   PromptHistoryItem,
   PromptPreset,
+  ProviderBalance,
   ProviderProfile,
   ProviderProtocol,
   ReferenceImageItem,
@@ -34,6 +36,8 @@ type TabId = "workspace" | "history" | "suppliers" | "settings" | "logs";
 
 const ASPECT_OPTIONS = ["auto", "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"];
 const TIER_OPTIONS = ["1K", "2K", "4K"];
+const SITE_URL_CN = "https://1j8rgqux2ygtj.space.mcode.cn";
+const SITE_URL_GLOBAL = "https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/";
 
 function dockLabel(mode: DockMode): string {
   if (mode === "smart-ps-top") return "智能置顶PS";
@@ -47,6 +51,50 @@ function nextDockMode(mode: DockMode): DockMode {
   return "smart-ps-top";
 }
 
+function maySupportBalance(p?: ProviderProfile | null): boolean {
+  if (!p) return false;
+  if (p.protocol === "sd-web-ui" || p.protocol === "running-hub") return true;
+  if (p.protocol === "gemini") return false;
+  const tag = (p.presetTag || "").trim().toLowerCase();
+  const url = (p.baseUrl || "").trim().toLowerCase();
+  if (
+    tag === "runninghub" ||
+    tag === "deepseek" ||
+    tag === "siliconflow" ||
+    tag === "moonshot" ||
+    tag === "mimo" ||
+    url.includes("runninghub.cn") ||
+    url.includes("runninghub.ai") ||
+    url.includes("deepseek.com") ||
+    url.includes("siliconflow.") ||
+    url.includes("moonshot.") ||
+    url.includes("xiaomimimo.com")
+  ) {
+    return true;
+  }
+  const knownUnsupported =
+    [
+      "openai",
+      "gemini",
+      "dashscope",
+      "ark",
+      "bigmodel",
+      "hunyuan",
+      "minimax",
+      "longcat"
+    ].includes(tag) ||
+    url.includes("api.openai.com") ||
+    url.includes("googleapis.com") ||
+    url.includes("dashscope.aliyuncs.com") ||
+    url.includes("volces.com") ||
+    url.includes("bigmodel.cn") ||
+    url.includes("hunyuan.cloud.tencent.com") ||
+    url.includes("minimaxi.com") ||
+    url.includes("minimax.chat") ||
+    url.includes("longcat.chat");
+  return !knownUnsupported;
+}
+
 function formatPromptHistoryTime(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
@@ -57,6 +105,30 @@ function formatPromptHistoryTime(iso: string): string {
     minute: "2-digit",
     hour12: false
   });
+}
+
+function uniqueStrings(items: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of items) {
+    const clean = raw.trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+function pickDefaultImageModel(p?: ProviderProfile | null): string {
+  if (!p) return "";
+  return (
+    p.defaultModel ||
+    p.enabledImageModels?.[0] ||
+    p.imageModels[0] ||
+    p.allModels[0] ||
+    ""
+  );
 }
 
 export const App: React.FC = () => {
@@ -94,11 +166,18 @@ export const App: React.FC = () => {
   const [multiModelOpen, setMultiModelOpen] = useState(false);
   const [fitMode, setFitMode] = useState<"selection" | "canvas" | "center">("selection");
   const [autoPlace, setAutoPlace] = useState(true);
-  const [lockShapeOnEdit, setLockShapeOnEdit] = useState(true);
+  const [lockShapeOnEdit, setLockShapeOnEdit] = useState(false);
+  const [sdDenoising, setSdDenoising] = useState(0.45);
+  const [sdSteps, setSdSteps] = useState(24);
+  const [sdCfgScale, setSdCfgScale] = useState(7.0);
+  const [sdNegativePrompt, setSdNegativePrompt] = useState("");
 
   // UI feedback states
   const [busyCapture, setBusyCapture] = useState(false);
   const [busyModelIds, setBusyModelIds] = useState<string[]>([]);
+  const [balances, setBalances] = useState<Record<string, ProviderBalance>>({});
+  const [balanceErrors, setBalanceErrors] = useState<Record<string, string>>({});
+  const [busyBalanceIds, setBusyBalanceIds] = useState<string[]>([]);
   const [polishing, setPolishing] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [theme, setTheme] = useState<"dark" | "light">(() => {
@@ -111,8 +190,18 @@ export const App: React.FC = () => {
   const [toast, setToast] = useState<{ text: string; tone: "info" | "ok" | "err" } | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [editingProfileId, setEditingProfileId] = useState<string>("");
+  const [modelManagerOpen, setModelManagerOpen] = useState(false);
+  const [manualModelDraft, setManualModelDraft] = useState("");
+  const [manualModelKind, setManualModelKind] = useState<"image" | "chat">("image");
   const [presetTitleInput, setPresetTitleInput] = useState("");
   const [savingPreset, setSavingPreset] = useState(false);
+  const [presetsCollapsed, setPresetsCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("cb_presets_collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [compareState, setCompareState] = useState<{
     open: boolean;
     image: GeneratedImage | null;
@@ -147,6 +236,9 @@ export const App: React.FC = () => {
   const bridgeConnectedRef = useRef(false);
   const previewInFlightRef = useRef<Set<string>>(new Set());
   const fullImageInFlightRef = useRef<Set<string>>(new Set());
+  const activeProfileRef = useRef<ProviderProfile | null>(null);
+  const queriedBalanceKeyRef = useRef<Record<string, string>>({});
+  const taskStatusRef = useRef<Record<string, string>>({});
 
   const pushLog = (level: LogLevel, text: string, detail?: string) => {
     const now = new Date();
@@ -198,12 +290,12 @@ export const App: React.FC = () => {
         setAppVersion(ver);
         bridgeConnectedRef.current = st.connected;
         setAutoPlace(s.autoPlaceAfterGen);
-        setLockShapeOnEdit(s.lockShapeOnEdit ?? true);
+        setLockShapeOnEdit(s.lockShapeOnEdit ?? false);
         setFitMode(s.defaultFitMode || "selection");
         const active = s.profiles.find((x) => x.id === s.activeProfileId) || s.profiles[0];
         const polish = s.profiles.find((x) => x.id === s.activePolishProfileId) || active;
         if (active) {
-          const initialModel = active.defaultModel || active.imageModels[0] || active.allModels[0] || "";
+          const initialModel = pickDefaultImageModel(active);
           setSelectedModel(initialModel);
           setEditingProfileId(active.id);
           pushLog(
@@ -253,6 +345,8 @@ export const App: React.FC = () => {
 
     listen<GenerationTask>("task:updated", (ev) => {
       const updated = ev.payload;
+      const prevStatus = taskStatusRef.current[updated.id];
+      taskStatusRef.current[updated.id] = updated.status;
       setTasks((prev) => {
         const idx = prev.findIndex((x) => x.id === updated.id);
         if (idx >= 0) {
@@ -264,6 +358,12 @@ export const App: React.FC = () => {
       });
       if (updated.status === "cancelled") {
         pushLog("warn", `已取消 · ${updated.model}`);
+      }
+      if (updated.status === "succeeded" && prevStatus !== "succeeded") {
+        const cur = activeProfileRef.current;
+        if (cur && cur.protocol !== "sd-web-ui" && maySupportBalance(cur) && cur.apiKey.trim()) {
+          handleQueryBalance(cur, true);
+        }
       }
     }).then((fn) => {
       unlistenTask = fn;
@@ -420,9 +520,11 @@ export const App: React.FC = () => {
   );
   const supplierGroups = useMemo(() => {
     const all = settings?.profiles || [];
+    const isConfigured = (p: ProviderProfile) =>
+      p.protocol === "sd-web-ui" ? p.baseUrl.trim() !== "" : p.apiKey.trim() !== "";
     return [
-      { label: "已配置 API", items: all.filter((p) => p.apiKey.trim() !== "") },
-      { label: "未配置 API", items: all.filter((p) => p.apiKey.trim() === "") }
+      { label: "已配置 API", items: all.filter(isConfigured) },
+      { label: "未配置 API", items: all.filter((p) => !isConfigured(p)) }
     ].filter((g) => g.items.length > 0);
   }, [settings]);
 
@@ -459,6 +561,97 @@ export const App: React.FC = () => {
   const imageBusy = !!activeProfile && busyModelIds.includes(activeProfile.id);
   const polishBusy = !!polishProfile && busyModelIds.includes(polishProfile.id);
   const editingBusy = !!editingProfile && busyModelIds.includes(editingProfile.id);
+  const editingBalanceBusy = !!editingProfile && busyBalanceIds.includes(editingProfile.id);
+
+  useEffect(() => {
+    activeProfileRef.current = activeProfile;
+  }, [activeProfile]);
+
+  const handleQueryBalance = async (targetProfile?: ProviderProfile | null, silent = false) => {
+    const prof = targetProfile || activeProfileRef.current;
+    if (!prof) return;
+    if (prof.protocol !== "sd-web-ui" && !maySupportBalance(prof)) {
+      setBalances((prev) => ({
+        ...prev,
+        [prof.id]: {
+          supported: false,
+          summary: "该平台暂不支持 API 查余额",
+          detail: "可点击右侧「官网」查看账户余额",
+          checkedAt: new Date().toISOString()
+        }
+      }));
+      return;
+    }
+    if (prof.protocol !== "sd-web-ui" && !prof.apiKey.trim()) {
+      if (!silent) showToast("请先填写 API Key 再查询余额", "err");
+      return;
+    }
+    setBusyBalanceIds((prev) => (prev.includes(prof.id) ? prev : [...prev, prof.id]));
+    setBalanceErrors((prev) => {
+      if (!prev[prof.id]) return prev;
+      const next = { ...prev };
+      delete next[prof.id];
+      return next;
+    });
+    try {
+      const res = await api.queryProviderBalance(prof);
+      setBalances((prev) => ({ ...prev, [prof.id]: res }));
+      if (!silent) {
+        if (res.supported) {
+          showToast(
+            `${prof.name} 余额：${res.summary}${res.detail ? `（${res.detail}）` : ""}`,
+            "ok",
+            undefined,
+            false
+          );
+        } else {
+          showToast(res.summary || "该渠道暂不支持 API 查余额", "info", undefined, false);
+        }
+      }
+    } catch (e) {
+      const msg = String(e);
+      setBalanceErrors((prev) => ({ ...prev, [prof.id]: msg }));
+      if (!silent) showToast(msg, "err", undefined, false);
+    } finally {
+      setBusyBalanceIds((prev) => prev.filter((id) => id !== prof.id));
+    }
+  };
+
+  // 工作台切换或加载支持查余额的生图 / 润饰渠道时，自动静默拉取一次余额
+  useEffect(() => {
+    const targets = [activeProfile, polishProfile].filter(
+      (p, idx, arr): p is ProviderProfile => !!p && arr.findIndex((x) => x?.id === p.id) === idx
+    );
+    for (const prof of targets) {
+      const sig = `${prof.protocol}|${prof.baseUrl}|${prof.apiKey}`;
+      if (prof.protocol === "sd-web-ui") {
+        if (queriedBalanceKeyRef.current[prof.id] !== sig) {
+          queriedBalanceKeyRef.current[prof.id] = sig;
+          handleQueryBalance(prof, true);
+        }
+        continue;
+      }
+      if (!maySupportBalance(prof) || !prof.apiKey.trim()) continue;
+      if (queriedBalanceKeyRef.current[prof.id] === sig) continue;
+      queriedBalanceKeyRef.current[prof.id] = sig;
+      handleQueryBalance(prof, true);
+    }
+  }, [
+    activeProfile?.id,
+    activeProfile?.protocol,
+    activeProfile?.baseUrl,
+    activeProfile?.apiKey,
+    polishProfile?.id,
+    polishProfile?.protocol,
+    polishProfile?.baseUrl,
+    polishProfile?.apiKey
+  ]);
+
+  useEffect(() => {
+    if (!editingProfile) return;
+    setManualModelDraft("");
+    setManualModelKind(!editingProfile.supportsImage && editingProfile.supportsText ? "chat" : "image");
+  }, [editingProfile?.id]);
 
   const persistSettings = async (next: AppSettings, quiet = false): Promise<boolean> => {
     setSettings(next);
@@ -476,7 +669,7 @@ export const App: React.FC = () => {
     if (!settings) return;
     const p = settings.profiles.find((x) => x.id === profileId);
     if (!p || p.id === activeProfile?.id) return;
-    const nextModel = p.defaultModel || p.imageModels[0] || p.allModels[0] || "";
+    const nextModel = pickDefaultImageModel(p);
     setSelectedModel(nextModel);
     setEditingProfileId(p.id);
     await persistSettings({ ...settings, activeProfileId: profileId }, true);
@@ -522,17 +715,73 @@ export const App: React.FC = () => {
     setBusyModelIds((prev) => (prev.includes(prof.id) ? prev : [...prev, prof.id]));
     try {
       const res = await api.fetchProviderModels(prof);
+      const customModels = uniqueStrings(prof.customModels || []);
+      const enabledImageModels = uniqueStrings(prof.enabledImageModels || []);
+      const enabledTextModels = uniqueStrings(prof.enabledTextModels || []);
+      const customImageModels = customModels.filter(
+        (m) => enabledImageModels.includes(m) || !enabledTextModels.includes(m)
+      );
+
+      if (res.total === 0) {
+        const preservedAll = uniqueStrings([
+          ...prof.allModels,
+          ...customModels,
+          ...enabledImageModels,
+          ...enabledTextModels
+        ]);
+        const preservedImage = uniqueStrings([
+          ...prof.imageModels,
+          ...enabledImageModels,
+          ...customImageModels
+        ]);
+        const profiles = settings.profiles.map((p) =>
+          p.id === prof.id
+            ? {
+                ...p,
+                ...prof,
+                imageModels: preservedImage,
+                allModels: preservedAll,
+                customModels,
+                enabledImageModels,
+                enabledTextModels
+              }
+            : p
+        );
+        await persistSettings({ ...settings, profiles }, true);
+        showToast(
+          "远端未返回可用模型（已保留现有缓存与手动模型，可直接手动添加）",
+          "info",
+          undefined,
+          false
+        );
+        return;
+      }
+
+      const mergedAll = uniqueStrings([
+        ...res.allModels,
+        ...customModels,
+        ...enabledImageModels,
+        ...enabledTextModels
+      ]);
+      const mergedImage = uniqueStrings([
+        ...res.imageModels,
+        ...enabledImageModels,
+        ...customImageModels
+      ]);
       const nextDefault =
-        prof.defaultModel && res.allModels.includes(prof.defaultModel)
+        prof.defaultModel && mergedAll.includes(prof.defaultModel)
           ? prof.defaultModel
-          : res.imageModels[0] || res.allModels[0] || prof.defaultModel;
+          : enabledImageModels[0] || mergedImage[0] || mergedAll[0] || prof.defaultModel;
       const profiles = settings.profiles.map((p) =>
         p.id === prof.id
           ? {
               ...p,
               ...prof,
-              imageModels: res.imageModels,
-              allModels: res.allModels,
+              imageModels: mergedImage,
+              allModels: mergedAll,
+              customModels,
+              enabledImageModels,
+              enabledTextModels,
               defaultModel: nextDefault
             }
           : p
@@ -541,8 +790,11 @@ export const App: React.FC = () => {
       if (activeProfile && prof.id === activeProfile.id && nextDefault) {
         setSelectedModel(nextDefault);
       }
+      const needPickHint = enabledImageModels.length === 0 || tab === "suppliers";
       showToast(
-        `已拉取 ${res.total} 个模型（识别生图模型 ${res.imageModels.length} 个）`,
+        needPickHint
+          ? `已拉取 ${res.total} 个模型（点「挑选模型」勾选要用的模型）`
+          : `已拉取 ${res.total} 个模型（识别生图 ${res.imageModels.length} 个，已保留手动与启用模型）`,
         "ok",
         undefined,
         false
@@ -551,6 +803,88 @@ export const App: React.FC = () => {
       showToast(String(e), "err", undefined, false);
     } finally {
       setBusyModelIds((prev) => prev.filter((id) => id !== prof.id));
+    }
+  };
+
+  const handlePersistProfilePatch = async (
+    profileId: string,
+    patch: Partial<ProviderProfile>
+  ) => {
+    if (!settings) return;
+    const profiles = settings.profiles.map((p) =>
+      p.id === profileId ? { ...p, ...patch } : p
+    );
+    if (
+      patch.defaultModel !== undefined &&
+      activeProfile &&
+      profileId === activeProfile.id
+    ) {
+      setSelectedModel(patch.defaultModel);
+    }
+    await persistSettings({ ...settings, profiles }, true);
+  };
+
+  const handleAddManualModel = async (
+    profileId: string,
+    rawModel: string,
+    kind: "image" | "chat",
+    selectAfter = false
+  ) => {
+    if (!settings) return;
+    const clean = rawModel.trim();
+    if (!clean) return;
+    const profiles = settings.profiles.map((p) => {
+      if (p.id !== profileId) return p;
+      const customModels = uniqueStrings([...(p.customModels || []), clean]);
+      const allModels = uniqueStrings([...p.allModels, clean]);
+      const imageModels =
+        kind === "image" ? uniqueStrings([...p.imageModels, clean]) : p.imageModels;
+      const enabledImageModels =
+        kind === "image"
+          ? uniqueStrings([...(p.enabledImageModels || []), clean])
+          : uniqueStrings(p.enabledImageModels || []);
+      const enabledTextModels =
+        kind === "chat"
+          ? uniqueStrings([...(p.enabledTextModels || []), clean])
+          : uniqueStrings(p.enabledTextModels || []);
+      const defaultModel =
+        kind === "image" && (selectAfter || !p.defaultModel) ? clean : p.defaultModel;
+      const polishModel =
+        kind === "chat" && (selectAfter || !p.polishModel) ? clean : p.polishModel;
+      return {
+        ...p,
+        customModels,
+        allModels,
+        imageModels,
+        enabledImageModels,
+        enabledTextModels,
+        defaultModel,
+        polishModel
+      };
+    });
+    if (kind === "image" && activeProfile && profileId === activeProfile.id) {
+      const updated = profiles.find((x) => x.id === profileId);
+      if (updated && (selectAfter || !selectedModel)) {
+        setSelectedModel(updated.defaultModel || clean);
+      }
+    }
+    await persistSettings({ ...settings, profiles }, true);
+    showToast(
+      `已添加并启用${kind === "image" ? "生图" : "对话"}模型：${clean}`,
+      "ok",
+      undefined,
+      false
+    );
+  };
+
+  const handleOpenWebsite = async (rawUrl?: string) => {
+    const clean = (rawUrl || "").trim();
+    if (!clean) return;
+    const target = /^https?:\/\//i.test(clean) ? clean : `https://${clean}`;
+    try {
+      await api.openExternalUrl(target);
+    } catch (e) {
+      showToast(`打开网址失败: ${String(e)}`, "err");
     }
   };
 
@@ -642,15 +976,26 @@ export const App: React.FC = () => {
       return;
     }
     if (count <= 1) {
-      if (!activeProfile.apiKey.trim()) {
-        showToast("生图供应商尚未填写 API Key，请先在「供应商」中填写", "err");
-        setEditingProfileId(activeProfile.id);
-        setTab("suppliers");
-        return;
-      }
-      if (!selectedModel.trim()) {
-        showToast("请先选择一个生图模型", "err");
-        return;
+      if (activeProfile.protocol === "sd-web-ui") {
+        if (!activeProfile.baseUrl.trim()) {
+          showToast("本地 SD 尚未填写接口地址（如 http://127.0.0.1:7860）", "err");
+          setEditingProfileId(activeProfile.id);
+          setTab("suppliers");
+          return;
+        }
+      } else {
+        if (!activeProfile.apiKey.trim()) {
+          showToast("生图供应商尚未填写 API Key，请先在「供应商」中填写", "err");
+          setEditingProfileId(activeProfile.id);
+          setTab("suppliers");
+          return;
+        }
+        const rhWebapp =
+          activeProfile.protocol === "running-hub" && !!(activeProfile.authCode || "").trim();
+        if (!selectedModel.trim() && !rhWebapp) {
+          showToast("请先选择一个生图模型", "err");
+          return;
+        }
       }
     }
 
@@ -658,13 +1003,23 @@ export const App: React.FC = () => {
     for (let i = 0; i < effectiveSlots.length; i++) {
       const sel = effectiveSlots[i];
       const prof = settings?.profiles.find((p) => p.id === sel.profileId) || activeProfile;
+      if (prof.protocol === "sd-web-ui") {
+        if (!prof.baseUrl.trim()) {
+          showToast(`第 ${i + 1} 张：本地 SD「${prof.name}」未填写接口地址`, "err");
+          setEditingProfileId(prof.id);
+          setTab("suppliers");
+          return;
+        }
+        continue;
+      }
       if (!prof.apiKey.trim()) {
         showToast(`第 ${i + 1} 张：供应商「${prof.name}」未填写 API Key`, "err");
         setEditingProfileId(prof.id);
         setTab("suppliers");
         return;
       }
-      if (!sel.model.trim()) {
+      const rhWebapp = prof.protocol === "running-hub" && !!(prof.authCode || "").trim();
+      if (!sel.model.trim() && !rhWebapp) {
         showToast(`第 ${i + 1} 张：请选择模型`, "err");
         return;
       }
@@ -687,7 +1042,11 @@ export const App: React.FC = () => {
         slots: count > 1 ? effectiveSlots : undefined,
         autoPlace,
         fitMode,
-        lockShape: lockShapeOnEdit
+        lockShape: lockShapeOnEdit,
+        denoisingStrength: sdDenoising,
+        negativePrompt: sdNegativePrompt.trim(),
+        steps: sdSteps,
+        cfgScale: sdCfgScale
       });
       setSelectedOutputTaskId(created.id);
       const trimmedPrompt = prompt.trim();
@@ -761,7 +1120,9 @@ export const App: React.FC = () => {
       t.results[0]?.model ||
       (t.model.includes(" / ") ? t.model.split(" / ")[0].trim() : t.model) ||
       selectedModel.trim();
-    if (!profileId || !model) {
+    const targetProf = settings?.profiles.find((p) => p.id === profileId);
+    const allowEmptyModel = targetProf?.protocol === "sd-web-ui";
+    if (!profileId || (!model && !allowEmptyModel)) {
       showToast("无法重试：缺少原任务的供应商或模型信息", "err");
       return;
     }
@@ -782,7 +1143,11 @@ export const App: React.FC = () => {
         slots: taskSlots.length > 1 ? taskSlots : undefined,
         autoPlace: t.autoPlace ?? autoPlace,
         fitMode: t.fitMode || fitMode,
-        lockShape: lockShapeOnEdit
+        lockShape: lockShapeOnEdit,
+        denoisingStrength: sdDenoising,
+        negativePrompt: sdNegativePrompt.trim(),
+        steps: sdSteps,
+        cfgScale: sdCfgScale
       });
       setSelectedOutputTaskId(retried.id);
       showToast("已重新提交生成任务", "info", undefined, false);
@@ -1005,9 +1370,7 @@ export const App: React.FC = () => {
         res.settings.profiles.find((p) => p.id === res.settings.activeProfileId) ||
         res.settings.profiles[0];
       if (nextActive) {
-        setSelectedModel(
-          nextActive.defaultModel || nextActive.imageModels[0] || nextActive.allModels[0] || ""
-        );
+        setSelectedModel(pickDefaultImageModel(nextActive));
         setEditingProfileId(nextActive.id);
       }
       showToast(
@@ -1239,6 +1602,9 @@ export const App: React.FC = () => {
       });
       setPrompt(polished);
       showToast("提示词已 AI 润饰", "ok", undefined, false);
+      if (polishProfile && maySupportBalance(polishProfile) && polishProfile.apiKey.trim()) {
+        handleQueryBalance(polishProfile, true);
+      }
     } catch (e) {
       showToast(String(e), "err", undefined, false);
     } finally {
@@ -1361,7 +1727,7 @@ export const App: React.FC = () => {
       const next = profiles.find((p) => p.supportsImage);
       if (next) {
         activeProfileId = next.id;
-        setSelectedModel(next.defaultModel || next.imageModels[0] || next.allModels[0] || "");
+        setSelectedModel(pickDefaultImageModel(next));
       }
     }
     if (field === "supportsText" && !value && activePolishProfileId === editingProfile.id) {
@@ -1386,7 +1752,12 @@ export const App: React.FC = () => {
       allModels: [],
       polishModel: "",
       supportsImage: true,
-      supportsText: true
+      supportsText: true,
+      websiteUrl: "",
+      customModels: [],
+      enabledImageModels: [],
+      enabledTextModels: [],
+      authCode: ""
     };
     const nextSettings = { ...settings, profiles: [...settings.profiles, nextProfile] };
     setEditingProfileId(id);
@@ -1405,7 +1776,7 @@ export const App: React.FC = () => {
     setEditingProfileId(remaining[0].id);
     if (wasActive) {
       const next = remaining[0];
-      setSelectedModel(next.defaultModel || next.imageModels[0] || next.allModels[0] || "");
+      setSelectedModel(pickDefaultImageModel(next));
     }
     await persistSettings(
       { ...settings, profiles: remaining, activeProfileId, activePolishProfileId },
@@ -1423,6 +1794,12 @@ export const App: React.FC = () => {
     setPresets(next);
     setPresetTitleInput("");
     setSavingPreset(false);
+    setPresetsCollapsed(false);
+    try {
+      localStorage.setItem("cb_presets_collapsed", "0");
+    } catch {
+      // ignore
+    }
     await api.savePresets(next);
     showToast("已保存提示词预设", "ok");
   };
@@ -1632,8 +2009,104 @@ export const App: React.FC = () => {
                   </div>
                 </section>
               )}
-            {/* 1. 生图与润饰（润饰前置在生图下方） */}
+            {/* 1. 生图与润饰（顶部单行极简双胶囊余额 + 生图 / 润饰选择器） */}
             <section className="card ai-bar-card stack gap-6">
+              {(activeProfile || polishProfile) && (() => {
+                const sameChannel =
+                  !!activeProfile && !!polishProfile && activeProfile.id === polishProfile.id;
+                const capsules: Array<{
+                  key: string;
+                  roleName: string;
+                  tone: "img" | "txt";
+                  profile: ProviderProfile;
+                }> = sameChannel
+                  ? [{ key: activeProfile.id, roleName: "生图 / 润饰", tone: "img", profile: activeProfile }]
+                  : [
+                      ...(activeProfile
+                        ? [{ key: `img-${activeProfile.id}`, roleName: "生图", tone: "img" as const, profile: activeProfile }]
+                        : []),
+                      ...(polishProfile
+                        ? [{ key: `txt-${polishProfile.id}`, roleName: "润饰", tone: "txt" as const, profile: polishProfile }]
+                        : [])
+                    ];
+
+                return (
+                  <div className={`balance-capsules ${capsules.length > 1 ? "dual" : "single"}`}>
+                    {capsules.map(({ key, roleName, tone, profile: prof }) => {
+                      const canQuery = maySupportBalance(prof);
+                      const hasKeyOrLocal =
+                        prof.protocol === "sd-web-ui" || prof.apiKey.trim() !== "";
+                      const busy = busyBalanceIds.includes(prof.id);
+                      const bal = balances[prof.id];
+                      const err = balanceErrors[prof.id];
+                      const webUrl = (prof.websiteUrl || "").trim();
+                      const isSupportedResult = canQuery && (!bal || bal.supported);
+                      const tooltipLines = [`${roleName} · ${prof.name}`];
+                      if (busy) tooltipLines.push("正在查询余额…");
+                      else if (!canQuery || (bal && !bal.supported))
+                        tooltipLines.push("该平台暂不支持 API 自动查余额");
+                      else if (!hasKeyOrLocal) tooltipLines.push("填写 API Key 后可查询余额");
+                      else if (err) tooltipLines.push(`查询失败：${err}`);
+                      else if (bal) {
+                        tooltipLines.push(`余额：${bal.summary}`);
+                        if (bal.detail) tooltipLines.push(bal.detail);
+                      } else tooltipLines.push("点击右侧 ↻ 查询余额");
+
+                      return (
+                        <div
+                          key={key}
+                          className={`balance-pill tone-${tone}`}
+                          title={tooltipLines.join("\n")}
+                        >
+                          <ProviderIcon profile={prof} size={14} />
+                          <span className="balance-pill-text">
+                            {busy ? (
+                              <span className="balance-muted">查询中…</span>
+                            ) : !canQuery || (bal && !bal.supported) ? (
+                              <span className="balance-muted">—</span>
+                            ) : !hasKeyOrLocal ? (
+                              <span className="balance-muted">未填 Key</span>
+                            ) : err ? (
+                              <span className="balance-err">查询失败</span>
+                            ) : bal ? (
+                              <span className="balance-value">{bal.summary}</span>
+                            ) : (
+                              <span className="balance-muted">—</span>
+                            )}
+                          </span>
+                          <span className="balance-pill-ops">
+                            {webUrl && (
+                              <button
+                                type="button"
+                                className="balance-mini-btn"
+                                title={`前往 ${prof.name} 官网 / 充值：${webUrl}`}
+                                onClick={() => handleOpenWebsite(webUrl)}
+                              >
+                                {isSupportedResult ? "↗" : "官网↗"}
+                              </button>
+                            )}
+                            {isSupportedResult && (
+                              <button
+                                type="button"
+                                className="balance-mini-btn"
+                                disabled={busy || !hasKeyOrLocal}
+                                title={
+                                  !hasKeyOrLocal
+                                    ? `请先填写 ${prof.name} 的 API Key`
+                                    : `刷新 ${prof.name} 余额`
+                                }
+                                onClick={() => handleQueryBalance(prof, false)}
+                              >
+                                {busy ? "…" : "↻"}
+                              </button>
+                            )}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
               <div className="ai-bar-row">
                 <span className="bar-label">生图</span>
                 <ProviderSelect
@@ -1644,10 +2117,20 @@ export const App: React.FC = () => {
                 />
                 <ModelPicker
                   selectedModel={selectedModel}
+                  enabledModels={activeProfile?.enabledImageModels}
+                  customModels={activeProfile?.customModels}
                   imageModels={activeProfile?.imageModels || []}
                   allModels={activeProfile?.allModels || []}
                   loading={imageBusy}
+                  placeholder={
+                    activeProfile?.protocol === "sd-web-ui"
+                      ? "默认用 SD 当前模型（点 ↻ 拉取）"
+                      : undefined
+                  }
                   onSelect={(m) => handleSelectModel(m, activeProfile?.id)}
+                  onManualAdd={(m) =>
+                    activeProfile && handleAddManualModel(activeProfile.id, m, "image", true)
+                  }
                   onRefresh={() => handleRefreshModels()}
                 />
                 <button
@@ -1671,11 +2154,16 @@ export const App: React.FC = () => {
                 <ModelPicker
                   kind="chat"
                   selectedModel={polishProfile?.polishModel || ""}
+                  enabledModels={polishProfile?.enabledTextModels}
+                  customModels={polishProfile?.customModels}
                   imageModels={[]}
                   allModels={polishProfile?.allModels || []}
                   loading={polishBusy}
                   placeholder="选择润饰模型"
                   onSelect={(m) => handleSelectPolishModel(m, polishProfile?.id)}
+                  onManualAdd={(m) =>
+                    polishProfile && handleAddManualModel(polishProfile.id, m, "chat", true)
+                  }
                   onRefresh={() => handleRefreshModels(polishProfile || undefined)}
                 />
                 <button
@@ -1787,6 +2275,26 @@ export const App: React.FC = () => {
               <div className="row between mb-6">
                 <span className="label">提示词</span>
                 <div className="row gap-4">
+                  {presets.length > 0 && (
+                    <button
+                      type="button"
+                      className="link-btn"
+                      title={presetsCollapsed ? "展开提示词预设" : "收起提示词预设"}
+                      onClick={() => {
+                        setPresetsCollapsed((prev) => {
+                          const next = !prev;
+                          try {
+                            localStorage.setItem("cb_presets_collapsed", next ? "1" : "0");
+                          } catch {
+                            // ignore
+                          }
+                          return next;
+                        });
+                      }}
+                    >
+                      预设 ({presets.length}) {presetsCollapsed ? "▸" : "▾"}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="link-btn"
@@ -1908,7 +2416,7 @@ export const App: React.FC = () => {
                 </div>
               )}
 
-              {presets.length > 0 && (
+              {presets.length > 0 && !presetsCollapsed && (
                 <div className="preset-bar">
                   {presets.map((p) => (
                     <span key={p.id} className="preset-pill">
@@ -2019,6 +2527,66 @@ export const App: React.FC = () => {
                     </div>
                   </div>
                 </div>
+
+                {activeProfile?.protocol === "sd-web-ui" && (
+                  <div className="sd-params-box">
+                    <div className="sd-params-head">
+                      <span className="sd-params-title">本地 SD 参数</span>
+                      <span className="muted-xs">直连 {hostOf(activeProfile.baseUrl)} · 绕过系统代理</span>
+                    </div>
+                    <div className="sd-slider-row">
+                      <span className="sd-param-label" title="图生图 / 局部重绘的改动幅度：越小越贴近 PS 原图，越大变化越明显">
+                        重绘幅度
+                      </span>
+                      <input
+                        className="sd-slider"
+                        type="range"
+                        min={0.05}
+                        max={1}
+                        step={0.05}
+                        value={sdDenoising}
+                        onChange={(e) => setSdDenoising(parseFloat(e.target.value))}
+                      />
+                      <span className="sd-slider-val">{sdDenoising.toFixed(2)}</span>
+                    </div>
+                    <div className="sd-num-row">
+                      <label className="sd-num-field">
+                        <span>步数</span>
+                        <input
+                          className="input input-sm"
+                          type="number"
+                          min={1}
+                          max={100}
+                          value={sdSteps}
+                          onChange={(e) =>
+                            setSdSteps(Math.max(1, Math.min(100, parseInt(e.target.value, 10) || 24)))
+                          }
+                        />
+                      </label>
+                      <label className="sd-num-field">
+                        <span>CFG</span>
+                        <input
+                          className="input input-sm"
+                          type="number"
+                          min={1}
+                          max={20}
+                          step={0.5}
+                          value={sdCfgScale}
+                          onChange={(e) =>
+                            setSdCfgScale(Math.max(1, Math.min(20, parseFloat(e.target.value) || 7)))
+                          }
+                        />
+                      </label>
+                    </div>
+                    <input
+                      className="input input-sm"
+                      type="text"
+                      value={sdNegativePrompt}
+                      onChange={(e) => setSdNegativePrompt(e.target.value)}
+                      placeholder="反向提示词（可选，如 lowres, blurry, bad hands...）"
+                    />
+                  </div>
+                )}
 
                 <div className="row between wrap gap-6">
                   <div className="row wrap gap-8">
@@ -2826,9 +3394,36 @@ export const App: React.FC = () => {
 
             {/* 编辑供应商 */}
             <section className="card">
-              <div className="row between mb-6">
+              <div className="row between wrap gap-6 mb-6">
                 <span className="label">编辑供应商</span>
-                <span className="row gap-4">
+                <span className="row wrap gap-4">
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-tint"
+                    disabled={
+                      editingBalanceBusy ||
+                      !maySupportBalance(editingProfile) ||
+                      (editingProfile.protocol !== "sd-web-ui" && !editingProfile.apiKey.trim())
+                    }
+                    title={
+                      !maySupportBalance(editingProfile)
+                        ? "该平台暂不支持 API 余额查询"
+                        : "查询当前供应商账户余额"
+                    }
+                    onClick={() => handleQueryBalance(editingProfile, false)}
+                  >
+                    {editingBalanceBusy ? "查询中…" : "查余额"}
+                  </button>
+                  {(editingProfile.websiteUrl || "").trim() && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-sky"
+                      title={`打开官网：${editingProfile.websiteUrl}`}
+                      onClick={() => handleOpenWebsite(editingProfile.websiteUrl)}
+                    >
+                      官网 ↗
+                    </button>
+                  )}
                   {editingProfile.presetTag === "custom" && (
                     <span className="tag tag-cancelled">自定义 · 可改名</span>
                   )}
@@ -2840,6 +3435,26 @@ export const App: React.FC = () => {
                   )}
                 </span>
               </div>
+              {(balances[editingProfile.id] || balanceErrors[editingProfile.id]) && (
+                <div className="supplier-balance-bar mb-6">
+                  {balanceErrors[editingProfile.id] ? (
+                    <span className="balance-err">{balanceErrors[editingProfile.id]}</span>
+                  ) : (
+                    <>
+                      <span
+                        className={
+                          balances[editingProfile.id].supported ? "balance-value" : "balance-muted"
+                        }
+                      >
+                        余额：{balances[editingProfile.id].summary}
+                      </span>
+                      {balances[editingProfile.id].detail && (
+                        <span className="balance-detail">{balances[editingProfile.id].detail}</span>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
               <div className="stack gap-8">
                 <label className="field">
                   <span>名称</span>
@@ -2853,14 +3468,20 @@ export const App: React.FC = () => {
                 <div className="field">
                   <span>协议</span>
                   <div className="segmented compact">
-                    {(["open-ai-compat", "gemini"] as ProviderProtocol[]).map((proto) => (
+                    {(["open-ai-compat", "gemini", "running-hub", "sd-web-ui"] as ProviderProtocol[]).map((proto) => (
                       <button
                         key={proto}
                         type="button"
                         className={`seg-btn ${editingProfile.protocol === proto ? "active" : ""}`}
                         onClick={() => updateEditingProfile({ protocol: proto })}
                       >
-                        {proto === "open-ai-compat" ? "OpenAI 兼容" : "Gemini 原生"}
+                        {proto === "open-ai-compat"
+                          ? "OpenAI 兼容"
+                          : proto === "gemini"
+                            ? "Gemini 原生"
+                            : proto === "running-hub"
+                              ? "RunningHub"
+                              : "本地 SD"}
                       </button>
                     ))}
                   </div>
@@ -2894,19 +3515,60 @@ export const App: React.FC = () => {
                     className="input"
                     value={editingProfile.baseUrl}
                     onChange={(e) => updateEditingProfile({ baseUrl: e.target.value })}
-                    placeholder="https://relay.example.com/v1"
+                    placeholder={
+                      editingProfile.protocol === "running-hub"
+                        ? "https://www.runninghub.cn"
+                        : editingProfile.protocol === "sd-web-ui"
+                          ? "http://127.0.0.1:7860"
+                          : "https://relay.example.com/v1"
+                    }
                   />
                 </label>
 
+                {editingProfile.protocol === "sd-web-ui" && (
+                  <div className="backup-hint">
+                    本地 SD WebUI / Forge 启动参数请加上 <code>--api</code>（默认端口 <code>http://127.0.0.1:7860</code>）。请求自动直连绕过系统代理，模型可留空默认使用 SD 当前加载的 Checkpoint。
+                  </div>
+                )}
+
                 <label className="field">
-                  <span>API Key（本机 DPAPI 加密保存）</span>
+                  <span>官网 / 充值网址（可选）</span>
+                  <div className="row gap-6">
+                    <input
+                      className="input flex-1"
+                      value={editingProfile.websiteUrl || ""}
+                      onChange={(e) => updateEditingProfile({ websiteUrl: e.target.value })}
+                      placeholder="https://tokeness.ai"
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!(editingProfile.websiteUrl || "").trim()}
+                      title="在系统默认浏览器中打开该供应商官网或充值页"
+                      onClick={() => handleOpenWebsite(editingProfile.websiteUrl)}
+                    >
+                      🌐 打开官网 ↗
+                    </button>
+                  </div>
+                </label>
+
+                <label className="field">
+                  <span>
+                    {editingProfile.protocol === "sd-web-ui"
+                      ? "API Key（本地 SD 可留空；若开了 --api-auth 可填 用户名:密码）"
+                      : "API Key（本机 DPAPI 加密保存）"}
+                  </span>
                   <div className="row gap-6">
                     <input
                       className="input flex-1"
                       type={showKey ? "text" : "password"}
                       value={editingProfile.apiKey}
                       onChange={(e) => updateEditingProfile({ apiKey: e.target.value })}
-                      placeholder="sk-..."
+                      placeholder={
+                        editingProfile.protocol === "sd-web-ui"
+                          ? "可留空（或填 user:pass）"
+                          : "sk-..."
+                      }
                     />
                     <button
                       type="button"
@@ -2918,40 +3580,141 @@ export const App: React.FC = () => {
                   </div>
                 </label>
 
-                <div className="supplier-refresh-bar">
-                  <div className="supplier-refresh-info">
-                    <strong>模型列表</strong>
-                    <span className="muted-xs">
-                      {editingProfile.allModels.length > 0
-                        ? `已缓存 ${editingProfile.imageModels.length} 个生图 / ${editingProfile.allModels.length} 个全部模型`
-                        : "填好接口地址与 API Key 后点击右侧刷新获取模型"}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-tint"
-                    disabled={
-                      editingBusy ||
-                      !editingProfile.baseUrl.trim() ||
-                      !editingProfile.apiKey.trim()
-                    }
-                    title="直接向该供应商拉取最新可用模型列表"
-                    onClick={() => handleRefreshModels(editingProfile)}
-                  >
-                    {editingBusy ? "拉取中…" : "↻ 刷新模型"}
-                  </button>
-                </div>
+                {editingProfile.protocol === "running-hub" && (
+                  <label className="field">
+                    <span>AI 应用 ID / 附加授权码（选填）</span>
+                    <input
+                      className="input"
+                      value={editingProfile.authCode || ""}
+                      onChange={(e) => updateEditingProfile({ authCode: e.target.value })}
+                      placeholder="留空走标准模型 OpenAPI v2；填 webappId 走 AI 应用（支持 webappId:提示词节点:图片节点）"
+                    />
+                  </label>
+                )}
+
+                {(() => {
+                  const customSet = new Set(uniqueStrings(editingProfile.customModels || []));
+                  const enabledImg = uniqueStrings(editingProfile.enabledImageModels || []);
+                  const enabledTxt = uniqueStrings(editingProfile.enabledTextModels || []);
+                  const enabledTotal = uniqueStrings([...enabledImg, ...enabledTxt]).length;
+                  const remoteTotal = editingProfile.allModels.length;
+
+                  const submitQuickManual = () => {
+                    const clean = normalizeManualModelId(
+                      manualModelDraft,
+                      editingProfile.protocol === "running-hub"
+                    );
+                    if (!clean) return;
+                    handleAddManualModel(editingProfile.id, clean, manualModelKind, false);
+                    setManualModelDraft("");
+                  };
+
+                  return (
+                    <div className="supplier-model-box">
+                      <div className="supplier-model-head">
+                        <div className="supplier-refresh-info">
+                          <strong>模型管理</strong>
+                          <span className="muted-xs">
+                            已启用 {enabledTotal} 个 · 远端 {remoteTotal} 个
+                            {customSet.size > 0 ? `（含 ${customSet.size} 手动）` : ""}
+                          </span>
+                        </div>
+                        <div className="row gap-4">
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-tint"
+                            disabled={
+                              editingBusy ||
+                              (editingProfile.protocol === "sd-web-ui"
+                                ? !editingProfile.baseUrl.trim()
+                                : editingProfile.protocol === "running-hub"
+                                  ? !editingProfile.apiKey.trim()
+                                  : !editingProfile.baseUrl.trim() || !editingProfile.apiKey.trim())
+                            }
+                            title={
+                              editingProfile.protocol === "sd-web-ui"
+                                ? "从本地 SD WebUI / Forge 拉取已安装的模型（Checkpoint）列表"
+                                : "拉取远端可用模型列表（自动保留手动与已启用模型）"
+                            }
+                            onClick={() => handleRefreshModels(editingProfile)}
+                          >
+                            {editingBusy ? "拉取中…" : "↻ 刷新远端"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-sky"
+                            title="打开模型挑选面板，按类别勾选常用模型并管理手动模型"
+                            onClick={() => setModelManagerOpen(true)}
+                          >
+                            ⚙ 挑选模型
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="model-manual-add-row">
+                        <input
+                          className="input input-sm flex-1"
+                          type="text"
+                          value={manualModelDraft}
+                          onChange={(e) => setManualModelDraft(e.target.value)}
+                          placeholder={
+                            editingProfile.protocol === "running-hub"
+                              ? "粘贴 RunningHub 接口 URL，或「中文名 | 接口路径」"
+                              : "手动输入模型 ID（刷新不会删除）"
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              submitQuickManual();
+                            }
+                          }}
+                        />
+                        <div className="segmented compact manual-kind-seg">
+                          <button
+                            type="button"
+                            className={`seg-btn ${manualModelKind === "image" ? "active" : ""}`}
+                            onClick={() => setManualModelKind("image")}
+                          >
+                            生图
+                          </button>
+                          <button
+                            type="button"
+                            className={`seg-btn ${manualModelKind === "chat" ? "active" : ""}`}
+                            onClick={() => setManualModelKind("chat")}
+                          >
+                            对话
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-primary"
+                          disabled={!manualModelDraft.trim()}
+                          onClick={submitQuickManual}
+                        >
+                          ＋ 添加
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {editingProfile.supportsImage && (
                   <div className="field">
-                    <span>生图模型（缓存 {editingProfile.imageModels.length} 生图 / {editingProfile.allModels.length} 全部）</span>
+                    <span>
+                      默认生图模型（已启用 {(editingProfile.enabledImageModels || []).length} / 远端 {editingProfile.allModels.length}）
+                    </span>
                     <ModelPicker
                       selectedModel={editingProfile.defaultModel}
+                      enabledModels={editingProfile.enabledImageModels}
+                      customModels={editingProfile.customModels}
                       imageModels={editingProfile.imageModels}
                       allModels={editingProfile.allModels}
                       loading={editingBusy}
                       placeholder="选择或搜索生图模型..."
                       onSelect={(m) => handleSelectModel(m, editingProfile.id)}
+                      onManualAdd={(m) =>
+                        handleAddManualModel(editingProfile.id, m, "image", true)
+                      }
                       onRefresh={() => handleRefreshModels(editingProfile)}
                     />
                   </div>
@@ -2959,15 +3722,22 @@ export const App: React.FC = () => {
 
                 {editingProfile.supportsText && (
                   <div className="field">
-                    <span>AI 润饰模型（对话模型，用于提示词润饰）</span>
+                    <span>
+                      默认 AI 润饰模型（已启用 {(editingProfile.enabledTextModels || []).length} / 对话模型）
+                    </span>
                     <ModelPicker
                       kind="chat"
                       selectedModel={editingProfile.polishModel}
+                      enabledModels={editingProfile.enabledTextModels}
+                      customModels={editingProfile.customModels}
                       imageModels={[]}
                       allModels={editingProfile.allModels}
                       loading={editingBusy}
                       placeholder="获取并选择润饰用的对话模型..."
                       onSelect={(m) => handleSelectPolishModel(m, editingProfile.id)}
+                      onManualAdd={(m) =>
+                        handleAddManualModel(editingProfile.id, m, "chat", true)
+                      }
                       onRefresh={() => handleRefreshModels(editingProfile)}
                     />
                   </div>
@@ -3006,257 +3776,589 @@ export const App: React.FC = () => {
 
         {tab === "settings" && settings && (
           <div className="settings-layout">
+            {/* 左列：窗口与捕获 + 存储与备份 */}
             <div className="settings-col">
-            {/* 软件数据目录：设置/API Key/历史记录等小文件 */}
-            <section className="card">
-              <span className="label mb-6">软件数据目录</span>
-              <div className="stack gap-8">
-                <div className="backup-hint">
-                  默认随软件安装目录落盘为 <code>&lt;安装目录&gt;\AppData</code>（默认 <code>D:\Canvas Bridge PS\AppData</code>），保存设置（API Key 已 DPAPI 加密）、历史记录、提示词、预设、图片索引与日志；图片大文件存放在下方的 <code>Images</code> 目录，二者清晰分离。
-                </div>
-                <div className="row wrap gap-4">
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-tint"
-                    title="导出便携 API 配置文件（JSON），方便迁移到其他电脑导入"
-                    onClick={handleExportApiConfig}
-                  >
-                    导出 API 配置 (.json)
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    title="导入便携 API 配置文件并自动加密保存到本机"
-                    onClick={handleImportApiConfig}
-                  >
-                    导入 API 配置 (.json)
-                  </button>
-                </div>
-                <div className="row gap-6">
-                  <input
-                    className="input flex-1"
-                    value={appDataInfo?.dataDir || "正在读取..."}
-                    readOnly
-                    title={appDataInfo?.dataDir || ""}
-                  />
-                  <button type="button" className="btn btn-sm" onClick={handleOpenDataDir}>
-                    打开
-                  </button>
-                  <button type="button" className="btn btn-sm btn-primary" onClick={handleChangeDataDir}>
-                    更改目录
-                  </button>
-                </div>
-                {appDataInfo && (
-                  <div className="backup-hint">
-                    {appDataInfo.isDefault
-                      ? `当前使用默认目录；如默认目录不可写，软件会自动切换到可写的备选目录。`
-                      : `当前使用自定义数据目录（默认目录：${appDataInfo.defaultDir}）。切换时会复制当前设置与历史记录到新目录，旧目录文件保留。`}
+              {/* 1. 窗口与捕获 */}
+              <section className="card settings-card">
+                <div className="settings-card-head">
+                  <div>
+                    <h3 className="settings-card-title">窗口与捕获</h3>
+                    <p className="settings-card-sub">Photoshop 伴随停靠、焦点联动与画布抓取规格</p>
                   </div>
-                )}
-                {appDataInfo && !appDataInfo.isDefault && (
+                </div>
+
+                <div className="settings-section">
+                  <div className="field">
+                    <span>窗口置顶模式</span>
+                    <div className="segmented compact">
+                      {(["smart-ps-top", "always-on-top", "normal"] as DockMode[]).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          className={`seg-btn ${settings.dockMode === m ? "active" : ""}`}
+                          onClick={() => persistSettings({ ...settings, dockMode: m }, true)}
+                        >
+                          {dockLabel(m)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="settings-list">
+                    <div className="setting-row">
+                      <div className="setting-row-info">
+                        <span className="setting-row-title">按比例锁定相对 PS 位置</span>
+                        <span className="setting-row-desc">
+                          {settings.followPsAnchor && settings.followAnchor
+                            ? `已锁定锚点（X ${(settings.followAnchor.rx * 100).toFixed(0)}% · Y ${(settings.followAnchor.ry * 100).toFixed(0)}%），拖动可微调`
+                            : "像插件一样跟随 PS 移动缩放，不遮挡图层面板"}
+                        </span>
+                      </div>
+                      <div className="row gap-6">
+                        {settings.followPsAnchor && (
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-tint"
+                            onClick={handleRelockPosition}
+                          >
+                            重记位置
+                          </button>
+                        )}
+                        <label className="switch">
+                          <input
+                            type="checkbox"
+                            checked={!!settings.followPsAnchor}
+                            onChange={() => handleToggleLockPosition()}
+                          />
+                          <span className="switch-track" />
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="setting-row">
+                      <div className="setting-row-info">
+                        <span className="setting-row-title">自动贴齐 PS 右边缘</span>
+                        <span className="setting-row-desc">随 Photoshop 窗口移动/缩放自动贴边对齐</span>
+                      </div>
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={settings.autoSnapPs}
+                          onChange={(e) =>
+                            persistSettings(
+                              {
+                                ...settings,
+                                autoSnapPs: e.target.checked,
+                                followPsAnchor: e.target.checked ? false : settings.followPsAnchor
+                              },
+                              true
+                            )
+                          }
+                        />
+                        <span className="switch-track" />
+                      </label>
+                    </div>
+
+                    <div className="setting-row">
+                      <div className="setting-row-info">
+                        <span className="setting-row-title">操作后焦点交还 PS</span>
+                        <span className="setting-row-desc">提交生成或回贴后自动切回 Photoshop 继续修图</span>
+                      </div>
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={settings.returnFocusToPs}
+                          onChange={(e) =>
+                            persistSettings({ ...settings, returnFocusToPs: e.target.checked }, true)
+                          }
+                        />
+                        <span className="switch-track" />
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="settings-divider" />
+
+                  <div className="field">
+                    <div className="row between gap-6">
+                      <span>捕获最大边长</span>
+                      <span className="muted-xs">256 – 4096 px</span>
+                    </div>
+                    <div className="settings-inline-control">
+                      <div className="segmented compact flex-1">
+                        {[1024, 1536, 2048, 4096].map((edge) => (
+                          <button
+                            key={edge}
+                            type="button"
+                            className={`seg-btn ${settings.captureMaxEdge === edge ? "active" : ""}`}
+                            onClick={() => persistSettings({ ...settings, captureMaxEdge: edge }, true)}
+                          >
+                            {edge}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="settings-num-unit">
+                        <input
+                          className="input input-sm"
+                          type="number"
+                          min={256}
+                          max={4096}
+                          step={64}
+                          value={settings.captureMaxEdge}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            setSettings((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    captureMaxEdge: Number.isFinite(v) ? Math.round(v) : 0
+                                  }
+                                : prev
+                            );
+                          }}
+                          onBlur={(e) => {
+                            const raw = Number(e.target.value);
+                            const clamped =
+                              Number.isFinite(raw) && raw > 0
+                                ? Math.max(256, Math.min(4096, Math.round(raw)))
+                                : 1536;
+                            persistSettings({ ...settings, captureMaxEdge: clamped }, true);
+                          }}
+                        />
+                        <span>px</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="setting-row setting-row-plain">
+                    <div className="setting-row-info">
+                      <span className="setting-row-title">整图上传体积上限</span>
+                      <span className="setting-row-desc">默认 128 MB（4K 画布约 67 MB，超大画布可调高）</span>
+                    </div>
+                    <div className="settings-num-unit">
+                      <input
+                        className="input input-sm"
+                        type="number"
+                        min={16}
+                        max={2048}
+                        step={16}
+                        value={settings.captureUploadLimitMb ?? 128}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          setSettings((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  captureUploadLimitMb: Number.isFinite(v) ? Math.round(v) : 0
+                                }
+                              : prev
+                          );
+                        }}
+                        onBlur={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped =
+                            Number.isFinite(raw) && raw > 0
+                              ? Math.max(16, Math.min(2048, Math.round(raw)))
+                              : 128;
+                          persistSettings({ ...settings, captureUploadLimitMb: clamped }, true);
+                        }}
+                      />
+                      <span>MB</span>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {/* 2. 存储与备份 */}
+              <section className="card settings-card">
+                <div className="settings-card-head">
+                  <div>
+                    <h3 className="settings-card-title">存储与备份</h3>
+                    <p className="settings-card-sub">配置数据（DPAPI 加密）与大图缓存目录分离落盘</p>
+                  </div>
                   <div className="row gap-4">
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-tint"
+                      title="导出便携 API 配置文件（JSON），方便迁移到其他电脑导入"
+                      onClick={handleExportApiConfig}
+                    >
+                      导出 API
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      title="导入便携 API 配置文件并自动加密保存到本机"
+                      onClick={handleImportApiConfig}
+                    >
+                      导入 API
+                    </button>
+                  </div>
+                </div>
+
+                <div className="settings-section">
+                  <div className="field">
+                    <div className="row between gap-6">
+                      <span>软件数据目录（设置、历史、预设、日志）</span>
+                      {appDataInfo && !appDataInfo.isDefault && (
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={async () => {
+                            try {
+                              const info = await api.changeDataDir(appDataInfo.defaultDir);
+                              setAppDataInfo(info);
+                              showToast("已切回默认软件数据目录", "ok");
+                            } catch (e) {
+                              showToast(`切回默认目录失败: ${String(e)}`, "err");
+                            }
+                          }}
+                        >
+                          恢复默认
+                        </button>
+                      )}
+                    </div>
+                    <div className="row gap-6">
+                      <input
+                        className="input input-sm flex-1 mono-input"
+                        value={appDataInfo?.dataDir || "正在读取..."}
+                        readOnly
+                        title={appDataInfo?.dataDir || ""}
+                      />
+                      <button type="button" className="btn btn-xs" onClick={handleOpenDataDir}>
+                        打开
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-primary"
+                        onClick={handleChangeDataDir}
+                      >
+                        更改
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <span>图片保存目录（按 日期/原图名 归档，含 .cache 缓存）</span>
+                    <div className="row gap-6">
+                      <input
+                        className="input input-sm flex-1 mono-input"
+                        value={backupDirDraft}
+                        onChange={(e) => setBackupDirDraft(e.target.value)}
+                        onBlur={() => {
+                          const trimmed = backupDirDraft.trim();
+                          if (trimmed !== settings.backupDir) {
+                            persistSettings({ ...settings, backupDir: trimmed }, true);
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            const trimmed = backupDirDraft.trim();
+                            if (trimmed !== settings.backupDir) {
+                              persistSettings({ ...settings, backupDir: trimmed }, true);
+                            }
+                          }
+                        }}
+                        placeholder="例如 D:\\Canvas Bridge PS\\Images"
+                        title={backupDirDraft}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={async () => {
+                          try {
+                            await api.openBackupDir();
+                          } catch (e) {
+                            showToast(String(e), "err");
+                          }
+                        }}
+                      >
+                        打开
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-primary"
+                        onClick={handleChangeBackupDir}
+                      >
+                        更改
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="settings-divider" />
+
+                  <div className="settings-list">
+                    <div className="setting-row">
+                      <div className="setting-row-info">
+                        <span className="setting-row-title">备份完整画布原图</span>
+                        <span className="setting-row-desc">保存整张原始画布（original.png），而非选区裁图</span>
+                      </div>
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={settings.backupOriginal}
+                          onChange={(e) =>
+                            persistSettings({ ...settings, backupOriginal: e.target.checked }, true)
+                          }
+                        />
+                        <span className="switch-track" />
+                      </label>
+                    </div>
+
+                    <div className="setting-row">
+                      <div className="setting-row-info">
+                        <span className="setting-row-title">保存 AI 生成图与任务参数</span>
+                        <span className="setting-row-desc">归档生成图及提示词 / 模型 JSON 记录</span>
+                      </div>
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={settings.saveAiImages}
+                          onChange={(e) =>
+                            persistSettings({ ...settings, saveAiImages: e.target.checked }, true)
+                          }
+                        />
+                        <span className="switch-track" />
+                      </label>
+                    </div>
+                  </div>
+
+                  {settings.saveAiImages && (
+                    <div className="field">
+                      <span>同原图生图保留策略</span>
+                      <div className="segmented compact">
+                        <button
+                          type="button"
+                          className={`seg-btn ${!settings.keepPlacedOnly && !settings.keepLatestOnly ? "active" : ""}`}
+                          onClick={() =>
+                            persistSettings(
+                              { ...settings, keepPlacedOnly: false, keepLatestOnly: false },
+                              true
+                            )
+                          }
+                        >
+                          全部轮次
+                        </button>
+                        <button
+                          type="button"
+                          className={`seg-btn ${!settings.keepPlacedOnly && settings.keepLatestOnly ? "active" : ""}`}
+                          onClick={() =>
+                            persistSettings(
+                              { ...settings, keepPlacedOnly: false, keepLatestOnly: true },
+                              true
+                            )
+                          }
+                        >
+                          仅最近一轮
+                        </button>
+                        <button
+                          type="button"
+                          className={`seg-btn ${settings.keepPlacedOnly ? "active" : ""}`}
+                          onClick={() =>
+                            persistSettings(
+                              { ...settings, keepPlacedOnly: true, keepLatestOnly: false },
+                              true
+                            )
+                          }
+                        >
+                          仅已回贴 PS
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+
+            {/* 右列：Photoshop 桥接 + 更新与关于 */}
+            <div className="settings-col">
+              {/* 3. Photoshop 桥接 */}
+              <section className="card settings-card">
+                <div className="settings-card-head">
+                  <div>
+                    <h3 className="settings-card-title">Photoshop 桥接</h3>
+                    <p className="settings-card-sub">内置 UXP 插件管理与本机通信状态</p>
+                  </div>
+                  <span className={`tag ${bridge.connected ? "tag-accent" : "tag-cancelled"}`}>
+                    {bridge.connected ? "● 已连接" : "○ 未连接"}
+                  </span>
+                </div>
+
+                <div className="settings-section">
+                  <div className="settings-kv-grid">
+                    <div className="settings-kv-item">
+                      <span className="settings-kv-label">桥接插件</span>
+                      <strong className="settings-kv-val">
+                        {pluginStatus
+                          ? pluginStatus.installed
+                            ? `v${pluginStatus.installedVersion}${pluginStatus.needsUpdate ? "（可更新）" : ""}`
+                            : `未安装（内置 v${pluginStatus.version}）`
+                          : "检测中…"}
+                      </strong>
+                    </div>
+                    <div className="settings-kv-item">
+                      <span className="settings-kv-label">本机端口</span>
+                      <strong className="settings-kv-val mono-text">127.0.0.1:{bridge.port}</strong>
+                    </div>
+                    <div className="settings-kv-item">
+                      <span className="settings-kv-label">PS 主窗口</span>
+                      <strong className="settings-kv-val">
+                        {bridge.psWindowFound ? "已检测到运行" : "未运行"}
+                      </strong>
+                    </div>
+                    <div className="settings-kv-item">
+                      <span className="settings-kv-label">安装目标</span>
+                      <strong
+                        className="settings-kv-val"
+                        title={
+                          settings.customUxpDir ||
+                          pluginStatus?.targets?.join("；") ||
+                          "%APPDATA%\\Adobe\\UXP"
+                        }
+                      >
+                        {settings.customUxpDir ? "手动目录" : "自动探测"}
+                        {settings.customUxpDir && (
+                          <button
+                            type="button"
+                            className="link-btn ml-4"
+                            onClick={handleClearCustomUxpDir}
+                          >
+                            清除
+                          </button>
+                        )}
+                      </strong>
+                    </div>
+                  </div>
+
+                  {bridge.bindError && <div className="task-error">{bridge.bindError}</div>}
+
+                  <div className="settings-action-bar">
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      disabled={installingPlugin}
+                      onClick={handleInstallPlugin}
+                    >
+                      {installingPlugin
+                        ? "安装中…"
+                        : pluginStatus?.installed && !pluginStatus?.needsUpdate
+                          ? "重新安装插件"
+                          : "一键安装插件"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      disabled={installingPlugin}
+                      title="自动探测找不到 Photoshop 时，手动选择 Photoshop 根目录或 Adobe\\UXP 目录"
+                      onClick={handlePickUxpDir}
+                    >
+                      手动目录
+                    </button>
                     <button
                       type="button"
                       className="btn btn-xs"
                       onClick={async () => {
                         try {
-                          const info = await api.changeDataDir(appDataInfo.defaultDir);
-                          setAppDataInfo(info);
-                          showToast("已切回默认软件数据目录", "ok");
-                        } catch (e) {
-                          showToast(`切回默认目录失败: ${String(e)}`, "err");
-                        }
-                      }}
-                    >
-                      切回默认目录
-                    </button>
-                  </div>
-                )}
-              </div>
-            </section>
-
-            {/* 文件备份与生成记录 */}
-            <section className="card">
-              <span className="label mb-6">图片保存目录（缓存与备份）</span>
-              <div className="stack gap-8">
-                <label className="field">
-                  <span>图片保存目录（缓存与备份统一存放，按 日期 / 原图名 建子文件夹）</span>
-                  <div className="row gap-6">
-                    <input
-                      className="input flex-1"
-                      value={backupDirDraft}
-                      onChange={(e) => setBackupDirDraft(e.target.value)}
-                      onBlur={() => {
-                        const trimmed = backupDirDraft.trim();
-                        if (trimmed !== settings.backupDir) {
-                          persistSettings({ ...settings, backupDir: trimmed }, true);
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          const trimmed = backupDirDraft.trim();
-                          if (trimmed !== settings.backupDir) {
-                            persistSettings({ ...settings, backupDir: trimmed }, true);
-                          }
-                        }
-                      }}
-                      placeholder="例如 D:\\Canvas Bridge PS\\Images"
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={async () => {
-                        try {
-                          await api.openBackupDir();
+                          const [st] = await Promise.all([
+                            api.getBridgeStatus(),
+                            refreshPluginStatus()
+                          ]);
+                          setBridge(st);
                         } catch (e) {
                           showToast(String(e), "err");
                         }
                       }}
                     >
-                      打开
+                      刷新状态
                     </button>
                     <button
                       type="button"
-                      className="btn btn-sm btn-primary"
-                      onClick={handleChangeBackupDir}
+                      className="btn btn-xs btn-ghost"
+                      disabled={resettingBridge}
+                      onClick={handleResetBridge}
                     >
-                      更改目录
+                      {resettingBridge ? "重置中…" : "重置桥接"}
                     </button>
                   </div>
-                </label>
-                <div className="backup-hint">
-                  实际路径：{settings.backupDir || "（未设置）"}\日期\原图名\，内含 original.png（完整原图）、gen_xxx.png
-                  与任务记录 JSON；临时捕获和未归档生图放在同目录的 .cache 子文件夹，不再在 C 盘 AppData 重复存放大图。
-                  如需节省 C 盘空间，请把保存目录改到其他磁盘。
+
+                  <p className="settings-footnote">
+                    支持 Photoshop 2025 (26.0)+（需保留 UXP 运行时）。安装后请重启 PS，在菜单「增效工具 → Canvas Bridge 桥接器」中打开面板。
+                  </p>
+                </div>
+              </section>
+
+              {/* 4. 软件更新与官网 */}
+              <section className="card settings-card">
+                <div className="settings-card-head">
+                  <div>
+                    <h3 className="settings-card-title">
+                      更新与关于 <span className="settings-ver-badge">v{appVersion}</span>
+                    </h3>
+                    <p className="settings-card-sub">
+                      {updateStatusHint ||
+                        (availableUpdate ? `发现新版本 v${availableUpdate.version}` : "双源镜像签名安全升级")}
+                      {settings.lastUpdateCheckAt
+                        ? ` · 上次检查 ${formatPromptHistoryTime(settings.lastUpdateCheckAt)}`
+                        : ""}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    disabled={checkingUpdate}
+                    onClick={() => handleCheckUpdate()}
+                  >
+                    {checkingUpdate ? "检查中…" : "检查更新"}
+                  </button>
                 </div>
 
-                <label className="check-label">
-                  <input
-                    type="checkbox"
-                    checked={settings.backupOriginal}
-                    onChange={(e) =>
-                      persistSettings({ ...settings, backupOriginal: e.target.checked }, true)
-                    }
-                  />
-                  <span>保存整个 P 图原图（完整画布，不是选区裁图）</span>
-                </label>
-
-                <label className="check-label">
-                  <input
-                    type="checkbox"
-                    checked={settings.saveAiImages}
-                    onChange={(e) =>
-                      persistSettings({ ...settings, saveAiImages: e.target.checked }, true)
-                    }
-                  />
-                  <span>保留 AI 生成的图片与记录（含提示词 / 模型 JSON）</span>
-                </label>
-
-                {settings.saveAiImages && (
+                <div className="settings-section">
                   <div className="field">
-                    <span>生图保留方式（同一原图可能多次生成）</span>
+                    <span>更新源</span>
                     <div className="segmented compact">
-                      <button
-                        type="button"
-                        className={`seg-btn ${!settings.keepPlacedOnly && !settings.keepLatestOnly ? "active" : ""}`}
-                        onClick={() =>
-                          persistSettings(
-                            { ...settings, keepPlacedOnly: false, keepLatestOnly: false },
-                            true
-                          )
-                        }
-                      >
-                        全部轮次
-                      </button>
-                      <button
-                        type="button"
-                        className={`seg-btn ${!settings.keepPlacedOnly && settings.keepLatestOnly ? "active" : ""}`}
-                        onClick={() =>
-                          persistSettings(
-                            { ...settings, keepPlacedOnly: false, keepLatestOnly: true },
-                            true
-                          )
-                        }
-                      >
-                        仅最近一轮
-                      </button>
-                      <button
-                        type="button"
-                        className={`seg-btn ${settings.keepPlacedOnly ? "active" : ""}`}
-                        onClick={() =>
-                          persistSettings(
-                            { ...settings, keepPlacedOnly: true, keepLatestOnly: false },
-                            true
-                          )
-                        }
-                      >
-                        仅已回贴 PS
-                      </button>
+                      {(
+                        [
+                          { id: "auto", label: "自动（Gitee 优先）" },
+                          { id: "gitee", label: "Gitee 国内" },
+                          { id: "github", label: "GitHub" }
+                        ] as Array<{ id: UpdateSource; label: string }>
+                      ).map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className={`seg-btn ${(settings.updateSource || "auto") === item.id ? "active" : ""}`}
+                          onClick={() =>
+                            persistSettings({ ...settings, updateSource: item.id }, true)
+                          }
+                        >
+                          {item.label}
+                        </button>
+                      ))}
                     </div>
                   </div>
-                )}
-              </div>
-            </section>
 
-            {/* 软件更新与更新源选择 */}
-            <section className="card">
-              <div className="row between wrap gap-6 mb-6">
-                <span className="label">软件更新 · v{appVersion}</span>
-                <button
-                  type="button"
-                  className="btn btn-xs btn-primary"
-                  disabled={checkingUpdate}
-                  onClick={() => handleCheckUpdate()}
-                >
-                  {checkingUpdate ? "检查中…" : "检查更新"}
-                </button>
-              </div>
-              <div className="stack gap-8">
-                <div className="field">
-                  <span>更新源（支持 GitHub 发版自动同步 Gitee 国内镜像）</span>
-                  <div className="segmented compact">
-                    {(
-                      [
-                        { id: "auto", label: "自动（Gitee 优先）" },
-                        { id: "gitee", label: "Gitee 国内镜像" },
-                        { id: "github", label: "GitHub" }
-                      ] as Array<{ id: UpdateSource; label: string }>
-                    ).map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        className={`seg-btn ${(settings.updateSource || "auto") === item.id ? "active" : ""}`}
-                        onClick={() =>
-                          persistSettings({ ...settings, updateSource: item.id }, true)
-                        }
-                      >
-                        {item.label}
-                      </button>
-                    ))}
+                  <div className="settings-list">
+                    <div className="setting-row">
+                      <div className="setting-row-info">
+                        <span className="setting-row-title">启动时自动检查新版本</span>
+                        <span className="setting-row-desc">内置 minisign 公钥签名校验，防篡改升级</span>
+                      </div>
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={settings.autoCheckUpdate !== false}
+                          onChange={(e) =>
+                            persistSettings({ ...settings, autoCheckUpdate: e.target.checked }, true)
+                          }
+                        />
+                        <span className="switch-track" />
+                      </label>
+                    </div>
                   </div>
-                </div>
 
-                <label className="check-label">
-                  <input
-                    type="checkbox"
-                    checked={settings.autoCheckUpdate !== false}
-                    onChange={(e) =>
-                      persistSettings({ ...settings, autoCheckUpdate: e.target.checked }, true)
-                    }
-                  />
-                  <span>启动时自动检查新版本（通过 minisign 签名校验安全升级）</span>
-                </label>
-
-                <div className="backup-hint">
-                  <div>
-                    状态：{updateStatusHint || (availableUpdate ? `发现新版本 v${availableUpdate.version}` : "尚未检查")}
-                    {settings.lastUpdateCheckAt
-                      ? ` · 上次检查：${formatPromptHistoryTime(settings.lastUpdateCheckAt)}`
-                      : ""}
-                  </div>
                   {settings.skippedUpdateVersion && (
-                    <div className="pt-4">
-                      已跳过版本：v{settings.skippedUpdateVersion}{" "}
+                    <div className="setting-row setting-row-plain">
+                      <span className="muted-xs">已跳过版本：v{settings.skippedUpdateVersion}</span>
                       <button
                         type="button"
                         className="link-btn"
@@ -3268,278 +4370,85 @@ export const App: React.FC = () => {
                       </button>
                     </div>
                   )}
-                </div>
-              </div>
-            </section>
-            </div>
 
-            <div className="settings-col">
-            {/* Photoshop 置顶联动与捕获设置 */}
-            <section className="card">
-              <span className="label mb-6">Photoshop 置顶联动与捕获设置</span>
-              <div className="stack gap-8">
-                <div className="field">
-                  <span>窗口置顶策略</span>
-                  <div className="segmented">
-                    {(["smart-ps-top", "always-on-top", "normal"] as DockMode[]).map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        className={`seg-btn ${settings.dockMode === m ? "active" : ""}`}
-                        onClick={() => persistSettings({ ...settings, dockMode: m }, true)}
-                      >
-                        {dockLabel(m)}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                  <div className="settings-divider" />
 
-                <div className="row between wrap gap-6">
-                  <label className="check-label">
-                    <input
-                      type="checkbox"
-                      checked={!!settings.followPsAnchor}
-                      onChange={() => handleToggleLockPosition()}
-                    />
-                    <span>锁定当前相对位置，按比例跟随 PS 移动与缩放（类似插件停靠，不挡图层）</span>
-                  </label>
-                  {settings.followPsAnchor && (
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-tint"
-                      onClick={handleRelockPosition}
-                    >
-                      重新记录当前位置
-                    </button>
-                  )}
-                </div>
-                {settings.followPsAnchor && settings.followAnchor && (
-                  <div className="backup-hint">
-                    已锁定相对 PS 锚点：X {(settings.followAnchor.rx * 100).toFixed(1)}% · Y{" "}
-                    {(settings.followAnchor.ry * 100).toFixed(1)}% · 宽{" "}
-                    {(settings.followAnchor.rw * 100).toFixed(1)}% · 高{" "}
-                    {(settings.followAnchor.rh * 100).toFixed(1)}%（手动拖动/缩放伴侣窗口会自动更新锚点）
-                  </div>
-                )}
-
-                <label className="check-label">
-                  <input
-                    type="checkbox"
-                    checked={settings.autoSnapPs}
-                    onChange={(e) =>
-                      persistSettings(
-                        {
-                          ...settings,
-                          autoSnapPs: e.target.checked,
-                          followPsAnchor: e.target.checked ? false : settings.followPsAnchor
-                        },
-                        true
-                      )
-                    }
-                  />
-                  <span>跟随 Photoshop 窗口移动/缩放自动贴齐右边缘</span>
-                </label>
-
-                <label className="check-label">
-                  <input
-                    type="checkbox"
-                    checked={settings.returnFocusToPs}
-                    onChange={(e) =>
-                      persistSettings({ ...settings, returnFocusToPs: e.target.checked }, true)
-                    }
-                  />
-                  <span>提交生成或回贴后，自动把焦点交还给 Photoshop</span>
-                </label>
-
-                <div className="field">
-                  <span>捕获画布最大边长（像素，256 - 4096，可自定义）</span>
-                  <div className="segmented compact">
-                    {[1024, 1536, 2048, 4096].map((edge) => (
-                      <button
-                        key={edge}
-                        type="button"
-                        className={`seg-btn ${settings.captureMaxEdge === edge ? "active" : ""}`}
-                        onClick={() => persistSettings({ ...settings, captureMaxEdge: edge }, true)}
-                      >
-                        {edge}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="row gap-6">
-                    <input
-                      className="input flex-1"
-                      type="number"
-                      min={256}
-                      max={4096}
-                      step={64}
-                      value={settings.captureMaxEdge}
-                      onChange={(e) => {
-                        const v = Number(e.target.value);
-                        setSettings((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                captureMaxEdge: Number.isFinite(v) ? Math.round(v) : 0
-                              }
-                            : prev
-                        );
-                      }}
-                      onBlur={(e) => {
-                        const raw = Number(e.target.value);
-                        const clamped =
-                          Number.isFinite(raw) && raw > 0
-                            ? Math.max(256, Math.min(4096, Math.round(raw)))
-                            : 1536;
-                        persistSettings({ ...settings, captureMaxEdge: clamped }, true);
-                      }}
-                    />
-                    <span className="muted-xs">px</span>
-                  </div>
-                </div>
-
-                <div className="field">
-                  <span>整图上传体积上限（16 - 2048 MB）</span>
-                  <div className="row gap-6">
-                    <input
-                      className="input flex-1"
-                      type="number"
-                      min={16}
-                      max={2048}
-                      step={16}
-                      value={settings.captureUploadLimitMb ?? 128}
-                      onChange={(e) => {
-                        const v = Number(e.target.value);
-                        setSettings((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                captureUploadLimitMb: Number.isFinite(v) ? Math.round(v) : 0
-                              }
-                            : prev
-                        );
-                      }}
-                      onBlur={(e) => {
-                        const raw = Number(e.target.value);
-                        const clamped =
-                          Number.isFinite(raw) && raw > 0
-                            ? Math.max(16, Math.min(2048, Math.round(raw)))
-                            : 128;
-                        persistSettings({ ...settings, captureUploadLimitMb: clamped }, true);
-                      }}
-                    />
-                    <span className="muted-xs">MB</span>
-                  </div>
-                  <div className="backup-hint">
-                    整图捕获与原图备份的原始像素体积上限，默认 128 MB；4K 画布约 67 MB，超大画布可继续调高。
-                  </div>
-                </div>
-              </div>
-            </section>
-
-            {/* Photoshop 桥接插件与连接状态 */}
-            <section className="card">
-              <span className="label mb-6">Photoshop 桥接插件与本机连接</span>
-              <div className="stack gap-8">
-                <div className="bridge-plugin-box">
                   <div className="row between wrap gap-6">
-                    <div>
-                      <strong>Photoshop 桥接插件</strong>
-                      <div className="backup-hint">
-                        {pluginStatus
-                          ? pluginStatus.installed
-                            ? `已安装 v${pluginStatus.installedVersion}${pluginStatus.needsUpdate ? `（内置最新 v${pluginStatus.version}，建议更新）` : ""}`
-                            : `未安装（内置版本 v${pluginStatus.version}）`
-                          : "正在检测插件状态..."}
-                      </div>
-                    </div>
-                    <div className="row gap-4">
+                    <span className="muted-xs">产品官网与镜像下载</span>
+                    <div className="row gap-6">
                       <button
                         type="button"
-                        className="btn btn-xs"
-                        disabled={installingPlugin}
-                        title="自动探测找不到 Photoshop 时，手动选择 Photoshop 根目录或 Adobe\\UXP 目录"
-                        onClick={handlePickUxpDir}
+                        className="btn btn-xs btn-tint"
+                        title={`打开国内镜像官网：${SITE_URL_CN}`}
+                        onClick={() => handleOpenWebsite(SITE_URL_CN)}
                       >
-                        手动选择目录
+                        🌐 国内镜像站 ↗
                       </button>
                       <button
                         type="button"
                         className="btn btn-xs"
-                        disabled={installingPlugin}
-                        onClick={refreshPluginStatus}
+                        title={`打开 GitHub Pages 国际站：${SITE_URL_GLOBAL}`}
+                        onClick={() => handleOpenWebsite(SITE_URL_GLOBAL)}
                       >
-                        刷新
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-primary"
-                        disabled={installingPlugin}
-                        onClick={handleInstallPlugin}
-                      >
-                        {installingPlugin
-                          ? "安装中…"
-                          : pluginStatus?.installed && !pluginStatus?.needsUpdate
-                            ? "重新安装"
-                            : "一键安装"}
+                        国际官网 ↗
                       </button>
                     </div>
                   </div>
-                  {settings.customUxpDir && (
-                    <div className="backup-hint">
-                      手动指定 UXP 目录：{settings.customUxpDir}{" "}
-                      <button
-                        type="button"
-                        className="link-btn"
-                        onClick={handleClearCustomUxpDir}
-                      >
-                        清除
-                      </button>
-                    </div>
-                  )}
-                  <div className="backup-hint">
-                    安装目标：{pluginStatus?.targets?.join("；") || "%APPDATA%\\Adobe\\UXP"}。
-                    安装完成后请重启 Photoshop，并在菜单「增效工具 → Canvas Bridge 桥接器」打开面板。
-                  </div>
-                  <div className="backup-hint">
-                    支持边界：Photoshop 2025 (26.0) 及以上，且必须保留 UXP 插件运行时。更早版本、Web/移动端，或裁剪掉 UXP 的精简绿色版无法加载。自动探测不到时可点「手动选择目录」，选择 Photoshop 根目录或 ...\Roaming\Adobe\UXP / ...\Data\Roaming\Adobe\UXP。
-                  </div>
                 </div>
-
-                <div className="bridge-info-box">
-                  <div>本机桥接端口：<code>http://127.0.0.1:{bridge.port}</code></div>
-                  {bridge.bindError && <div className="task-error">{bridge.bindError}</div>}
-                  <div>PS 桥接插件状态：{bridge.connected ? "已连接" : "未连接（请在 PS 菜单「增效工具 → Canvas Bridge 桥接器」打开）"}</div>
-                  <div>PS 窗口探测：{bridge.psWindowFound ? "已检测到 Photoshop 主窗口" : "未检测到运行中的 Photoshop"}</div>
-                  <div className="row between wrap gap-6 pt-4">
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={async () => {
-                        try {
-                          setBridge(await api.getBridgeStatus());
-                        } catch (e) {
-                          showToast(String(e), "err");
-                        }
-                      }}
-                    >
-                      刷新状态
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-primary"
-                      disabled={resettingBridge}
-                      onClick={handleResetBridge}
-                    >
-                      {resettingBridge ? "重置中…" : "重置桥接"}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </section>
+              </section>
             </div>
           </div>
         )}
       </main>
+
+      {/* Bottom Slim Status Bar: Always-visible Version (Click to Check Update) + Dual Site Links */}
+      <footer className="app-statusbar">
+        <button
+          type="button"
+          className={`statusbar-ver ${availableUpdate ? "has-update" : ""}`}
+          disabled={checkingUpdate}
+          title={
+            availableUpdate
+              ? `发现新版本 v${availableUpdate.version}，点击立即查看并升级`
+              : `当前版本 v${appVersion}，点击检查更新`
+          }
+          onClick={() => {
+            if (availableUpdate) {
+              setUpdateModalOpen(true);
+            } else {
+              handleCheckUpdate();
+            }
+          }}
+        >
+          <span className={`statusbar-dot ${availableUpdate ? "update" : ""}`} />
+          <span>
+            {checkingUpdate
+              ? `v${appVersion} · 检查更新中…`
+              : availableUpdate
+                ? `v${appVersion} → v${availableUpdate.version} 可更新`
+                : `v${appVersion} · 检查更新`}
+          </span>
+        </button>
+        <div className="statusbar-links">
+          <button
+            type="button"
+            className="statusbar-link"
+            title={`打开国内镜像官网：${SITE_URL_CN}`}
+            onClick={() => handleOpenWebsite(SITE_URL_CN)}
+          >
+            🌐 官网
+          </button>
+          <span className="statusbar-sep">·</span>
+          <button
+            type="button"
+            className="statusbar-link"
+            title={`打开 GitHub Pages 国际官网：${SITE_URL_GLOBAL}`}
+            onClick={() => handleOpenWebsite(SITE_URL_GLOBAL)}
+          >
+            国际站 ↗
+          </button>
+        </div>
+      </footer>
 
       {toast && <div className={`toast toast-${toast.tone}`}>{toast.text}</div>}
 
@@ -3588,7 +4497,7 @@ export const App: React.FC = () => {
                       onSelect={(pid) => {
                         const p = settings.profiles.find((x) => x.id === pid);
                         if (!p) return;
-                        const m = p.defaultModel || p.imageModels[0] || p.allModels[0] || "";
+                        const m = pickDefaultImageModel(p);
                         updateSlotSelection(idx, { profileId: pid, model: m });
                       }}
                       onManage={() => {
@@ -3596,15 +4505,25 @@ export const App: React.FC = () => {
                         setTab("suppliers");
                       }}
                     />
-                    <ModelSelect
+                    <ModelPicker
                       key={`${idx}-${eff.profileId}`}
+                      slotVariant
+                      placeholder="选择模型..."
                       selectedModel={eff.model}
+                      enabledModels={slotProf?.enabledImageModels}
+                      customModels={slotProf?.customModels}
                       imageModels={slotProf?.imageModels || []}
                       allModels={slotProf?.allModels || []}
                       loading={!!slotProf && busyModelIds.includes(slotProf.id)}
                       onSelect={(m) =>
                         updateSlotSelection(idx, { profileId: eff.profileId, model: m })
                       }
+                      onManualAdd={(m) => {
+                        if (slotProf) {
+                          handleAddManualModel(slotProf.id, m, "image", false);
+                        }
+                        updateSlotSelection(idx, { profileId: eff.profileId, model: m });
+                      }}
                       onRefresh={() => handleRefreshModels(slotProf || undefined)}
                     />
                     {overridden ? (
@@ -3766,6 +4685,19 @@ export const App: React.FC = () => {
         metadata={availableUpdate}
         onSkip={handleSkipUpdateVersion}
         onClose={() => setUpdateModalOpen(false)}
+      />
+      <ModelManagerModal
+        open={modelManagerOpen}
+        profile={editingProfile}
+        loading={editingBusy}
+        onRefresh={() => editingProfile && handleRefreshModels(editingProfile)}
+        onUpdateProfile={(patch) =>
+          editingProfile && handlePersistProfilePatch(editingProfile.id, patch)
+        }
+        onAddManualModel={(modelId, kind) =>
+          editingProfile && handleAddManualModel(editingProfile.id, modelId, kind, false)
+        }
+        onClose={() => setModelManagerOpen(false)}
       />
     </div>
   );
