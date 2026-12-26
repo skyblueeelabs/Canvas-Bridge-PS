@@ -18,12 +18,16 @@
 ## 界面与效果示例
 
 <p align="center">
-  <img src="./docs/images/showcase-hero.jpg" alt="Photoshop 画布选区捕获与 Canvas Bridge PS 协同示例" width="100%" />
+  <img src="./docs/images/real-workbench.png" alt="Canvas Bridge PS 宽屏双栏工作台真实截图" width="100%" />
 </p>
 
-| 0px 精准局部修图对比 | 宽屏双栏 AI 工作台与收藏画廊 |
-| :---: | :---: |
-| <img src="./docs/images/showcase-precision.jpg" alt="0px 局部修改前后对比" width="100%" /> | <img src="./docs/images/showcase-workbench.jpg" alt="宽屏双栏工作台示例" width="100%" /> |
+| 窄窗伴侣模式（贴身不挡 PS 图层） | 历史收藏分组（Coser 后期 / 人像精修等） | 12 家官方图标与外置刷新模型 |
+| :---: | :---: | :---: |
+| <img src="./docs/images/real-companion.png" alt="窄窗伴侣模式真实截图" width="100%" /> | <img src="./docs/images/real-history.png" alt="历史收藏分组真实截图" width="100%" /> | <img src="./docs/images/real-suppliers.png" alt="供应商管理真实截图" width="100%" /> |
+
+<p align="center">
+  <img src="./docs/images/showcase-precision.jpg" alt="0px 局部修改前后对比" width="88%" />
+</p>
 
 ## 核心能力
 
