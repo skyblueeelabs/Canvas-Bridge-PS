@@ -94,6 +94,7 @@ export const App: React.FC = () => {
   const [multiModelOpen, setMultiModelOpen] = useState(false);
   const [fitMode, setFitMode] = useState<"selection" | "canvas" | "center">("selection");
   const [autoPlace, setAutoPlace] = useState(true);
+  const [lockShapeOnEdit, setLockShapeOnEdit] = useState(true);
 
   // UI feedback states
   const [busyCapture, setBusyCapture] = useState(false);
@@ -126,6 +127,19 @@ export const App: React.FC = () => {
   const [fullImagePreviews, setFullImagePreviews] = useState<Record<string, string>>({});
   const [backupDirDraft, setBackupDirDraft] = useState("");
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+  const [confirmClearPromptOpen, setConfirmClearPromptOpen] = useState(false);
+  const [confirmClearPromptHistoryOpen, setConfirmClearPromptHistoryOpen] = useState(false);
+
+  // Favorite & History grouping states
+  const DEFAULT_FAV_GROUP = "默认收藏";
+  const [historyGroupFilter, setHistoryGroupFilter] = useState<string>("__all__");
+  const [historySearch, setHistorySearch] = useState("");
+  const [lastFavGroup, setLastFavGroup] = useState<string>(DEFAULT_FAV_GROUP);
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [newGroupDraft, setNewGroupDraft] = useState("");
+  const [renamingGroup, setRenamingGroup] = useState<string | null>(null);
+  const [renameGroupDraft, setRenameGroupDraft] = useState("");
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -184,6 +198,7 @@ export const App: React.FC = () => {
         setAppVersion(ver);
         bridgeConnectedRef.current = st.connected;
         setAutoPlace(s.autoPlaceAfterGen);
+        setLockShapeOnEdit(s.lockShapeOnEdit ?? true);
         setFitMode(s.defaultFitMode || "selection");
         const active = s.profiles.find((x) => x.id === s.activeProfileId) || s.profiles[0];
         const polish = s.profiles.find((x) => x.id === s.activePolishProfileId) || active;
@@ -671,7 +686,8 @@ export const App: React.FC = () => {
         sourceName: capture?.docTitle || (refs.length > 0 ? refs[0].name : null),
         slots: count > 1 ? effectiveSlots : undefined,
         autoPlace,
-        fitMode
+        fitMode,
+        lockShape: lockShapeOnEdit
       });
       setSelectedOutputTaskId(created.id);
       const trimmedPrompt = prompt.trim();
@@ -684,6 +700,8 @@ export const App: React.FC = () => {
         },
         ...prev.filter((x) => x.prompt.trim() !== trimmedPrompt)
       ].slice(0, 50));
+      // 同步后端生成的真实历史提示词 ID，确保立即单条删除也能持久化命中
+      api.getPromptHistory().then(setPromptHistory).catch(() => {});
       showToast("已提交生成任务", "info", undefined, false);
     } catch (e) {
       showToast(String(e), "err");
@@ -763,12 +781,193 @@ export const App: React.FC = () => {
         sourceName: t.sourceName ?? null,
         slots: taskSlots.length > 1 ? taskSlots : undefined,
         autoPlace: t.autoPlace ?? autoPlace,
-        fitMode: t.fitMode || fitMode
+        fitMode: t.fitMode || fitMode,
+        lockShape: lockShapeOnEdit
       });
       setSelectedOutputTaskId(retried.id);
       showToast("已重新提交生成任务", "info", undefined, false);
     } catch (e) {
       showToast(`重试失败: ${String(e)}`, "err");
+    }
+  };
+
+  const favoriteGroups = useMemo(() => {
+    const out: string[] = [DEFAULT_FAV_GROUP];
+    const seen = new Set<string>(out);
+    for (const g of settings?.favoriteGroups || []) {
+      const clean = g.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    for (const t of tasks) {
+      if (t.favorite) {
+        const clean = (t.favoriteGroup || "").trim();
+        if (clean && !seen.has(clean)) {
+          seen.add(clean);
+          out.push(clean);
+        }
+      }
+    }
+    return out;
+  }, [settings?.favoriteGroups, tasks]);
+
+  const favoriteStats = useMemo(() => {
+    let total = 0;
+    const byGroup: Record<string, number> = {};
+    for (const t of tasks) {
+      if (t.favorite) {
+        total += 1;
+        const g = (t.favoriteGroup || "").trim() || DEFAULT_FAV_GROUP;
+        byGroup[g] = (byGroup[g] || 0) + 1;
+      }
+    }
+    return { total, byGroup };
+  }, [tasks]);
+
+  const filteredHistoryTasks = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    return tasks.filter((t) => {
+      if (historyGroupFilter === "__favorites__") {
+        if (!t.favorite) return false;
+      } else if (historyGroupFilter !== "__all__") {
+        const g = (t.favoriteGroup || "").trim() || DEFAULT_FAV_GROUP;
+        if (!t.favorite || g !== historyGroupFilter) return false;
+      }
+      if (!q) return true;
+      return (
+        (t.prompt || "").toLowerCase().includes(q) ||
+        (t.model || "").toLowerCase().includes(q) ||
+        (t.profileName || "").toLowerCase().includes(q) ||
+        (t.sourceName || "").toLowerCase().includes(q) ||
+        (t.favoriteGroup || "").toLowerCase().includes(q)
+      );
+    });
+  }, [tasks, historyGroupFilter, historySearch]);
+
+  const groupedFavoriteSections = useMemo(() => {
+    if (historyGroupFilter !== "__favorites__") return [];
+    const map = new Map<string, GenerationTask[]>();
+    for (const g of favoriteGroups) {
+      map.set(g, []);
+    }
+    for (const t of filteredHistoryTasks) {
+      const g = (t.favoriteGroup || "").trim() || DEFAULT_FAV_GROUP;
+      if (!map.has(g)) map.set(g, []);
+      map.get(g)!.push(t);
+    }
+    return Array.from(map.entries())
+      .filter(([, list]) => list.length > 0)
+      .map(([group, items]) => ({ group, items }));
+  }, [historyGroupFilter, favoriteGroups, filteredHistoryTasks]);
+
+  const handleToggleFavorite = async (t: GenerationTask) => {
+    const nextFav = !t.favorite;
+    const defaultTarget =
+      tab === "history" &&
+      historyGroupFilter !== "__all__" &&
+      historyGroupFilter !== "__favorites__"
+        ? historyGroupFilter
+        : lastFavGroup || DEFAULT_FAV_GROUP;
+    const targetGroup = nextFav ? defaultTarget : null;
+    try {
+      const updated = await api.setTaskFavorite(t.id, nextFav, targetGroup);
+      setTasks((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      if (nextFav && updated.favoriteGroup) {
+        setLastFavGroup(updated.favoriteGroup);
+        setSettings((prev) => {
+          if (!prev) return prev;
+          const cur = prev.favoriteGroups || [DEFAULT_FAV_GROUP];
+          if (cur.includes(updated.favoriteGroup!)) return prev;
+          return { ...prev, favoriteGroups: [...cur, updated.favoriteGroup!] };
+        });
+      }
+      showToast(
+        nextFav ? `已收藏到「${updated.favoriteGroup || DEFAULT_FAV_GROUP}」` : "已取消收藏",
+        nextFav ? "ok" : "info",
+        undefined,
+        false
+      );
+    } catch (e) {
+      showToast(`收藏操作失败: ${String(e)}`, "err");
+    }
+  };
+
+  const handleChangeFavoriteGroup = async (t: GenerationTask, group: string) => {
+    const clean = group.trim() || DEFAULT_FAV_GROUP;
+    try {
+      const updated = await api.setTaskFavorite(t.id, true, clean);
+      setTasks((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      setLastFavGroup(clean);
+      setSettings((prev) => {
+        if (!prev) return prev;
+        const cur = prev.favoriteGroups || [DEFAULT_FAV_GROUP];
+        if (cur.includes(clean)) return prev;
+        return { ...prev, favoriteGroups: [...cur, clean] };
+      });
+      showToast(`已移至分组「${clean}」`, "ok", undefined, false);
+    } catch (e) {
+      showToast(`切换分组失败: ${String(e)}`, "err");
+    }
+  };
+
+  const handleCreateFavoriteGroup = async () => {
+    const name = newGroupDraft.trim();
+    if (!name) return;
+    try {
+      const groups = await api.createFavoriteGroup(name);
+      setSettings((prev) => (prev ? { ...prev, favoriteGroups: groups } : prev));
+      setLastFavGroup(name);
+      setHistoryGroupFilter(name);
+      setNewGroupDraft("");
+      setCreatingGroup(false);
+      showToast(`已新建分组「${name}」`, "ok", undefined, false);
+    } catch (e) {
+      showToast(`新建分组失败: ${String(e)}`, "err");
+    }
+  };
+
+  const handleRenameFavoriteGroup = async (oldName: string) => {
+    const nextName = renameGroupDraft.trim();
+    if (!nextName || nextName === oldName) {
+      setRenamingGroup(null);
+      return;
+    }
+    try {
+      const groups = await api.renameFavoriteGroup(oldName, nextName);
+      setSettings((prev) => (prev ? { ...prev, favoriteGroups: groups } : prev));
+      setTasks((prev) =>
+        prev.map((t) =>
+          t.favorite && t.favoriteGroup === oldName ? { ...t, favoriteGroup: nextName } : t
+        )
+      );
+      if (historyGroupFilter === oldName) setHistoryGroupFilter(nextName);
+      if (lastFavGroup === oldName) setLastFavGroup(nextName);
+      setRenamingGroup(null);
+      setRenameGroupDraft("");
+      showToast(`已重命名为「${nextName}」`, "ok", undefined, false);
+    } catch (e) {
+      showToast(`重命名失败: ${String(e)}`, "err");
+    }
+  };
+
+  const handleDeleteFavoriteGroup = async (name: string) => {
+    try {
+      const groups = await api.deleteFavoriteGroup(name);
+      setSettings((prev) => (prev ? { ...prev, favoriteGroups: groups } : prev));
+      setTasks((prev) =>
+        prev.map((t) =>
+          t.favorite && t.favoriteGroup === name
+            ? { ...t, favoriteGroup: DEFAULT_FAV_GROUP }
+            : t
+        )
+      );
+      if (historyGroupFilter === name) setHistoryGroupFilter("__favorites__");
+      if (lastFavGroup === name) setLastFavGroup(DEFAULT_FAV_GROUP);
+      showToast(`已删除分组「${name}」，组内收藏已移回「${DEFAULT_FAV_GROUP}」`, "info", undefined, false);
+    } catch (e) {
+      showToast(`删除分组失败: ${String(e)}`, "err");
     }
   };
 
@@ -1035,7 +1234,8 @@ export const App: React.FC = () => {
         prompt: prompt.trim(),
         model: selectedModel.trim(),
         polishModel: polishProfile.polishModel.trim(),
-        isEdit: !!(capture || refs.length > 0)
+        isEdit: !!(capture || refs.length > 0),
+        lockShape: lockShapeOnEdit
       });
       setPrompt(polished);
       showToast("提示词已 AI 润饰", "ok", undefined, false);
@@ -1594,6 +1794,24 @@ export const App: React.FC = () => {
                   >
                     + 存预设
                   </button>
+                  {presets.length < 8 && (
+                    <button
+                      type="button"
+                      className="link-btn"
+                      title="补回内置的 8 个常用局部修图预设（不会覆盖你自定义保存的预设）"
+                      onClick={async () => {
+                        try {
+                          const merged = await api.resetDefaultPresets();
+                          setPresets(merged);
+                          showToast("已补全内置修图预设", "ok", undefined, false);
+                        } catch (e) {
+                          showToast(`恢复预设失败: ${String(e)}`, "err");
+                        }
+                      }}
+                    >
+                      恢复内置
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="link-btn"
@@ -1603,7 +1821,11 @@ export const App: React.FC = () => {
                     历史提示词{promptHistory.length > 0 ? ` (${promptHistory.length})` : ""}
                   </button>
                   {prompt && (
-                    <button type="button" className="link-btn" onClick={() => setPrompt("")}>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => setConfirmClearPromptOpen(true)}
+                    >
                       清空
                     </button>
                   )}
@@ -1633,7 +1855,7 @@ export const App: React.FC = () => {
                       <button
                         type="button"
                         className="link-btn"
-                        onClick={handleClearPromptHistory}
+                        onClick={() => setConfirmClearPromptHistoryOpen(true)}
                       >
                         清空历史
                       </button>
@@ -1646,22 +1868,40 @@ export const App: React.FC = () => {
                   ) : (
                     <div className="prompt-history-list">
                       {promptHistory.map((h) => (
-                        <button
-                          key={h.id}
-                          type="button"
-                          className="prompt-history-item"
-                          title={h.prompt}
-                          onClick={() => {
-                            setPrompt(h.prompt);
-                            setShowPromptHistory(false);
-                          }}
-                        >
-                          <span className="prompt-history-text">{h.prompt}</span>
-                          <span className="prompt-history-meta">
-                            <span>{formatPromptHistoryTime(h.createdAt)}</span>
-                            {h.model && <span>· {h.model}</span>}
-                          </span>
-                        </button>
+                        <div key={h.id} className="prompt-history-row">
+                          <button
+                            type="button"
+                            className="prompt-history-item"
+                            title={h.prompt}
+                            onClick={() => {
+                              setPrompt(h.prompt);
+                              setShowPromptHistory(false);
+                            }}
+                          >
+                            <span className="prompt-history-text">{h.prompt}</span>
+                            <span className="prompt-history-meta">
+                              <span>{formatPromptHistoryTime(h.createdAt)}</span>
+                              {h.model && <span>· {h.model}</span>}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="prompt-history-del"
+                            title="删除这条历史提示词"
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              try {
+                                await api.deletePromptHistoryItem(h.id);
+                                setPromptHistory((prev) => prev.filter((x) => x.id !== h.id));
+                                showToast("已删除该条历史提示词", "info", undefined, false);
+                              } catch (err) {
+                                showToast(`删除失败: ${String(err)}`, "err");
+                              }
+                            }}
+                          >
+                            ×
+                          </button>
+                        </div>
                       ))}
                     </div>
                   )}
@@ -1781,19 +2021,37 @@ export const App: React.FC = () => {
                 </div>
 
                 <div className="row between wrap gap-6">
-                  <label className="check-label">
-                    <input
-                      type="checkbox"
-                      checked={autoPlace}
-                      onChange={(e) => {
-                        setAutoPlace(e.target.checked);
-                        if (settings) {
-                          persistSettings({ ...settings, autoPlaceAfterGen: e.target.checked }, true);
-                        }
-                      }}
-                    />
-                    <span>出图后自动回贴 PS</span>
-                  </label>
+                  <div className="row wrap gap-8">
+                    <label className="check-label">
+                      <input
+                        type="checkbox"
+                        checked={autoPlace}
+                        onChange={(e) => {
+                          setAutoPlace(e.target.checked);
+                          if (settings) {
+                            persistSettings({ ...settings, autoPlaceAfterGen: e.target.checked }, true);
+                          }
+                        }}
+                      />
+                      <span>出图后自动回贴 PS</span>
+                    </label>
+                    <label
+                      className="check-label"
+                      title="局部修图 / 图生图时，自动向模型附加防变形、锁轮廓、保原画风与保边缘对齐约束（不改写提示词框原文）"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={lockShapeOnEdit}
+                        onChange={(e) => {
+                          setLockShapeOnEdit(e.target.checked);
+                          if (settings) {
+                            persistSettings({ ...settings, lockShapeOnEdit: e.target.checked }, true);
+                          }
+                        }}
+                      />
+                      <span>锁形保边</span>
+                    </label>
+                  </div>
                   <div className="segmented compact">
                     <button
                       type="button"
@@ -1861,18 +2119,35 @@ export const App: React.FC = () => {
                 onOpenTaskFolder={handleOpenTaskFolder}
                 onReuse={handleReuseTask}
                 onGoHistory={() => setTab("history")}
+                favoriteGroups={favoriteGroups}
+                onToggleFavorite={handleToggleFavorite}
+                onChangeFavoriteGroup={handleChangeFavoriteGroup}
               />
             ) : (
               workspaceTasks.length > 0 && (
                 <section className="workspace-feed stack gap-8">
                 {workspaceTasks.map((t) => (
-                  <div key={t.id} className={`task-card status-${t.status}`}>
+                  <div key={t.id} className={`task-card status-${t.status} ${t.favorite ? "is-favorite" : ""}`}>
                     <div className="row between gap-6">
                       <div className="task-title-wrap">
                         <strong className="task-model">{t.model}</strong>
                         <span className={`tag tag-${t.status}`}>{t.statusText}</span>
                       </div>
                       <div className="row gap-4">
+                        {t.favorite && (
+                          <select
+                            className="fav-group-select"
+                            title="切换收藏分组"
+                            value={t.favoriteGroup || DEFAULT_FAV_GROUP}
+                            onChange={(e) => handleChangeFavoriteGroup(t, e.target.value)}
+                          >
+                            {favoriteGroups.map((g) => (
+                              <option key={g} value={g}>
+                                {g}
+                              </option>
+                            ))}
+                          </select>
+                        )}
                         {t.results.length > 0 && (
                           <button
                             type="button"
@@ -1918,11 +2193,28 @@ export const App: React.FC = () => {
                       <div className="result-grid">
                         {t.results.map((img) => (
                           <div key={img.id} className="result-tile">
-                            <img
-                              src={img.previewDataUrl}
-                              alt="result"
-                              onClick={() => setCompareState({ open: true, image: img, task: t })}
-                            />
+                            <div className="result-thumb-wrap">
+                              <img
+                                src={img.previewDataUrl}
+                                alt="result"
+                                onClick={() => setCompareState({ open: true, image: img, task: t })}
+                              />
+                              <button
+                                type="button"
+                                className={`tile-fav-btn ${t.favorite ? "active" : ""}`}
+                                title={
+                                  t.favorite
+                                    ? `已收藏到「${t.favoriteGroup || DEFAULT_FAV_GROUP}」，点击取消收藏`
+                                    : "收藏当前提示词与模型组合"
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleToggleFavorite(t);
+                                }}
+                              >
+                                {t.favorite ? "★" : "☆"}
+                              </button>
+                            </div>
                             {img.model && img.model !== t.model && (
                               <span className="result-model" title={`${img.providerName || ""} · ${img.model}`}>
                                 {img.model}
@@ -1967,8 +2259,10 @@ export const App: React.FC = () => {
 
         {tab === "history" && (
           <div className="stack gap-8 history-tab-wrap">
-            <div className="row between">
-              <span className="label">生成记录（保留最近 80 条）</span>
+            <div className="row between wrap gap-6">
+              <span className="label">
+                生成记录（保留最近 80 条未收藏 · 收藏永久保留）
+              </span>
               <div className="row gap-4">
                 <button
                   type="button"
@@ -1981,6 +2275,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className={`btn btn-xs ${confirmClearHistory ? "btn-danger" : "btn-ghost"}`}
+                  title="清空未收藏的已完成历史（已收藏与运行中记录会自动保留）"
                   onClick={async () => {
                     if (!confirmClearHistory) {
                       setConfirmClearHistory(true);
@@ -1995,26 +2290,374 @@ export const App: React.FC = () => {
                     }
                     setConfirmClearHistory(false);
                     await api.clearHistory();
-                    setTasks((prev) => prev.filter((t) => t.status === "running"));
-                    showToast("已清空已完成历史（已归档备份图保留）", "info");
+                    setTasks((prev) =>
+                      prev.filter(
+                        (t) => t.favorite || t.status === "running" || t.status === "pending"
+                      )
+                    );
+                    showToast("已清空未收藏历史（收藏记录与备份图已保留）", "info");
                   }}
                 >
                   {confirmClearHistory ? "确认清空？" : "清空历史"}
                 </button>
               </div>
             </div>
-            {tasks.length === 0 ? (
-              <div className="empty-box">暂无生成历史记录。</div>
+
+            {/* 历史分组筛选与搜索条 */}
+            <div className="history-toolbar card">
+              <div className="history-group-bar">
+                <button
+                  type="button"
+                  className={`group-pill ${historyGroupFilter === "__all__" ? "active" : ""}`}
+                  onClick={() => setHistoryGroupFilter("__all__")}
+                >
+                  <span>全部</span>
+                  <span className="group-pill-count">{tasks.length}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`group-pill is-fav-pill ${historyGroupFilter === "__favorites__" ? "active" : ""}`}
+                  onClick={() => setHistoryGroupFilter("__favorites__")}
+                >
+                  <span>★ 全部收藏</span>
+                  <span className="group-pill-count">{favoriteStats.total}</span>
+                </button>
+                <span className="group-divider" />
+                {favoriteGroups.map((g) => {
+                  const active = historyGroupFilter === g;
+                  const cnt = favoriteStats.byGroup[g] || 0;
+                  return (
+                    <button
+                      key={g}
+                      type="button"
+                      className={`group-pill ${active ? "active" : ""}`}
+                      onClick={() => {
+                        setHistoryGroupFilter(g);
+                        setLastFavGroup(g);
+                      }}
+                    >
+                      <span>{g}</span>
+                      <span className="group-pill-count">{cnt}</span>
+                    </button>
+                  );
+                })}
+                {creatingGroup ? (
+                  <div className="group-inline-editor">
+                    <input
+                      className="input group-inline-input"
+                      placeholder="输入分组名（如 人像 / 美甲）"
+                      value={newGroupDraft}
+                      maxLength={24}
+                      autoFocus
+                      onChange={(e) => setNewGroupDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") handleCreateFavoriteGroup();
+                        if (e.key === "Escape") {
+                          setCreatingGroup(false);
+                          setNewGroupDraft("");
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      onClick={handleCreateFavoriteGroup}
+                    >
+                      确定
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      onClick={() => {
+                        setCreatingGroup(false);
+                        setNewGroupDraft("");
+                      }}
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="group-pill group-pill-add"
+                    onClick={() => setCreatingGroup(true)}
+                  >
+                    ＋ 新建分组
+                  </button>
+                )}
+              </div>
+
+              <div className="history-subbar">
+                <input
+                  className="input history-search-input"
+                  placeholder="搜索提示词、模型名或来源文件名..."
+                  value={historySearch}
+                  onChange={(e) => setHistorySearch(e.target.value)}
+                />
+                {historyGroupFilter !== "__all__" &&
+                  historyGroupFilter !== "__favorites__" &&
+                  historyGroupFilter !== DEFAULT_FAV_GROUP && (
+                    <div className="row gap-4">
+                      {renamingGroup === historyGroupFilter ? (
+                        <div className="group-inline-editor">
+                          <input
+                            className="input group-inline-input"
+                            value={renameGroupDraft}
+                            maxLength={24}
+                            autoFocus
+                            onChange={(e) => setRenameGroupDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") handleRenameFavoriteGroup(historyGroupFilter);
+                              if (e.key === "Escape") setRenamingGroup(null);
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-primary"
+                            onClick={() => handleRenameFavoriteGroup(historyGroupFilter)}
+                          >
+                            保存
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ghost"
+                            onClick={() => setRenamingGroup(null)}
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            onClick={() => {
+                              setRenamingGroup(historyGroupFilter);
+                              setRenameGroupDraft(historyGroupFilter);
+                            }}
+                          >
+                            重命名分组
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ghost"
+                            title="删除该分组，组内收藏会保留并移回「默认收藏」"
+                            onClick={() => handleDeleteFavoriteGroup(historyGroupFilter)}
+                          >
+                            删除分组
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+              </div>
+            </div>
+
+            {filteredHistoryTasks.length === 0 ? (
+              <div className="empty-box">
+                {tasks.length === 0
+                  ? "暂无生成历史记录。"
+                  : historyGroupFilter === "__favorites__"
+                    ? "还没有收藏记录，在生成结果图片右上角点 ☆ 即可一键收藏好用的提示词与模型。"
+                    : historyGroupFilter !== "__all__"
+                      ? `分组「${historyGroupFilter}」下暂无收藏记录。`
+                      : "没有匹配当前搜索条件的记录。"}
+              </div>
+            ) : historyGroupFilter === "__favorites__" ? (
+              <div className="stack gap-10">
+                {groupedFavoriteSections.map(({ group, items }) => {
+                  const collapsed = !!collapsedGroups[group];
+                  return (
+                    <div key={group} className="history-group-section">
+                      <button
+                        type="button"
+                        className="history-group-header"
+                        onClick={() =>
+                          setCollapsedGroups((prev) => ({ ...prev, [group]: !prev[group] }))
+                        }
+                      >
+                        <div className="row gap-6">
+                          <span className="history-group-caret">{collapsed ? "▸" : "▾"}</span>
+                          <span className="history-group-star">★</span>
+                          <strong>{group}</strong>
+                          <span className="group-pill-count">{items.length}</span>
+                        </div>
+                        <span className="muted-xs">{collapsed ? "点击展开" : "点击收起"}</span>
+                      </button>
+                      {!collapsed && (
+                        <div className="history-grid">
+                          {items.map((t) => (
+                            <div
+                              key={t.id}
+                              className={`task-card status-${t.status} ${t.favorite ? "is-favorite" : ""}`}
+                            >
+                              <div className="row between gap-6">
+                                <div className="task-title-wrap">
+                                  <strong className="task-model">{t.model}</strong>
+                                  <span className={`tag tag-${t.status}`}>{t.statusText}</span>
+                                </div>
+                                <div className="row wrap gap-4">
+                                  <button
+                                    type="button"
+                                    className={`btn btn-xs ${t.favorite ? "btn-fav-active" : ""}`}
+                                    title={t.favorite ? "取消收藏" : "收藏提示词与模型"}
+                                    onClick={() => handleToggleFavorite(t)}
+                                  >
+                                    {t.favorite ? "★" : "☆"}
+                                  </button>
+                                  {t.favorite && (
+                                    <select
+                                      className="fav-group-select"
+                                      title="移动到其他分组"
+                                      value={t.favoriteGroup || DEFAULT_FAV_GROUP}
+                                      onChange={(e) => handleChangeFavoriteGroup(t, e.target.value)}
+                                    >
+                                      {favoriteGroups.map((g) => (
+                                        <option key={g} value={g}>
+                                          {g}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  )}
+                                  {t.results.length > 0 && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-xs btn-tint"
+                                      title="同时查看全部生成图"
+                                      onClick={() => setOverviewTask(t)}
+                                    >
+                                      总览
+                                    </button>
+                                  )}
+                                  {(t.status === "failed" || t.status === "cancelled" || !!t.error) && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-xs btn-sky"
+                                      title="按原提示词、捕获图与模型重新提交"
+                                      onClick={() => handleRetryTask(t)}
+                                    >
+                                      重试
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs"
+                                    title="打开这条记录对应的备份文件夹"
+                                    onClick={() => handleOpenTaskFolder(t)}
+                                  >
+                                    文件夹
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs"
+                                    onClick={() => handleReuseTask(t)}
+                                  >
+                                    复用
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs btn-ghost"
+                                    title="删除这条生成记录"
+                                    onClick={() => handleDeleteTask(t)}
+                                  >
+                                    删除
+                                  </button>
+                                </div>
+                              </div>
+                              <div className="task-prompt">{t.prompt}</div>
+                              {t.error && <div className="task-error">{t.error}</div>}
+                              {t.results.length > 0 && (
+                                <div className="result-grid">
+                                  {t.results.map((img) => (
+                                    <div key={img.id} className="result-tile">
+                                      <div className="result-thumb-wrap">
+                                        <img
+                                          src={img.previewDataUrl}
+                                          alt="result"
+                                          onClick={() =>
+                                            setCompareState({ open: true, image: img, task: t })
+                                          }
+                                        />
+                                        <button
+                                          type="button"
+                                          className={`tile-fav-btn ${t.favorite ? "active" : ""}`}
+                                          title={t.favorite ? "取消收藏" : "收藏提示词与模型"}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            handleToggleFavorite(t);
+                                          }}
+                                        >
+                                          {t.favorite ? "★" : "☆"}
+                                        </button>
+                                      </div>
+                                      {img.model && img.model !== t.model && (
+                                        <span
+                                          className="result-model"
+                                          title={`${img.providerName || ""} · ${img.model}`}
+                                        >
+                                          {img.model}
+                                        </span>
+                                      )}
+                                      <div className="result-actions">
+                                        <button
+                                          type="button"
+                                          className="btn btn-xs btn-primary"
+                                          onClick={() => handlePlace(t, img)}
+                                        >
+                                          回贴 PS
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             ) : (
               <div className="history-grid">
-              {tasks.map((t) => (
-                <div key={t.id} className={`task-card status-${t.status}`}>
+              {filteredHistoryTasks.map((t) => (
+                <div
+                  key={t.id}
+                  className={`task-card status-${t.status} ${t.favorite ? "is-favorite" : ""}`}
+                >
                   <div className="row between gap-6">
                     <div className="task-title-wrap">
                       <strong className="task-model">{t.model}</strong>
                       <span className={`tag tag-${t.status}`}>{t.statusText}</span>
                     </div>
-                    <div className="row gap-4">
+                    <div className="row wrap gap-4">
+                      <button
+                        type="button"
+                        className={`btn btn-xs ${t.favorite ? "btn-fav-active" : ""}`}
+                        title={
+                          t.favorite
+                            ? `已收藏到「${t.favoriteGroup || DEFAULT_FAV_GROUP}」，点击取消`
+                            : "收藏当前提示词与模型组合"
+                        }
+                        onClick={() => handleToggleFavorite(t)}
+                      >
+                        {t.favorite ? "★" : "☆"}
+                      </button>
+                      {t.favorite && (
+                        <select
+                          className="fav-group-select"
+                          title="切换收藏分组"
+                          value={t.favoriteGroup || DEFAULT_FAV_GROUP}
+                          onChange={(e) => handleChangeFavoriteGroup(t, e.target.value)}
+                        >
+                          {favoriteGroups.map((g) => (
+                            <option key={g} value={g}>
+                              {g}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                       {t.results.length > 0 && (
                         <button
                           type="button"
@@ -2066,11 +2709,28 @@ export const App: React.FC = () => {
                     <div className="result-grid">
                       {t.results.map((img) => (
                         <div key={img.id} className="result-tile">
-                          <img
-                            src={img.previewDataUrl}
-                            alt="result"
-                            onClick={() => setCompareState({ open: true, image: img, task: t })}
-                          />
+                          <div className="result-thumb-wrap">
+                            <img
+                              src={img.previewDataUrl}
+                              alt="result"
+                              onClick={() => setCompareState({ open: true, image: img, task: t })}
+                            />
+                            <button
+                              type="button"
+                              className={`tile-fav-btn ${t.favorite ? "active" : ""}`}
+                              title={
+                                t.favorite
+                                  ? `已收藏到「${t.favoriteGroup || DEFAULT_FAV_GROUP}」，点击取消`
+                                  : "收藏当前提示词与模型组合"
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleToggleFavorite(t);
+                              }}
+                            >
+                              {t.favorite ? "★" : "☆"}
+                            </button>
+                          </div>
                           {img.model && img.model !== t.model && (
                             <span className="result-model" title={`${img.providerName || ""} · ${img.model}`}>
                               {img.model}
@@ -2257,6 +2917,30 @@ export const App: React.FC = () => {
                     </button>
                   </div>
                 </label>
+
+                <div className="supplier-refresh-bar">
+                  <div className="supplier-refresh-info">
+                    <strong>模型列表</strong>
+                    <span className="muted-xs">
+                      {editingProfile.allModels.length > 0
+                        ? `已缓存 ${editingProfile.imageModels.length} 个生图 / ${editingProfile.allModels.length} 个全部模型`
+                        : "填好接口地址与 API Key 后点击右侧刷新获取模型"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-tint"
+                    disabled={
+                      editingBusy ||
+                      !editingProfile.baseUrl.trim() ||
+                      !editingProfile.apiKey.trim()
+                    }
+                    title="直接向该供应商拉取最新可用模型列表"
+                    onClick={() => handleRefreshModels(editingProfile)}
+                  >
+                    {editingBusy ? "拉取中…" : "↻ 刷新模型"}
+                  </button>
+                </div>
 
                 {editingProfile.supportsImage && (
                   <div className="field">
@@ -2943,6 +3627,99 @@ export const App: React.FC = () => {
             </div>
 
             <div className="slot-tip">未单独设置的行会跟随顶部当前生图供应商与模型。</div>
+          </div>
+        </div>
+      )}
+
+      {confirmClearPromptOpen && (
+        <div
+          className="modal-overlay modal-overlay-top"
+          onMouseDown={() => setConfirmClearPromptOpen(false)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setConfirmClearPromptOpen(false);
+          }}
+        >
+          <div className="modal-sheet confirm-sheet" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <strong>确认清空提示词？</strong>
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={() => setConfirmClearPromptOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <p className="confirm-desc">
+              当前输入框中有 {prompt.trim().length} 字提示词，清空后将无法撤销：
+            </p>
+            <div className="confirm-prompt-preview">{prompt}</div>
+            <div className="row end gap-6">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setConfirmClearPromptOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                autoFocus
+                onClick={() => {
+                  setPrompt("");
+                  setConfirmClearPromptOpen(false);
+                }}
+              >
+                确认清空
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmClearPromptHistoryOpen && (
+        <div
+          className="modal-overlay modal-overlay-top"
+          onMouseDown={() => setConfirmClearPromptHistoryOpen(false)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setConfirmClearPromptHistoryOpen(false);
+          }}
+        >
+          <div className="modal-sheet confirm-sheet" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <strong>确认清空全部历史提示词？</strong>
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={() => setConfirmClearPromptHistoryOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <p className="confirm-desc">
+              当前共保存了 {promptHistory.length} 条历史提示词，清空后将无法恢复（生成记录与收藏不受影响）。
+            </p>
+            <div className="row end gap-6">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setConfirmClearPromptHistoryOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                autoFocus
+                onClick={async () => {
+                  setConfirmClearPromptHistoryOpen(false);
+                  await handleClearPromptHistory();
+                }}
+              >
+                确认清空
+              </button>
+            </div>
           </div>
         </div>
       )}

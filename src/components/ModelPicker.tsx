@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 const CHAT_EXCLUDED = [
   "embedding", "whisper", "tts", "audio", "asr", "moderation", "transcribe", "realtime",
@@ -47,7 +47,35 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
   const [keyword, setKeyword] = useState("");
   const [showAll, setShowAll] = useState(false);
   const [manualInput, setManualInput] = useState("");
+  const [menuPos, setMenuPos] = useState<{ openUp: boolean; maxHeight: number }>({
+    openUp: false,
+    maxHeight: 340
+  });
   const rootRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const updatePosition = () => {
+      const el = rootRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom - 12;
+      const spaceAbove = rect.top - 12;
+      const openUp = spaceBelow < 310 && spaceAbove > spaceBelow;
+      const avail = openUp ? spaceAbove : spaceBelow;
+      setMenuPos({
+        openUp,
+        maxHeight: Math.max(180, Math.min(360, Math.floor(avail)))
+      });
+    };
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -127,7 +155,12 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
       </button>
 
       {open && (
-        <div className={`dropdown-menu ${slotVariant ? "model-select-menu" : "model-menu"}`}>
+        <div
+          className={`dropdown-menu ${slotVariant ? "model-select-menu" : "model-menu"} ${
+            menuPos.openUp ? "open-up" : ""
+          }`}
+          style={{ maxHeight: `${menuPos.maxHeight}px` }}
+        >
           <div className="model-menu-top">
             <input
               className="input input-sm"

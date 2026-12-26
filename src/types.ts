@@ -60,6 +60,8 @@ export interface AppSettings {
   updateSource?: UpdateSource;
   skippedUpdateVersion?: string;
   lastUpdateCheckAt?: string | null;
+  favoriteGroups?: string[];
+  lockShapeOnEdit?: boolean;
 }
 
 export interface SelectionBounds {
@@ -149,6 +151,7 @@ export interface GenerateRequest {
   slots?: GenerationSlot[];
   autoPlace: boolean;
   fitMode: string;
+  lockShape?: boolean;
 }
 
 export type TaskStatus = "pending" | "running" | "succeeded" | "failed" | "cancelled";
@@ -185,6 +188,8 @@ export interface GenerationTask {
   fitMode: string;
   placed: boolean;
   durationMs?: number | null;
+  favorite?: boolean;
+  favoriteGroup?: string;
 }
 
 export interface ApiConfigImportResult {

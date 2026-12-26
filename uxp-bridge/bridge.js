@@ -72,20 +72,48 @@
     });
   }
 
-  function toPx(val) {
-    if (typeof val === "number") return Math.round(val);
-    if (val && typeof val._value === "number") return Math.round(val._value);
-    if (val && typeof val.value === "number") return Math.round(val.value);
-    return Number(val) || 0;
+  function toPxExact(val, resolution) {
+    const res = Number(resolution) > 0 ? Number(resolution) : 72;
+    if (typeof val === "number") return val;
+    if (val && typeof val === "object") {
+      const num =
+        typeof val._value === "number"
+          ? val._value
+          : typeof val.value === "number"
+            ? val.value
+            : Number(val);
+      if (!Number.isFinite(num)) return 0;
+      const unit = String(val._unit || val.unit || "").toLowerCase();
+      if (!unit || unit.includes("pixel")) return num;
+      if (unit.includes("point") || unit.includes("distance")) return (num * res) / 72;
+      if (unit.includes("inch")) return num * res;
+      if (unit.includes("centimeter") || unit === "cm") return (num * res) / 2.54;
+      if (unit.includes("millimeter") || unit === "mm") return (num * res) / 25.4;
+      return num;
+    }
+    const n = Number(val);
+    return Number.isFinite(n) ? n : 0;
   }
 
-  function readBounds(b) {
+  function toPx(val, resolution) {
+    return Math.round(toPxExact(val, resolution));
+  }
+
+  function readBounds(b, resolution) {
     if (!b) return null;
-    const left = toPx(b.left);
-    const top = toPx(b.top);
-    const right = toPx(b.right);
-    const bottom = toPx(b.bottom);
+    const left = toPxExact(b.left, resolution);
+    const top = toPxExact(b.top, resolution);
+    const right = toPxExact(b.right, resolution);
+    const bottom = toPxExact(b.bottom, resolution);
     if (right <= left || bottom <= top) return null;
+    return { left, top, right, bottom, width: right - left, height: bottom - top };
+  }
+
+  function clampBoundsToDoc(b, docW, docH) {
+    const left = Math.max(0, Math.min(docW - 1, Math.round(b.left)));
+    const top = Math.max(0, Math.min(docH - 1, Math.round(b.top)));
+    const right = Math.max(left + 1, Math.min(docW, Math.round(b.right)));
+    const bottom = Math.max(top + 1, Math.min(docH, Math.round(b.bottom)));
     return { left, top, right, bottom, width: right - left, height: bottom - top };
   }
 
@@ -95,16 +123,18 @@
       if (docText) docText.textContent = "当前文档：未打开";
       return { hasDocument: false };
     }
+    const resolution = Number(doc.resolution) || 72;
+    const width = toPx(doc.width, resolution);
+    const height = toPx(doc.height, resolution);
     let selBounds = null;
     try {
       if (doc.selection && doc.selection.bounds) {
-        selBounds = readBounds(doc.selection.bounds);
+        const rawSel = readBounds(doc.selection.bounds, resolution);
+        if (rawSel) selBounds = clampBoundsToDoc(rawSel, width, height);
       }
     } catch (_) {
       selBounds = null;
     }
-    const width = toPx(doc.width);
-    const height = toPx(doc.height);
     const title = String(doc.title || "Untitled");
     if (docText) {
       docText.textContent = `文档：${title} (${width}×${height}${selBounds ? " · 有选区" : ""})`;
@@ -115,7 +145,7 @@
       title,
       width,
       height,
-      resolution: Number(doc.resolution) || 72,
+      resolution,
       hasSelection: !!selBounds,
       selectionBounds: selBounds
     };
@@ -137,20 +167,10 @@
         throw new Error("当前文档没有活动选区，请先框选区域或切换为整图捕获");
       }
       useSelection = true;
-      srcBounds = {
-        left: snap.selectionBounds.left,
-        top: snap.selectionBounds.top,
-        right: snap.selectionBounds.right,
-        bottom: snap.selectionBounds.bottom
-      };
+      srcBounds = clampBoundsToDoc(snap.selectionBounds, snap.width, snap.height);
     } else if (mode === "auto" && snap.selectionBounds) {
       useSelection = true;
-      srcBounds = {
-        left: snap.selectionBounds.left,
-        top: snap.selectionBounds.top,
-        right: snap.selectionBounds.right,
-        bottom: snap.selectionBounds.bottom
-      };
+      srcBounds = clampBoundsToDoc(snap.selectionBounds, snap.width, snap.height);
     }
 
     const srcW = Math.max(1, srcBounds.right - srcBounds.left);
@@ -307,83 +327,247 @@
     await file.write(arrayBuf, { format: formats.binary });
     const token = lfs.createSessionToken(file);
 
-    const docW = toPx(doc.width);
-    const docH = toPx(doc.height);
+    const docRes = Number(doc.resolution) || 72;
+    const docW = toPx(doc.width, docRes);
+    const docH = toPx(doc.height, docRes);
     let placedLayerId = null;
+    let placedBounds = null;
+    let targetBox = null;
+    let deltaInfo = null;
 
-    await core.executeAsModal(async () => {
+    async function scaleLayerInPlace(scaleX, scaleY) {
+      // 仅执行缩放（offset 固定为 0，彻底规避非 72 DPI 文档下 batchPlay transform offset 的 DPI 乘数偏移 Bug）
       await action.batchPlay(
         [
           {
-            _obj: "placeEvent",
-            null: { _path: token, _kind: "local" },
+            _obj: "transform",
+            _target: [{ _ref: "layer", _enum: "ordinal", _value: "targetEnum" }],
             freeTransformCenterState: { _enum: "quadCenterState", _value: "QCSAverage" },
             offset: {
               _obj: "offset",
               horizontal: { _unit: "pixelsUnit", _value: 0 },
               vertical: { _unit: "pixelsUnit", _value: 0 }
+            },
+            width: { _unit: "percentUnit", _value: scaleX },
+            height: { _unit: "percentUnit", _value: scaleY },
+            linked: false,
+            interfaceIconFrameDimmed: { _enum: "interpolationType", _value: "bicubicAutomatic" }
+          }
+        ],
+        {}
+      );
+    }
+
+    async function moveLayerPixels(layer, dx, dy) {
+      if (Math.abs(dx) < 0.25 && Math.abs(dy) < 0.25) return;
+      if (typeof layer.translate === "function") {
+        try {
+          await layer.translate(dx, dy);
+          return;
+        } catch (_) {}
+      }
+      // 兜底：若 DOM translate 不可用，按 72/docRes 修正 batchPlay move 偏移
+      const factor = 72 / docRes;
+      await action.batchPlay(
+        [
+          {
+            _obj: "move",
+            _target: [{ _ref: "layer", _enum: "ordinal", _value: "targetEnum" }],
+            to: {
+              _obj: "offset",
+              horizontal: { _unit: "pixelsUnit", _value: dx * factor },
+              vertical: { _unit: "pixelsUnit", _value: dy * factor }
             }
           }
         ],
         {}
       );
+    }
 
-      const layer = app.activeDocument.activeLayers && app.activeDocument.activeLayers[0];
-      if (!layer) return;
-      placedLayerId = layer.id;
-      try { layer.name = layerName; } catch (_) {}
-
-      let desired = null;
-      if (fitMode === "selection" && targetBounds && targetBounds.right > targetBounds.left && targetBounds.bottom > targetBounds.top) {
-        desired = targetBounds;
-      } else if (fitMode === "canvas") {
-        desired = { left: 0, top: 0, right: docW, bottom: docH };
-      }
-
-      if (desired) {
-        const cur = readBounds(layer.boundsNoEffects || layer.bounds);
-        if (cur && cur.width > 0 && cur.height > 0) {
-          const wantW = desired.right - desired.left;
-          const wantH = desired.bottom - desired.top;
-          let scaleX = (wantW / cur.width) * 100;
-          let scaleY = (wantH / cur.height) * 100;
-          if (preserveAspect) {
-            const uniform = Math.min(scaleX, scaleY);
-            scaleX = uniform;
-            scaleY = uniform;
-          }
-          const curCx = cur.left + cur.width / 2;
-          const curCy = cur.top + cur.height / 2;
-          const wantCx = desired.left + wantW / 2;
-          const wantCy = desired.top + wantH / 2;
-          const dx = wantCx - curCx;
-          const dy = wantCy - curCy;
-
+    await core.executeAsModal(async () => {
+      // 若当前存在活动选区，先暂存到临时通道并取消选区，防止 placeEvent 受选区蒙版/中心偏移干扰，结束后原样恢复
+      const tmpChanName = `__cb_sel_${Date.now()}`;
+      let savedSelection = false;
+      try {
+        if (doc.selection && doc.selection.bounds) {
           await action.batchPlay(
             [
               {
-                _obj: "transform",
-                _target: [{ _ref: "layer", _enum: "ordinal", _value: "targetEnum" }],
-                freeTransformCenterState: { _enum: "quadCenterState", _value: "QCSAverage" },
-                offset: {
-                  _obj: "offset",
-                  horizontal: { _unit: "pixelsUnit", _value: dx },
-                  vertical: { _unit: "pixelsUnit", _value: dy }
-                },
-                width: { _unit: "percentUnit", _value: scaleX },
-                height: { _unit: "percentUnit", _value: scaleY },
-                interfaceIconFrameDimmed: { _enum: "interpolationType", _value: "bicubicAutomatic" }
+                _obj: "duplicate",
+                _target: [{ _ref: "channel", _property: "selection" }],
+                name: tmpChanName
+              },
+              {
+                _obj: "set",
+                _target: [{ _ref: "channel", _property: "selection" }],
+                to: { _enum: "ordinal", _value: "none" }
               }
             ],
             {}
           );
+          savedSelection = true;
+        }
+      } catch (_) {
+        savedSelection = false;
+      }
+
+      try {
+        await action.batchPlay(
+          [
+            {
+              _obj: "placeEvent",
+              null: { _path: token, _kind: "local" },
+              freeTransformCenterState: { _enum: "quadCenterState", _value: "QCSAverage" },
+              offset: {
+                _obj: "offset",
+                horizontal: { _unit: "pixelsUnit", _value: 0 },
+                vertical: { _unit: "pixelsUnit", _value: 0 }
+              }
+            }
+          ],
+          {}
+        );
+
+        const layer = app.activeDocument.activeLayers && app.activeDocument.activeLayers[0];
+        if (!layer) return;
+        placedLayerId = layer.id;
+        try { layer.name = layerName; } catch (_) {}
+
+        let desired = null;
+        if (
+          fitMode === "selection" &&
+          targetBounds &&
+          targetBounds.right > targetBounds.left &&
+          targetBounds.bottom > targetBounds.top
+        ) {
+          desired = clampBoundsToDoc(targetBounds, docW, docH);
+        } else if (fitMode === "canvas") {
+          desired = { left: 0, top: 0, right: docW, bottom: docH, width: docW, height: docH };
+        }
+        targetBox = desired;
+
+        if (desired) {
+          const wantW = desired.right - desired.left;
+          const wantH = desired.bottom - desired.top;
+          const wantCx = desired.left + wantW / 2;
+          const wantCy = desired.top + wantH / 2;
+
+          // 第 1 步：纯缩放（不含位移）
+          let cur = readBounds(layer.boundsNoEffects || layer.bounds, docRes);
+          if (cur && cur.width > 0 && cur.height > 0) {
+            let scaleX = (wantW / cur.width) * 100;
+            let scaleY = (wantH / cur.height) * 100;
+            if (preserveAspect) {
+              const uniform = Math.min(scaleX, scaleY);
+              scaleX = uniform;
+              scaleY = uniform;
+            }
+            if (Math.abs(scaleX - 100) > 0.05 || Math.abs(scaleY - 100) > 0.05) {
+              await scaleLayerInPlace(scaleX, scaleY);
+            }
+
+            // 尺寸二次微调（仅非等比精确贴合时，消除智能对象大幅缩放后的 1–3px 像素网格取整残差）
+            cur = readBounds(layer.boundsNoEffects || layer.bounds, docRes);
+            if (!preserveAspect && cur && cur.width > 0 && cur.height > 0) {
+              if (Math.abs(cur.width - wantW) >= 1 || Math.abs(cur.height - wantH) >= 1) {
+                const fineX = (wantW / cur.width) * 100;
+                const fineY = (wantH / cur.height) * 100;
+                await scaleLayerInPlace(fineX, fineY);
+              }
+            }
+
+            // 第 2 步：闭环自适应像素平移（最多 4 轮，实测步进比例并校正至 0px 误差，完全免疫 DPI 差异）
+            let gainX = 1;
+            let gainY = 1;
+            for (let iter = 0; iter < 4; iter++) {
+              const before = readBounds(layer.boundsNoEffects || layer.bounds, docRes);
+              if (!before) break;
+              const errX = preserveAspect
+                ? wantCx - (before.left + before.width / 2)
+                : desired.left - before.left;
+              const errY = preserveAspect
+                ? wantCy - (before.top + before.height / 2)
+                : desired.top - before.top;
+              if (Math.abs(errX) < 0.5 && Math.abs(errY) < 0.5) {
+                break;
+              }
+              const reqX = errX / gainX;
+              const reqY = errY / gainY;
+              await moveLayerPixels(layer, reqX, reqY);
+              const after = readBounds(layer.boundsNoEffects || layer.bounds, docRes);
+              if (!after) break;
+              const movedX = after.left - before.left;
+              const movedY = after.top - before.top;
+              if (Math.abs(reqX) >= 1 && Math.abs(movedX) >= 0.5) {
+                const gx = movedX / reqX;
+                if (gx > 0.05 && gx < 50) gainX = gx;
+              }
+              if (Math.abs(reqY) >= 1 && Math.abs(movedY) >= 0.5) {
+                const gy = movedY / reqY;
+                if (gy > 0.05 && gy < 50) gainY = gy;
+              }
+            }
+          }
+
+          const finalB = readBounds(layer.boundsNoEffects || layer.bounds, docRes);
+          if (finalB) {
+            placedBounds = {
+              left: Math.round(finalB.left),
+              top: Math.round(finalB.top),
+              right: Math.round(finalB.right),
+              bottom: Math.round(finalB.bottom),
+              width: Math.round(finalB.width),
+              height: Math.round(finalB.height)
+            };
+            deltaInfo = {
+              dx: Math.round(
+                preserveAspect
+                  ? (finalB.left + finalB.width / 2) - (desired.left + wantW / 2)
+                  : finalB.left - desired.left
+              ),
+              dy: Math.round(
+                preserveAspect
+                  ? (finalB.top + finalB.height / 2) - (desired.top + wantH / 2)
+                  : finalB.top - desired.top
+              ),
+              dw: Math.round(finalB.width - wantW),
+              dh: Math.round(finalB.height - wantH)
+            };
+          }
+        }
+      } finally {
+        if (savedSelection) {
+          try {
+            await action.batchPlay(
+              [
+                {
+                  _obj: "set",
+                  _target: [{ _ref: "channel", _property: "selection" }],
+                  to: { _ref: "channel", _name: tmpChanName }
+                },
+                {
+                  _obj: "delete",
+                  _target: [{ _ref: "channel", _name: tmpChanName }]
+                }
+              ],
+              {}
+            );
+          } catch (_) {}
         }
       }
-    }, { commandName: "Canvas Bridge 回贴图层" });
+    }, { commandName: "Canvas Bridge 精准回贴图层" });
 
     try { await file.delete(); } catch (_) {}
     setLog(`已回贴图层：${layerName}`);
-    return { ok: true, layerId: placedLayerId, layerName };
+    return {
+      ok: true,
+      layerId: placedLayerId,
+      layerName,
+      docResolution: docRes,
+      targetBounds: targetBox,
+      actualBounds: placedBounds,
+      delta: deltaInfo
+    };
   }
 
   async function replyCommand(id, ok, data, error) {

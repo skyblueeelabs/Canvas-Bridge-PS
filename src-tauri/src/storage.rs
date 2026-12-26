@@ -312,10 +312,8 @@ pub fn default_app_base_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if Path::new("D:\\").is_dir() {
-            let d_root = PathBuf::from(r"D:\Canvas Bridge PS");
-            if ensure_dir_writable(&d_root) {
-                return d_root;
-            }
+            // 不在此处提前建目录，避免已指向其他安装目录时误生成空文件夹；实际落盘由 resolve_initial_data_root 校验可写性
+            return PathBuf::from(r"D:\Canvas Bridge PS");
         }
     }
     dirs::data_local_dir()
@@ -958,24 +956,58 @@ impl AppStorage {
         })
     }
 
+    pub fn default_presets() -> Vec<PromptPreset> {
+        vec![
+            PromptPreset {
+                id: "preset-local-recolor".to_string(),
+                title: "局部改色锁形".to_string(),
+                prompt: "仅将画面中的【目标部位】改为【目标颜色与柔和光泽】，严格保持原图轮廓形状、位置比例、原有画风笔触、环境光影与四周边缘完全不变，不缩放不平移，不改动其他任何区域。".to_string(),
+            },
+            PromptPreset {
+                id: "preset-local-replace".to_string(),
+                title: "局部替换锁形".to_string(),
+                prompt: "仅将【原物体】替换为【新物体】，严格贴合原图透视角度、大小比例、光影方向与绘画风格；替换区以外的所有主体轮廓、背景细节与画面边缘保持原图完全不变。".to_string(),
+            },
+            PromptPreset {
+                id: "preset-local-remove".to_string(),
+                title: "无痕消除杂物".to_string(),
+                prompt: "干净移除画面中的【多余物体/水印/杂物】，根据周围纹理、线条结构与环境光影自然无痕补全背景，严格保持其余主体形状、位置与四周边缘完全不变。".to_string(),
+            },
+            PromptPreset {
+                id: "preset-relight".to_string(),
+                title: "无痕融合补全".to_string(),
+                prompt: "保持原图构图、轮廓比例、原有画风与光影方向自然一致，边缘无接缝融合过渡，不改变未修改区域的细节与色调。".to_string(),
+            },
+            PromptPreset {
+                id: "preset-portrait-retouch".to_string(),
+                title: "人像自然微修".to_string(),
+                prompt: "自然去除皮肤瑕疵、油光与杂毛，保留真实皮肤纹理与通透感，严格保持人物五官形状、表情、发型、肤色基调与原图构图完全不变。".to_string(),
+            },
+            PromptPreset {
+                id: "preset-relight-local".to_string(),
+                title: "局部光影重塑".to_string(),
+                prompt: "按【柔和侧光/顶光】方向重新协调局部受光与投影层次，增强立体感与材质质感，严格保持物体几何形状、原画风、位置与四周边缘完全不变。".to_string(),
+            },
+            PromptPreset {
+                id: "preset-upscale-detail".to_string(),
+                title: "高清细节修复".to_string(),
+                prompt: "在严格锁定原图轮廓、线条走势、构图比例与原始画风的前提下，修复模糊与压缩噪点，提升边缘锐度与局部纹理清晰度，不增删任何画面元素。".to_string(),
+            },
+            PromptPreset {
+                id: "preset-studio".to_string(),
+                title: "商业棚拍精修".to_string(),
+                prompt: "高端商业产品摄影质感，柔和主光与干净轮廓高光，精细还原材质纹理与自然阴影，主体外形、文字结构与比例严格保持原图不变。".to_string(),
+            },
+        ]
+    }
+
     pub fn load_presets(&self) -> Vec<PromptPreset> {
         if let Ok(raw) = fs::read_to_string(self.presets_path()) {
             if let Ok(list) = serde_json::from_str::<Vec<PromptPreset>>(&raw) {
                 return list;
             }
         }
-        vec![
-            PromptPreset {
-                id: "preset-relight".to_string(),
-                title: "自然融合补全".to_string(),
-                prompt: "保持原图构图、光影方向与色彩氛围自然一致，高清摄影质感，边缘无接缝过渡".to_string(),
-            },
-            PromptPreset {
-                id: "preset-studio".to_string(),
-                title: "商业棚拍精修".to_string(),
-                prompt: "高端商业产品摄影光影，柔和主光与轮廓高光，干净细节质感，8k 超清".to_string(),
-            },
-        ]
+        Self::default_presets()
     }
 
     pub fn save_presets(&self, presets: &[PromptPreset]) -> Result<()> {
@@ -1456,6 +1488,8 @@ mod tests {
             fit_mode: "selection".to_string(),
             placed: false,
             duration_ms: None,
+            favorite: false,
+            favorite_group: String::new(),
         }
     }
 

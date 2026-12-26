@@ -128,6 +128,26 @@ async fn get_presets(state: State<'_, Arc<SharedState>>) -> Result<Vec<PromptPre
 }
 
 #[tauri::command]
+async fn reset_default_presets(
+    state: State<'_, Arc<SharedState>>,
+) -> Result<Vec<PromptPreset>, String> {
+    let mut current = state.presets.read().await.clone();
+    let defaults = AppStorage::default_presets();
+    let mut merged = defaults.clone();
+    for p in current.drain(..) {
+        if !merged.iter().any(|d| d.id == p.id || d.title == p.title) {
+            merged.push(p);
+        }
+    }
+    state
+        .storage
+        .save_presets(&merged)
+        .map_err(|e| e.to_string())?;
+    *state.presets.write().await = merged.clone();
+    Ok(merged)
+}
+
+#[tauri::command]
 async fn save_presets(
     state: State<'_, Arc<SharedState>>,
     presets: Vec<PromptPreset>,
@@ -220,24 +240,247 @@ async fn clear_prompt_history(state: State<'_, Arc<SharedState>>) -> Result<(), 
 }
 
 #[tauri::command]
+async fn delete_prompt_history_item(
+    state: State<'_, Arc<SharedState>>,
+    item_id: String,
+) -> Result<(), String> {
+    let mut guard = state.prompt_history.lock().await;
+    let before = guard.len();
+    guard.retain(|x| x.id != item_id);
+    if guard.len() != before {
+        let _ = state.storage.save_prompt_history(&guard);
+    }
+    Ok(())
+}
+
+fn normalize_favorite_group(raw: Option<&str>) -> String {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        models::DEFAULT_FAVORITE_GROUP.to_string()
+    } else {
+        trimmed.chars().take(24).collect()
+    }
+}
+
+fn ensure_default_group(groups: &mut Vec<String>) {
+    if !groups.iter().any(|g| g == models::DEFAULT_FAVORITE_GROUP) {
+        groups.insert(0, models::DEFAULT_FAVORITE_GROUP.to_string());
+    }
+}
+
+/// 保留全部收藏与进行中任务，仅截断超出上限的非收藏已完成记录
+fn trim_history_preserving_favorites(tasks: &mut Vec<GenerationTask>, max_unstarred: usize) {
+    let mut unstarred_kept = 0usize;
+    tasks.retain(|t| {
+        if t.favorite || t.status == TaskStatus::Running || t.status == TaskStatus::Pending {
+            true
+        } else if unstarred_kept < max_unstarred {
+            unstarred_kept += 1;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+#[tauri::command]
 async fn clear_history(state: State<'_, Arc<SharedState>>) -> Result<(), String> {
     let mut guard = state.tasks.lock().await;
     let removed: Vec<GenerationTask> = guard
         .iter()
-        .filter(|t| t.status != TaskStatus::Running && t.status != TaskStatus::Pending)
+        .filter(|t| {
+            !t.favorite && t.status != TaskStatus::Running && t.status != TaskStatus::Pending
+        })
         .cloned()
         .collect();
-    guard.retain(|t| t.status == TaskStatus::Running || t.status == TaskStatus::Pending);
+    guard.retain(|t| {
+        t.favorite || t.status == TaskStatus::Running || t.status == TaskStatus::Pending
+    });
+    let mut referenced: HashSet<String> = HashSet::new();
+    for t in guard.iter() {
+        if let Some(ref cid) = t.capture_id {
+            referenced.insert(cid.clone());
+        }
+        for img in &t.results {
+            referenced.insert(img.id.clone());
+        }
+    }
     for task in &removed {
         if let Some(ref cid) = task.capture_id {
-            state.storage.remove_image(cid);
+            if !referenced.contains(cid) {
+                state.storage.remove_image(cid);
+            }
         }
         for img in &task.results {
-            state.storage.remove_image(&img.id);
+            if !referenced.contains(&img.id) {
+                state.storage.remove_image(&img.id);
+            }
         }
     }
     let _ = state.storage.save_history(&guard);
     Ok(())
+}
+
+#[tauri::command]
+async fn set_task_favorite(
+    app: AppHandle,
+    state: State<'_, Arc<SharedState>>,
+    task_id: String,
+    favorite: bool,
+    group: Option<String>,
+) -> Result<GenerationTask, String> {
+    let target_group = if favorite {
+        normalize_favorite_group(group.as_deref())
+    } else {
+        String::new()
+    };
+
+    let updated = {
+        let mut guard = state.tasks.lock().await;
+        let task = guard
+            .iter_mut()
+            .find(|t| t.id == task_id)
+            .ok_or_else(|| "未找到对应的生成记录".to_string())?;
+        task.favorite = favorite;
+        task.favorite_group = target_group.clone();
+        let cloned = task.clone();
+        let _ = state.storage.save_history(&guard);
+        cloned
+    };
+
+    if favorite {
+        let mut s = state.settings.write().await;
+        ensure_default_group(&mut s.favorite_groups);
+        if !s.favorite_groups.iter().any(|g| g == &target_group) {
+            s.favorite_groups.push(target_group.clone());
+            let _ = state.storage.save_settings(&s);
+        }
+    }
+
+    let _ = app.emit("task:updated", &updated);
+    logger::info(
+        if favorite { "已收藏生成记录" } else { "已取消收藏" },
+        Some(&format!(
+            "task={} · model={} · group={}",
+            updated.id,
+            updated.model,
+            if favorite { target_group.as_str() } else { "-" }
+        )),
+    );
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn create_favorite_group(
+    state: State<'_, Arc<SharedState>>,
+    name: String,
+) -> Result<Vec<String>, String> {
+    let trimmed: String = name.trim().chars().take(24).collect();
+    if trimmed.is_empty() {
+        return Err("分组名称不能为空".to_string());
+    }
+    let mut s = state.settings.write().await;
+    ensure_default_group(&mut s.favorite_groups);
+    if !s.favorite_groups.iter().any(|g| g == &trimmed) {
+        s.favorite_groups.push(trimmed);
+        state
+            .storage
+            .save_settings(&s)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(s.favorite_groups.clone())
+}
+
+#[tauri::command]
+async fn rename_favorite_group(
+    state: State<'_, Arc<SharedState>>,
+    old_name: String,
+    new_name: String,
+) -> Result<Vec<String>, String> {
+    let old_trimmed = old_name.trim();
+    let new_trimmed: String = new_name.trim().chars().take(24).collect();
+    if old_trimmed.is_empty() || new_trimmed.is_empty() {
+        return Err("分组名称不能为空".to_string());
+    }
+    if old_trimmed == models::DEFAULT_FAVORITE_GROUP {
+        return Err("默认分组不支持重命名".to_string());
+    }
+    if old_trimmed == new_trimmed {
+        let s = state.settings.read().await;
+        return Ok(s.favorite_groups.clone());
+    }
+
+    let groups = {
+        let mut s = state.settings.write().await;
+        ensure_default_group(&mut s.favorite_groups);
+        if s.favorite_groups.iter().any(|g| g == &new_trimmed) {
+            return Err(format!("分组「{}」已存在", new_trimmed));
+        }
+        if let Some(slot) = s.favorite_groups.iter_mut().find(|g| g.as_str() == old_trimmed) {
+            *slot = new_trimmed.clone();
+        } else {
+            s.favorite_groups.push(new_trimmed.clone());
+        }
+        state
+            .storage
+            .save_settings(&s)
+            .map_err(|e| e.to_string())?;
+        s.favorite_groups.clone()
+    };
+
+    {
+        let mut guard = state.tasks.lock().await;
+        let mut changed = false;
+        for t in guard.iter_mut() {
+            if t.favorite && t.favorite_group == old_trimmed {
+                t.favorite_group = new_trimmed.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = state.storage.save_history(&guard);
+        }
+    }
+
+    Ok(groups)
+}
+
+#[tauri::command]
+async fn delete_favorite_group(
+    state: State<'_, Arc<SharedState>>,
+    name: String,
+) -> Result<Vec<String>, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == models::DEFAULT_FAVORITE_GROUP {
+        return Err("默认分组不能删除".to_string());
+    }
+
+    let groups = {
+        let mut s = state.settings.write().await;
+        s.favorite_groups.retain(|g| g != trimmed);
+        ensure_default_group(&mut s.favorite_groups);
+        state
+            .storage
+            .save_settings(&s)
+            .map_err(|e| e.to_string())?;
+        s.favorite_groups.clone()
+    };
+
+    {
+        let mut guard = state.tasks.lock().await;
+        let mut changed = false;
+        for t in guard.iter_mut() {
+            if t.favorite && t.favorite_group == trimmed {
+                t.favorite_group = models::DEFAULT_FAVORITE_GROUP.to_string();
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = state.storage.save_history(&guard);
+        }
+    }
+
+    Ok(groups)
 }
 
 #[tauri::command]
@@ -557,6 +800,44 @@ async fn capture_from_ps(
     Ok(captured)
 }
 
+fn format_place_verify(res: &serde_json::Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(dpi) = res.get("docResolution").and_then(|v| v.as_f64()) {
+        parts.push(format!("DPI={:.0}", dpi));
+    }
+    if let Some(t) = res.get("targetBounds") {
+        if let (Some(l), Some(tp), Some(w), Some(h)) = (
+            t.get("left").and_then(|v| v.as_i64()),
+            t.get("top").and_then(|v| v.as_i64()),
+            t.get("width").and_then(|v| v.as_i64()),
+            t.get("height").and_then(|v| v.as_i64()),
+        ) {
+            parts.push(format!("目标=({},{} {}×{})", l, tp, w, h));
+        }
+    }
+    if let Some(a) = res.get("actualBounds") {
+        if let (Some(l), Some(tp), Some(w), Some(h)) = (
+            a.get("left").and_then(|v| v.as_i64()),
+            a.get("top").and_then(|v| v.as_i64()),
+            a.get("width").and_then(|v| v.as_i64()),
+            a.get("height").and_then(|v| v.as_i64()),
+        ) {
+            parts.push(format!("实际=({},{} {}×{})", l, tp, w, h));
+        }
+    }
+    if let Some(d) = res.get("delta") {
+        if let (Some(dx), Some(dy), Some(dw), Some(dh)) = (
+            d.get("dx").and_then(|v| v.as_i64()),
+            d.get("dy").and_then(|v| v.as_i64()),
+            d.get("dw").and_then(|v| v.as_i64()),
+            d.get("dh").and_then(|v| v.as_i64()),
+        ) {
+            parts.push(format!("误差=(Δx={},Δy={},Δw={},Δh={})", dx, dy, dw, dh));
+        }
+    }
+    parts.join(" · ")
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn place_image_to_ps(
@@ -643,14 +924,25 @@ async fn place_image_to_ps(
         let _ = win32_dock::focus_photoshop();
     }
 
+    let verify = format_place_verify(&res);
     logger::ok(
         "回贴 PS 完成",
-        Some(&format!(
-            "image={} · task={} · 耗时={}ms",
-            image_id,
-            task_id.as_deref().unwrap_or("-"),
-            started.elapsed().as_millis()
-        )),
+        Some(&if verify.is_empty() {
+            format!(
+                "image={} · task={} · 耗时={}ms",
+                image_id,
+                task_id.as_deref().unwrap_or("-"),
+                started.elapsed().as_millis()
+            )
+        } else {
+            format!(
+                "image={} · task={} · {} · 耗时={}ms",
+                image_id,
+                task_id.as_deref().unwrap_or("-"),
+                verify,
+                started.elapsed().as_millis()
+            )
+        }),
     );
     Ok(res)
 }
@@ -700,6 +992,7 @@ async fn polish_prompt(
     model: String,
     polish_model: String,
     is_edit: bool,
+    lock_shape: Option<bool>,
 ) -> Result<String, String> {
     let started = Instant::now();
     let settings = state.settings.read().await.clone();
@@ -709,19 +1002,29 @@ async fn polish_prompt(
         .find(|p| p.id == profile_id)
         .cloned()
         .ok_or_else(|| "未找到对应的 AI 供应商配置".to_string())?;
+    let lock = lock_shape.unwrap_or(settings.lock_shape_on_edit);
     logger::info(
         "开始 AI 润饰提示词",
         Some(&format!(
-            "provider={} · polishModel={} · 生图模型={} · 输入={}字 · 修图模式={}",
+            "provider={} · polishModel={} · 生图模型={} · 输入={}字 · 修图模式={} · 锁形保边={}",
             profile.name,
             polish_model,
             model,
             prompt.chars().count(),
-            is_edit
+            is_edit,
+            lock
         )),
     );
-    match providers::polish_prompt(&state.http, &profile, &prompt, &model, &polish_model, is_edit)
-        .await
+    match providers::polish_prompt(
+        &state.http,
+        &profile,
+        &prompt,
+        &model,
+        &polish_model,
+        is_edit,
+        lock,
+    )
+    .await
     {
         Ok(text) => {
             logger::ok(
@@ -910,12 +1213,14 @@ async fn submit_generation(
         fit_mode: req.fit_mode.clone(),
         placed: false,
         duration_ms: None,
+        favorite: false,
+        favorite_group: String::new(),
     };
 
     {
         let mut guard = state.tasks.lock().await;
         guard.insert(0, task.clone());
-        guard.truncate(80);
+        trim_history_preserving_favorites(&mut guard, 80);
         let _ = state.storage.save_history(&guard);
     }
     let _ = app.emit("task:updated", &task);
@@ -990,6 +1295,11 @@ async fn submit_generation(
         }
 
         // 使用 JoinSet：当外层任务被 cancel_task abort 时，JoinSet drop 会自动 abort 所有上游 HTTP 请求
+        let effective_prompt = providers::apply_lock_shape_constraint(
+            &req.prompt,
+            !input_images.is_empty(),
+            req.lock_shape,
+        );
         let mut join_set = tokio::task::JoinSet::new();
         for group in groups {
             let client = shared.http.clone();
@@ -998,6 +1308,7 @@ async fn submit_generation(
             let provider_name = profile.name.clone();
             let indices = group.indices;
             let mut group_req = req.clone();
+            group_req.prompt = effective_prompt.clone();
             group_req.model = model.clone();
             group_req.count = indices.len().clamp(1, 4) as u8;
             group_req.slots = Vec::new();
@@ -1125,8 +1436,20 @@ async fn submit_generation(
                         )
                         .await
                     {
-                        Ok(_) => {
+                        Ok(res) => {
                             placed_ok = true;
+                            let verify = format_place_verify(&res);
+                            logger::ok(
+                                "自动回贴 PS 完成",
+                                Some(&if verify.is_empty() {
+                                    format!("task={} · image={} · fit={}", tid, first_id, req.fit_mode)
+                                } else {
+                                    format!(
+                                        "task={} · image={} · fit={} · {}",
+                                        tid, first_id, req.fit_mode, verify
+                                    )
+                                }),
+                            );
                             status_text = if errors.is_empty() {
                                 format!("已生成并回贴 PS ({:.1}s)", elapsed as f64 / 1000.0)
                             } else {
@@ -1552,8 +1875,10 @@ pub fn run() {
             import_api_config,
             get_presets,
             save_presets,
+            reset_default_presets,
             get_prompt_history,
             clear_prompt_history,
+            delete_prompt_history_item,
             get_app_data_info,
             change_data_dir,
             open_data_dir,
@@ -1561,6 +1886,10 @@ pub fn run() {
             get_tasks,
             clear_history,
             delete_task,
+            set_task_favorite,
+            create_favorite_group,
+            rename_favorite_group,
+            delete_favorite_group,
             open_backup_dir,
             open_task_folder,
             get_bridge_status,
@@ -1585,4 +1914,56 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Canvas Bridge PS");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_task(id: &str, favorite: bool, status: TaskStatus) -> GenerationTask {
+        GenerationTask {
+            id: id.to_string(),
+            created_at: String::new(),
+            profile_name: String::new(),
+            model: "test-model".to_string(),
+            prompt: "test".to_string(),
+            status,
+            status_text: String::new(),
+            error: None,
+            results: vec![],
+            capture_id: None,
+            capture_bounds: None,
+            capture_doc_id: None,
+            source_name: None,
+            profile_id: String::new(),
+            slots: vec![],
+            aspect_ratio: String::new(),
+            resolution_tier: String::new(),
+            count: 1,
+            auto_place: false,
+            fit_mode: "selection".to_string(),
+            placed: false,
+            duration_ms: None,
+            favorite,
+            favorite_group: if favorite {
+                models::DEFAULT_FAVORITE_GROUP.to_string()
+            } else {
+                String::new()
+            },
+        }
+    }
+
+    #[test]
+    fn test_trim_history_preserving_favorites() {
+        let mut tasks = vec![
+            dummy_task("new1", false, TaskStatus::Succeeded),
+            dummy_task("new2", false, TaskStatus::Succeeded),
+            dummy_task("old_unstarred", false, TaskStatus::Succeeded),
+            dummy_task("old_fav", true, TaskStatus::Succeeded),
+            dummy_task("old_running", false, TaskStatus::Running),
+        ];
+        trim_history_preserving_favorites(&mut tasks, 2);
+        let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["new1", "new2", "old_fav", "old_running"]);
+    }
 }

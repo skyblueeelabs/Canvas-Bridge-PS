@@ -1,5 +1,17 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { ProviderProfile } from "../types";
+import openaiIcon from "../assets/providers/openai.svg";
+import geminiIcon from "../assets/providers/gemini.svg";
+import dashscopeIcon from "../assets/providers/dashscope.svg";
+import arkIcon from "../assets/providers/ark.svg";
+import bigmodelIcon from "../assets/providers/bigmodel.svg";
+import siliconflowIcon from "../assets/providers/siliconflow.svg";
+import hunyuanIcon from "../assets/providers/hunyuan.svg";
+import deepseekIcon from "../assets/providers/deepseek.svg";
+import moonshotIcon from "../assets/providers/moonshot.svg";
+import minimaxIcon from "../assets/providers/minimax.svg";
+import longcatIcon from "../assets/providers/longcat.svg";
+import mimoIcon from "../assets/providers/mimo.svg";
 
 export function hostOf(url: string): string {
   try {
@@ -9,196 +21,72 @@ export function hostOf(url: string): string {
   }
 }
 
-const PRESET_META: Record<string, { short: string; glyph: string }> = {
-  openai: { short: "OpenAI", glyph: "O" },
-  gemini: { short: "Gemini", glyph: "G" },
-  dashscope: { short: "百炼", glyph: "通" },
-  ark: { short: "方舟", glyph: "豆" },
-  bigmodel: { short: "智谱", glyph: "智" },
-  siliconflow: { short: "硅基", glyph: "硅" },
-  hunyuan: { short: "混元", glyph: "混" },
-  deepseek: { short: "DeepSeek", glyph: "D" },
-  moonshot: { short: "Kimi", glyph: "K" },
-  minimax: { short: "MiniMax", glyph: "M" },
-  longcat: { short: "LongCat", glyph: "龙" },
-  mimo: { short: "MiMo", glyph: "米" }
+const PRESET_META: Record<string, { short: string; icon: string }> = {
+  openai: { short: "OpenAI", icon: openaiIcon },
+  gemini: { short: "Gemini", icon: geminiIcon },
+  dashscope: { short: "百炼", icon: dashscopeIcon },
+  ark: { short: "方舟", icon: arkIcon },
+  bigmodel: { short: "智谱", icon: bigmodelIcon },
+  siliconflow: { short: "硅基", icon: siliconflowIcon },
+  hunyuan: { short: "混元", icon: hunyuanIcon },
+  deepseek: { short: "DeepSeek", icon: deepseekIcon },
+  moonshot: { short: "Kimi", icon: moonshotIcon },
+  minimax: { short: "MiniMax", icon: minimaxIcon },
+  longcat: { short: "LongCat", icon: longcatIcon },
+  mimo: { short: "MiMo", icon: mimoIcon }
 };
 
-const ICON_BG: Record<string, string> = {
-  openai: "#10a37f",
-  gemini: "#7c5cff",
-  dashscope: "#ff6a00",
-  ark: "#2f6bff",
-  bigmodel: "#2563eb",
-  siliconflow: "#5b5bd6",
-  hunyuan: "#0a66ff",
-  deepseek: "#4d6bfe",
-  moonshot: "#111827",
-  minimax: "#00b5ad",
-  longcat: "#ff6a00",
-  mimo: "#ff6900",
-  custom: "#64748b"
-};
+function resolveBrandTag(profile?: ProviderProfile | null): string {
+  if (!profile) return "custom";
+  if (profile.presetTag && PRESET_META[profile.presetTag]) {
+    return profile.presetTag;
+  }
+  const url = (profile.baseUrl || "").toLowerCase();
+  if (url.includes("openai.com")) return "openai";
+  if (url.includes("googleapis.com") || profile.protocol === "gemini") return "gemini";
+  if (url.includes("dashscope.aliyuncs.com")) return "dashscope";
+  if (url.includes("volces.com")) return "ark";
+  if (url.includes("bigmodel.cn")) return "bigmodel";
+  if (url.includes("siliconflow")) return "siliconflow";
+  if (url.includes("hunyuan.cloud.tencent.com")) return "hunyuan";
+  if (url.includes("deepseek.com")) return "deepseek";
+  if (url.includes("moonshot.cn")) return "moonshot";
+  if (url.includes("minimax")) return "minimax";
+  if (url.includes("longcat.chat")) return "longcat";
+  if (url.includes("xiaomimimo.com")) return "mimo";
+  return "custom";
+}
 
 export const ProviderIcon: React.FC<{ profile?: ProviderProfile | null; size?: number }> = ({
   profile,
   size = 18
 }) => {
-  const tag =
-    profile?.presetTag && PRESET_META[profile.presetTag]
-      ? profile.presetTag
-      : profile?.protocol === "gemini"
-        ? "gemini"
-        : "custom";
-  const bg = ICON_BG[tag] || ICON_BG.custom;
-  let mark: React.ReactNode;
-  switch (tag) {
-    case "openai":
-      mark = (
-        <g fill="none" stroke="#fff" strokeWidth="2.1">
-          <circle cx="12" cy="12" r="5" />
-          <circle cx="12" cy="12" r="1.4" fill="#fff" stroke="none" />
-        </g>
-      );
-      break;
-    case "gemini":
-      mark = (
-        <path
-          d="M12 4.2l1.9 5.9 5.9 1.9-5.9 1.9L12 19.8l-1.9-5.9L4.2 12l5.9-1.9z"
-          fill="#fff"
-        />
-      );
-      break;
-    case "dashscope":
-      mark = (
-        <g>
-          <path
-            d="M7.4 16.2a4.1 4.1 0 0 1 .4-8.2 5.1 5.1 0 0 1 9.6 1.5 3.4 3.4 0 0 1-.4 6.7H7.4z"
-            fill="#fff"
-          />
-          <path d="M9.5 12.6h6" stroke="#ff6a00" strokeWidth="1.3" strokeLinecap="round" />
-        </g>
-      );
-      break;
-    case "ark":
-      mark = (
-        <g>
-          <path
-            d="M12 5c3.4 0 6 2.5 6 6.1 0 4-2.6 7.9-6 7.9s-6-3.9-6-7.9C6 7.5 8.6 5 12 5z"
-            fill="#fff"
-          />
-          <path d="M12 5c-1.1 2.4-1.1 5.6 0 8.5 1.1-2.9 1.1-6.1 0-8.5z" fill="#2f6bff" opacity=".8" />
-        </g>
-      );
-      break;
-    case "bigmodel":
-      mark = (
-        <path
-          d="M7.2 7h9.6l-6.8 10h6.8"
-          fill="none"
-          stroke="#fff"
-          strokeWidth="2.2"
-          strokeLinejoin="round"
-          strokeLinecap="round"
-        />
-      );
-      break;
-    case "siliconflow":
-      mark = (
-        <path
-          d="M5.2 10c2.3-2 4.6-2 6.9 0s4.6 2 6.9 0M5.2 15c2.3-2 4.6-2 6.9 0s4.6 2 6.9 0"
-          fill="none"
-          stroke="#fff"
-          strokeWidth="1.9"
-          strokeLinecap="round"
-        />
-      );
-      break;
-    case "hunyuan":
-      mark = (
-        <g fill="none" stroke="#fff" strokeWidth="2">
-          <path d="M12 5.2a6.8 6.8 0 1 0 6.8 6.8" strokeLinecap="round" />
-          <circle cx="12" cy="12" r="2" fill="#fff" stroke="none" />
-        </g>
-      );
-      break;
-    case "deepseek":
-      mark = (
-        <path
-          d="M12 5.2c3.4 3.8 5.3 6.4 5.3 9a5.3 5.3 0 0 1-10.6 0c0-2.6 1.9-5.2 5.3-9z"
-          fill="#fff"
-        />
-      );
-      break;
-    case "moonshot":
-      mark = (
-        <path
-          d="M15.4 4.6a7.6 7.6 0 1 0 3.9 12.3 6.3 6.3 0 0 1-3.9-12.3z"
-          fill="#fff"
-        />
-      );
-      break;
-    case "minimax":
-      mark = (
-        <path
-          d="M6 17V8l6 5.8L18 8v9"
-          fill="none"
-          stroke="#fff"
-          strokeWidth="2.3"
-          strokeLinejoin="round"
-          strokeLinecap="round"
-        />
-      );
-      break;
-    case "longcat":
-      mark = (
-        <g>
-          <path d="M6.6 11.2 4.9 5l4.7 2.4z" fill="#fff" />
-          <path d="M17.4 11.2 19.1 5l-4.7 2.4z" fill="#fff" />
-          <circle cx="12" cy="13.4" r="4.9" fill="#fff" />
-          <circle cx="10.1" cy="13" r="0.9" fill="#ff6a00" />
-          <circle cx="13.9" cy="13" r="0.9" fill="#ff6a00" />
-          <path
-            d="M10.7 15.6c.8.5 1.8.5 2.6 0"
-            fill="none"
-            stroke="#ff6a00"
-            strokeWidth="1"
-            strokeLinecap="round"
-          />
-        </g>
-      );
-      break;
-    case "mimo":
-      mark = (
-        <text
-          x="12"
-          y="16.1"
-          textAnchor="middle"
-          fontSize="11.5"
-          fontWeight="800"
-          fontFamily="Segoe UI, Arial, sans-serif"
-          fill="#fff"
-        >
-          mi
-        </text>
-      );
-      break;
-    default:
-      mark = (
-        <path
-          d="M7 9.2h10.8l-3-3M17 14.8H6.2l3 3"
-          fill="none"
-          stroke="#fff"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      );
+  const tag = resolveBrandTag(profile);
+  const meta = PRESET_META[tag];
+
+  if (meta) {
+    return (
+      <span
+        className="prov-badge"
+        style={{ width: size, height: size }}
+        aria-hidden="true"
+      >
+        <img src={meta.icon} alt="" draggable={false} />
+      </span>
+    );
   }
+
   return (
     <svg className="prov-svg" width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
-      <rect x="0" y="0" width="24" height="24" rx="7" fill={bg} />
-      {mark}
+      <rect x="0" y="0" width="24" height="24" rx="6" fill="#475569" />
+      <path
+        d="M7 9.2h10.8l-3-3M17 14.8H6.2l3 3"
+        fill="none"
+        stroke="#fff"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
     </svg>
   );
 };

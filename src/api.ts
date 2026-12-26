@@ -28,11 +28,20 @@ export const api = {
   openLogsDir: () => invoke<void>("open_logs_dir"),
   getPresets: () => invoke<PromptPreset[]>("get_presets"),
   savePresets: (presets: PromptPreset[]) => invoke<PromptPreset[]>("save_presets", { presets }),
+  resetDefaultPresets: () => invoke<PromptPreset[]>("reset_default_presets"),
   getPromptHistory: () => invoke<PromptHistoryItem[]>("get_prompt_history"),
   clearPromptHistory: () => invoke<void>("clear_prompt_history"),
+  deletePromptHistoryItem: (itemId: string) =>
+    invoke<void>("delete_prompt_history_item", { itemId }),
   getTasks: () => invoke<GenerationTask[]>("get_tasks"),
   clearHistory: () => invoke<void>("clear_history"),
   deleteTask: (taskId: string) => invoke<void>("delete_task", { taskId }),
+  setTaskFavorite: (taskId: string, favorite: boolean, group?: string | null) =>
+    invoke<GenerationTask>("set_task_favorite", { taskId, favorite, group: group ?? null }),
+  createFavoriteGroup: (name: string) => invoke<string[]>("create_favorite_group", { name }),
+  renameFavoriteGroup: (oldName: string, newName: string) =>
+    invoke<string[]>("rename_favorite_group", { oldName, newName }),
+  deleteFavoriteGroup: (name: string) => invoke<string[]>("delete_favorite_group", { name }),
   openBackupDir: () => invoke<void>("open_backup_dir"),
   openTaskFolder: (taskId: string) => invoke<string>("open_task_folder", { taskId }),
   getBridgeStatus: () => invoke<BridgeStatus>("get_bridge_status"),
@@ -72,6 +81,7 @@ export const api = {
     model: string;
     polishModel: string;
     isEdit: boolean;
+    lockShape?: boolean;
   }) => invoke<string>("polish_prompt", params),
   submitGeneration: (req: GenerateRequest) =>
     invoke<GenerationTask>("submit_generation", { req }),

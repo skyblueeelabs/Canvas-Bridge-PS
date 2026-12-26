@@ -1,7 +1,7 @@
 {
   "id": "dev.canvasbridge.ps",
   "name": "Canvas Bridge PS 桥接器",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "main": "index.html",
   "manifestVersion": 5,
   "host": {
@@ -13,9 +13,20 @@
       "width": 24,
       "height": 24,
       "path": "icons/plugin.png",
-      "scale": [1, 2],
-      "theme": ["darkest", "dark", "medium", "lightest", "light"],
-      "species": ["pluginList"]
+      "scale": [
+        1,
+        2
+      ],
+      "theme": [
+        "darkest",
+        "dark",
+        "medium",
+        "lightest",
+        "light"
+      ],
+      "species": [
+        "pluginList"
+      ]
     }
   ],
   "entrypoints": [
@@ -25,18 +36,42 @@
       "label": {
         "default": "Canvas Bridge 桥接器"
       },
-      "minimumSize": { "width": 210, "height": 120 },
-      "maximumSize": { "width": 600, "height": 420 },
-      "preferredDockedSize": { "width": 240, "height": 150 },
-      "preferredFloatingSize": { "width": 260, "height": 160 },
+      "minimumSize": {
+        "width": 210,
+        "height": 120
+      },
+      "maximumSize": {
+        "width": 600,
+        "height": 420
+      },
+      "preferredDockedSize": {
+        "width": 240,
+        "height": 150
+      },
+      "preferredFloatingSize": {
+        "width": 260,
+        "height": 160
+      },
       "icons": [
         {
           "width": 23,
           "height": 23,
           "path": "icons/panel.png",
-          "scale": [1, 2],
-          "theme": ["darkest", "dark", "medium", "lightest", "light"],
-          "species": ["toolbar", "generic"]
+          "scale": [
+            1,
+            2
+          ],
+          "theme": [
+            "darkest",
+            "dark",
+            "medium",
+            "lightest",
+            "light"
+          ],
+          "species": [
+            "toolbar",
+            "generic"
+          ]
         }
       ]
     }

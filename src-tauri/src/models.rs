@@ -8,6 +8,12 @@ fn default_capture_upload_limit_mb() -> u32 {
     128
 }
 
+pub const DEFAULT_FAVORITE_GROUP: &str = "默认收藏";
+
+fn default_favorite_groups() -> Vec<String> {
+    vec![DEFAULT_FAVORITE_GROUP.to_string()]
+}
+
 fn default_update_source() -> String {
     "auto".to_string()
 }
@@ -312,6 +318,12 @@ pub struct AppSettings {
     /// 上次检查更新的 ISO 时间戳
     #[serde(default)]
     pub last_update_check_at: Option<String>,
+    /// 历史记录收藏分组列表（默认含「默认收藏」）
+    #[serde(default = "default_favorite_groups")]
+    pub favorite_groups: Vec<String>,
+    /// 局部修图/图生图时自动附加防变形、保轮廓与保边缘约束
+    #[serde(default = "default_true")]
+    pub lock_shape_on_edit: bool,
 }
 
 impl Default for AppSettings {
@@ -403,6 +415,8 @@ impl Default for AppSettings {
             update_source: default_update_source(),
             skipped_update_version: String::new(),
             last_update_check_at: None,
+            favorite_groups: default_favorite_groups(),
+            lock_shape_on_edit: true,
         }
     }
 }
@@ -500,6 +514,9 @@ pub struct GenerateRequest {
     pub slots: Vec<GenerationSlot>,
     pub auto_place: bool,
     pub fit_mode: String,
+    /// 图生图/选区修图时自动附加锁形保边约束（仅对发给上游模型的提示词生效）
+    #[serde(default)]
+    pub lock_shape: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -561,6 +578,10 @@ pub struct GenerationTask {
     pub fit_mode: String,
     pub placed: bool,
     pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub favorite_group: String,
 }
 
 /// 可跨设备迁移的便携 API 配置文件结构

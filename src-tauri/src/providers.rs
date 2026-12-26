@@ -300,6 +300,134 @@ fn to_data_url(mime: &str, bytes: &[u8]) -> String {
     )
 }
 
+fn strip_url_query(raw_url: &str) -> String {
+    match raw_url.split_once('?') {
+        Some((head, _)) => head.to_string(),
+        None => raw_url.to_string(),
+    }
+}
+
+fn describe_reqwest_error(err: &reqwest::Error, raw_url: Option<&str>) -> String {
+    let mut hints: Vec<String> = Vec::new();
+    if err.is_timeout() {
+        hints.push("连接/读取超时".to_string());
+    } else if err.is_connect() {
+        hints.push("无法建立网络连接（请检查网络或代理设置）".to_string());
+    }
+    // 展开底层原因（DNS / 代理拒绝 / TLS 证书 / 连接重置等）
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    let mut deepest = String::new();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() {
+            deepest = s;
+        }
+        cur = src.source();
+    }
+    if !deepest.is_empty() {
+        let lower = deepest.to_ascii_lowercase();
+        if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") {
+            hints.push(format!("TLS/证书校验失败: {}", truncate(&deepest, 160)));
+        } else if lower.contains("dns") || lower.contains("lookup") || lower.contains("resolve") {
+            hints.push(format!("域名解析失败: {}", truncate(&deepest, 160)));
+        } else if lower.contains("proxy") {
+            hints.push(format!("代理连接失败: {}", truncate(&deepest, 160)));
+        } else {
+            hints.push(truncate(&deepest, 180));
+        }
+    }
+    let host_hint = raw_url
+        .map(strip_url_query)
+        .and_then(|u| url::Url::parse(&u).ok())
+        .and_then(|u| u.host_str().map(|h| h.to_string()));
+    let summary = if hints.is_empty() {
+        truncate(&err.to_string(), 200)
+    } else {
+        hints.join("；")
+    };
+    match host_hint {
+        Some(host) => format!("{} ({})", summary, host),
+        None => summary,
+    }
+}
+
+/// 下载上游返回的结果图 URL：支持原地重试与代理异常时自动直连兜底，避免白白浪费已生成的图片
+async fn download_image_bytes(client: &Client, img_url: &str) -> Result<Vec<u8>> {
+    let safe_url = strip_url_query(img_url);
+    let mut last_err = String::new();
+
+    for attempt in 0..3u32 {
+        let use_direct = attempt == 2;
+        let req_fut = if use_direct {
+            match Client::builder()
+                .no_proxy()
+                .timeout(TIMEOUT_IMAGE_GEN)
+                .build()
+            {
+                Ok(direct_client) => direct_client.get(img_url).send().await,
+                Err(e) => {
+                    last_err = format!("构建直连客户端失败: {}", e);
+                    break;
+                }
+            }
+        } else {
+            client.get(img_url).timeout(TIMEOUT_IMAGE_GEN).send().await
+        };
+
+        match req_fut {
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    last_err = format!(
+                        "下载结果图失败 (HTTP {}): {}",
+                        status.as_u16(),
+                        truncate(&body, 160)
+                    );
+                    // 4xx（如签名过期 403 / 404）不盲目重试
+                    if status.as_u16() >= 400 && status.as_u16() < 500 && status.as_u16() != 408 && status.as_u16() != 429 {
+                        break;
+                    }
+                } else {
+                    match resp.bytes().await {
+                        Ok(bytes) if !bytes.is_empty() => return Ok(bytes.to_vec()),
+                        Ok(_) => last_err = "下载结果图为空".to_string(),
+                        Err(e) => {
+                            last_err = format!(
+                                "读取结果图数据流失败: {}",
+                                describe_reqwest_error(&e, Some(img_url))
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = format!(
+                    "下载结果图失败: {}",
+                    describe_reqwest_error(&e, Some(img_url))
+                );
+            }
+        }
+
+        if attempt < 2 {
+            let next_mode = if attempt == 1 { "直连兜底" } else { "常规重试" };
+            crate::logger::warn(
+                "下载生成结果图失败，准备自动重试",
+                Some(&format!(
+                    "第 {}/3 次 ({}) · url={} · {}",
+                    attempt + 2,
+                    next_mode,
+                    safe_url,
+                    last_err
+                )),
+            );
+            tokio::time::sleep(Duration::from_millis(1000 * (attempt as u64 + 1))).await;
+        }
+    }
+
+    Err(anyhow!("{}", last_err))
+}
+
 async fn parse_api_response(
     resp: Result<reqwest::Response, reqwest::Error>,
     label: &str,
@@ -386,13 +514,7 @@ async fn generate_openai_compat(
                 let raw = decode_base64_image(b64)?;
                 out.push(normalize_to_png(&raw)?);
             } else if let Some(img_url) = item.get("url").and_then(|v| v.as_str()) {
-                let dl = client
-                    .get(img_url)
-                    .timeout(TIMEOUT_IMAGE_GEN)
-                    .send()
-                    .await?
-                    .bytes()
-                    .await?;
+                let dl = download_image_bytes(client, img_url).await?;
                 out.push(normalize_to_png(&dl)?);
             }
         }
@@ -540,6 +662,42 @@ async fn edit_openai_json(client: &Client, ctx: &OpenAiEditCtx<'_>) -> Result<Va
     parse_api_response(resp, "图生图接口(JSON)").await
 }
 
+const GEMINI_ASPECT_RATIOS: &[(&str, f64)] = &[
+    ("1:1", 1.0),
+    ("4:3", 4.0 / 3.0),
+    ("3:4", 3.0 / 4.0),
+    ("3:2", 3.0 / 2.0),
+    ("2:3", 2.0 / 3.0),
+    ("16:9", 16.0 / 9.0),
+    ("9:16", 9.0 / 16.0),
+];
+
+const IMAGEN_ASPECT_RATIOS: &[(&str, f64)] = &[
+    ("1:1", 1.0),
+    ("4:3", 4.0 / 3.0),
+    ("3:4", 3.0 / 4.0),
+    ("16:9", 16.0 / 9.0),
+    ("9:16", 9.0 / 16.0),
+];
+
+/// 按对数宽高比距离选出最贴近选区/捕获尺寸的标准比例，避免模型默认输出 1:1 导致局部重绘构图偏移
+fn closest_aspect_ratio(width: i32, height: i32, candidates: &[(&'static str, f64)]) -> &'static str {
+    if width <= 0 || height <= 0 {
+        return "1:1";
+    }
+    let ratio = width as f64 / height as f64;
+    let mut best_label = "1:1";
+    let mut best_dist = f64::INFINITY;
+    for &(label, target) in candidates {
+        let dist = (ratio / target).ln().abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best_label = label;
+        }
+    }
+    best_label
+}
+
 async fn generate_gemini(
     client: &Client,
     profile: &ProviderProfile,
@@ -554,6 +712,8 @@ async fn generate_gemini(
         format!("{}/v1beta", base)
     };
     let clean_model = model.trim_start_matches("models/");
+    let explicit_aspect = (!req.aspect_ratio.trim().is_empty() && req.aspect_ratio.trim() != "auto")
+        .then(|| req.aspect_ratio.trim().to_string());
 
     // Imagen models use :predict; Gemini native image models use :generateContent
     if clean_model.to_ascii_lowercase().starts_with("imagen") {
@@ -561,8 +721,13 @@ async fn generate_gemini(
         let mut params = json!({
             "sampleCount": req.count.clamp(1, 4)
         });
-        if !req.aspect_ratio.is_empty() && req.aspect_ratio != "auto" {
-            params["aspectRatio"] = Value::String(req.aspect_ratio.clone());
+        let imagen_aspect = explicit_aspect.or_else(|| {
+            req.capture_bounds
+                .as_ref()
+                .map(|b| closest_aspect_ratio(b.width, b.height, IMAGEN_ASPECT_RATIOS).to_string())
+        });
+        if let Some(ar) = imagen_aspect {
+            params["aspectRatio"] = Value::String(ar);
         }
         let body = json!({
             "instances": [{ "prompt": req.prompt }],
@@ -617,8 +782,13 @@ async fn generate_gemini(
         "responseModalities": ["TEXT", "IMAGE"]
     });
     let mut img_cfg = serde_json::Map::new();
-    if !req.aspect_ratio.is_empty() && req.aspect_ratio != "auto" {
-        img_cfg.insert("aspectRatio".to_string(), Value::String(req.aspect_ratio.clone()));
+    let gemini_aspect = explicit_aspect.or_else(|| {
+        req.capture_bounds
+            .as_ref()
+            .map(|b| closest_aspect_ratio(b.width, b.height, GEMINI_ASPECT_RATIOS).to_string())
+    });
+    if let Some(ar) = gemini_aspect {
+        img_cfg.insert("aspectRatio".to_string(), Value::String(ar));
     }
     if matches!(req.resolution_tier.as_str(), "1K" | "2K" | "4K") {
         img_cfg.insert("imageSize".to_string(), Value::String(req.resolution_tier.clone()));
@@ -840,6 +1010,26 @@ fn cleanup_polished(raw: &str) -> String {
             .trim();
         s = s.trim_end_matches("```").trim();
     }
+    let prefixes = [
+        "局部修改建议：",
+        "局部修改建议:",
+        "修改提示词：",
+        "修改提示词:",
+        "润色后的提示词：",
+        "润色后的提示词:",
+        "润色结果：",
+        "润色结果:",
+        "提示词：",
+        "提示词:",
+        "Prompt:",
+        "Prompt：",
+    ];
+    for p in prefixes {
+        if let Some(rest) = s.strip_prefix(p) {
+            s = rest.trim();
+            break;
+        }
+    }
     let s = s.trim_matches(|c: char| {
         matches!(
             c,
@@ -849,6 +1039,47 @@ fn cleanup_polished(raw: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// 图生图 / 局部修图锁形保边约束：仅附加到发送给上游模型的提示词，避免重复拼接
+pub fn apply_lock_shape_constraint(prompt: &str, has_input_image: bool, lock_shape: bool) -> String {
+    let trimmed = prompt.trim();
+    if !lock_shape || !has_input_image || trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("严格保持原图")
+        || trimmed.contains("不缩放")
+        || trimmed.contains("轮廓形状")
+        || lower.contains("strictly preserve")
+        || lower.contains("do not shift")
+    {
+        return trimmed.to_string();
+    }
+    let has_cjk = trimmed
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    if has_cjk {
+        let sep = if trimmed.ends_with(['。', '！', '!', '；', ';']) {
+            ""
+        } else {
+            "。"
+        };
+        format!(
+            "{}{}严格保持原图轮廓、形状、位置、比例、原有画风、环境光影与四周边缘完全不变，不缩放、不平移、不裁切，不改动其他任何区域。",
+            trimmed, sep
+        )
+    } else {
+        let sep = if trimmed.ends_with(['.', '!', ';']) {
+            " "
+        } else {
+            ". "
+        };
+        format!(
+            "{}{}Strictly preserve the exact original geometry, silhouette, scale, position, art style, lighting, and border pixels; do not shift, zoom, crop, or alter any other region.",
+            trimmed, sep
+        )
+    }
+}
+
 pub async fn polish_prompt(
     client: &Client,
     profile: &ProviderProfile,
@@ -856,6 +1087,7 @@ pub async fn polish_prompt(
     target_model: &str,
     polish_model: &str,
     is_edit: bool,
+    lock_shape: bool,
 ) -> Result<String> {
     let trimmed = prompt.trim();
     if trimmed.is_empty() {
@@ -879,16 +1111,27 @@ pub async fn polish_prompt(
     } else {
         polish_model.trim().to_string()
     };
-    let mode_desc = if is_edit { "图生图 / 局部修改" } else { "文生图" };
     let target = if target_model.trim().is_empty() {
         "当前生图模型"
     } else {
         target_model.trim()
     };
-    let system = format!(
-        "你是资深 AI 绘画提示词编辑。用户会给你一段画面描述或修改指令，请在不改变原意的前提下，润色成适合「{}」{}的高质量提示词。要求：1) 保留用户指定的核心主体与修改内容，不添加与原文冲突的元素；2) 适当补充材质、光影、构图视角、细节与画质描述；3) 只输出润色后的提示词文本，不要解释、不要引号、不要分点；4) 控制在 120 字以内，语言与用户输入保持一致。",
-        target, mode_desc
-    );
+    let system = if is_edit {
+        let lock_clause = if lock_shape {
+            "2) 必须明确约束“严格保持原图主体轮廓、形状、位置、比例、原有画风笔触、环境光影与四周边缘完全不变，不缩放、不平移、不裁切，不改动其他任何区域”；"
+        } else {
+            "2) 尽量保持原图画风、光影与未改动区域自然衔接；"
+        };
+        format!(
+            "你是资深 Photoshop AI 局部修图提示词专家。用户会给你一段针对原图局部的修改指令，请润色成适合「{}」图生图/局部精确修改的指令。严格遵守：1) 采用直接修改指令式写法（只说明要改哪个部位及目标效果），不要重新编造或描述整张画面；{}3) 严禁擅自添加“写实摄影质感”“8K高清”“电影光影”“重新构图”“景深”等会破坏原图画风或引发重绘变形的词；4) 只输出最终提示词正文，严禁带“局部修改建议：”“提示词：”等任何前缀、引号、解释或分点；5) 控制在 110 字以内，语言与用户输入保持一致。",
+            target, lock_clause
+        )
+    } else {
+        format!(
+            "你是资深 AI 绘画提示词编辑。用户会给你一段画面描述，请在不改变原意的前提下，润色成适合「{}」文生图的高质量提示词。要求：1) 保留用户指定的核心主体与元素，不添加冲突内容；2) 适当补充材质、光影、构图视角与氛围细节；3) 只输出润色后的提示词正文，严禁带任何前缀、解释、引号或分点；4) 控制在 120 字以内，语言与用户输入保持一致。",
+            target
+        )
+    };
 
     let raw = match profile.protocol.clone() {
         ProviderProtocol::OpenAiCompat => {
@@ -1089,12 +1332,56 @@ mod tests {
     }
 
     #[test]
+    fn test_closest_aspect_ratio() {
+        assert_eq!(closest_aspect_ratio(1000, 1000, GEMINI_ASPECT_RATIOS), "1:1");
+        assert_eq!(closest_aspect_ratio(1920, 1080, GEMINI_ASPECT_RATIOS), "16:9");
+        assert_eq!(closest_aspect_ratio(1080, 1920, GEMINI_ASPECT_RATIOS), "9:16");
+        assert_eq!(closest_aspect_ratio(900, 600, GEMINI_ASPECT_RATIOS), "3:2");
+        assert_eq!(closest_aspect_ratio(800, 600, GEMINI_ASPECT_RATIOS), "4:3");
+        assert_eq!(closest_aspect_ratio(600, 900, GEMINI_ASPECT_RATIOS), "2:3");
+        assert_eq!(closest_aspect_ratio(900, 600, IMAGEN_ASPECT_RATIOS), "4:3");
+        assert_eq!(closest_aspect_ratio(0, 100, GEMINI_ASPECT_RATIOS), "1:1");
+    }
+
+    #[test]
     fn test_extract_chat_text_and_cleanup() {
         let v: Value = serde_json::from_str(
-            r#"{"choices":[{"message":{"role":"assistant","content":"「黑色指甲，其他细节保持不变。」"}}]}"#,
+            r#"{"choices":[{"message":{"role":"assistant","content":"局部修改建议：「黑色指甲，其他细节保持不变。」"}}]}"#,
         )
         .unwrap();
         let s = extract_chat_text(&v).unwrap();
         assert_eq!(cleanup_polished(&s), "黑色指甲，其他细节保持不变。");
+    }
+
+    #[test]
+    fn test_strip_url_query() {
+        assert_eq!(
+            strip_url_query("https://dashscope.oss.aliyuncs.com/a/b.png?Expires=123&Signature=abc"),
+            "https://dashscope.oss.aliyuncs.com/a/b.png"
+        );
+        assert_eq!(
+            strip_url_query("https://example.com/a.png"),
+            "https://example.com/a.png"
+        );
+    }
+
+    #[test]
+    fn test_apply_lock_shape_constraint() {
+        let zh = apply_lock_shape_constraint("仅将指甲改为淡黄色", true, true);
+        assert!(zh.contains("严格保持原图轮廓"));
+        // 已有约束不重复追加
+        assert_eq!(apply_lock_shape_constraint(&zh, true, true), zh);
+        // 英文自动追加英文约束
+        let en = apply_lock_shape_constraint("Change nails to light yellow", true, true);
+        assert!(en.contains("Strictly preserve"));
+        // 文生图（无输入图）或关闭开关不追加
+        assert_eq!(
+            apply_lock_shape_constraint("一只橘猫", false, true),
+            "一只橘猫"
+        );
+        assert_eq!(
+            apply_lock_shape_constraint("仅将指甲改为淡黄色", true, false),
+            "仅将指甲改为淡黄色"
+        );
     }
 }

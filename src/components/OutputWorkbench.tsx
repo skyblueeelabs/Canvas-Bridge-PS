@@ -25,6 +25,9 @@ interface OutputWorkbenchProps {
   onOpenTaskFolder: (task: GenerationTask) => void;
   onReuse: (task: GenerationTask) => void;
   onGoHistory: () => void;
+  favoriteGroups: string[];
+  onToggleFavorite: (task: GenerationTask) => void;
+  onChangeFavoriteGroup: (task: GenerationTask, group: string) => void;
 }
 
 function formatRunTime(iso: string): string {
@@ -55,7 +58,10 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
   onDelete,
   onOpenTaskFolder,
   onReuse,
-  onGoHistory
+  onGoHistory,
+  favoriteGroups,
+  onToggleFavorite,
+  onChangeFavoriteGroup
 }) => {
   const activeTask =
     tasks.find((t) => t.id === selectedTaskId) || tasks[0] || null;
@@ -169,6 +175,32 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
               >
                 总览
               </button>
+            )}
+            <button
+              type="button"
+              className={`btn btn-xs ${activeTask.favorite ? "btn-fav-active" : ""}`}
+              title={
+                activeTask.favorite
+                  ? `已收藏到「${activeTask.favoriteGroup || "默认收藏"}」，点击取消收藏`
+                  : "收藏当前提示词与模型组合"
+              }
+              onClick={() => onToggleFavorite(activeTask)}
+            >
+              {activeTask.favorite ? "★ 已收藏" : "☆ 收藏"}
+            </button>
+            {activeTask.favorite && (
+              <select
+                className="fav-group-select"
+                title="切换收藏分组"
+                value={activeTask.favoriteGroup || "默认收藏"}
+                onChange={(e) => onChangeFavoriteGroup(activeTask, e.target.value)}
+              >
+                {favoriteGroups.map((g) => (
+                  <option key={g} value={g}>
+                    {g}
+                  </option>
+                ))}
+              </select>
             )}
             <button
               type="button"
@@ -313,6 +345,21 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
                   >
                     <img src={imageSrc(img)} alt={`result-${idx + 1}`} />
                     <span className="overview-index">#{idx + 1}</span>
+                    <button
+                      type="button"
+                      className={`tile-fav-btn ${activeTask.favorite ? "active" : ""}`}
+                      title={
+                        activeTask.favorite
+                          ? `已收藏（${activeTask.favoriteGroup || "默认收藏"}），点击取消`
+                          : "收藏提示词与模型组合"
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleFavorite(activeTask);
+                      }}
+                    >
+                      {activeTask.favorite ? "★" : "☆"}
+                    </button>
                     <span className="wb-gallery-size">
                       {img.width}×{img.height}
                     </span>
@@ -409,6 +456,25 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
                   {focusedImage.model || activeTask.model} · {focusedImage.width}×
                   {focusedImage.height}
                 </span>
+                <button
+                  type="button"
+                  className={`tile-fav-btn tile-fav-pill ${activeTask.favorite ? "active" : ""}`}
+                  title={
+                    activeTask.favorite
+                      ? `已收藏到「${activeTask.favoriteGroup || "默认收藏"}」，点击取消`
+                      : "收藏这条提示词与模型组合"
+                  }
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleFavorite(activeTask);
+                  }}
+                >
+                  <span>{activeTask.favorite ? "★" : "☆"}</span>
+                  <span>
+                    {activeTask.favorite ? activeTask.favoriteGroup || "默认收藏" : "收藏"}
+                  </span>
+                </button>
               </div>
 
               {/* 聚焦态底部操作栏 */}
@@ -515,6 +581,14 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
                     )}
                     {t.results.length > 1 && (
                       <span className="wb-run-count">{t.results.length}</span>
+                    )}
+                    {t.favorite && (
+                      <span
+                        className="wb-run-fav"
+                        title={`已收藏 · ${t.favoriteGroup || "默认收藏"}`}
+                      >
+                        ★
+                      </span>
                     )}
                   </div>
                   <div className="wb-run-meta">
