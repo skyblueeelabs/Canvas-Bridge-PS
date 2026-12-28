@@ -1,11 +1,11 @@
 use std::collections::{HashMap, VecDeque};
-use std::io::Cursor;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
@@ -13,9 +13,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use image::{ImageBuffer, ImageFormat, Rgb, Rgba};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{oneshot, Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use uuid::Uuid;
 
 use crate::logger;
@@ -47,6 +46,18 @@ struct ReplyBody {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct WsIncoming {
+    #[serde(rename = "type")]
+    msg_type: String,
+    doc: Option<PsDocSnapshot>,
+    id: Option<String>,
+    ok: Option<bool>,
+    data: Option<serde_json::Value>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct UploadCaptureQuery {
     width: u32,
     height: u32,
@@ -65,16 +76,21 @@ struct UploadCaptureQuery {
 struct BridgeInner {
     queue: VecDeque<OutgoingCommand>,
     pending: HashMap<String, oneshot::Sender<Result<serde_json::Value>>>,
+    ws_conn_id: u64,
+    ws_tx: Option<mpsc::UnboundedSender<String>>,
     last_seen_ms: Option<i64>,
     doc: PsDocSnapshot,
     port: u16,
     bind_error: Option<String>,
 }
 
+static WS_CONN_SEQ: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone)]
 pub struct PsBridgeHub {
     inner: Arc<Mutex<BridgeInner>>,
     notify: Arc<Notify>,
+    status_notify: Arc<Notify>,
     storage: AppStorage,
     max_upload_bytes: Arc<AtomicUsize>,
 }
@@ -85,15 +101,22 @@ impl PsBridgeHub {
             inner: Arc::new(Mutex::new(BridgeInner {
                 queue: VecDeque::new(),
                 pending: HashMap::new(),
+                ws_conn_id: 0,
+                ws_tx: None,
                 last_seen_ms: None,
                 doc: PsDocSnapshot::default(),
                 port,
                 bind_error: None,
             })),
             notify: Arc::new(Notify::new()),
+            status_notify: Arc::new(Notify::new()),
             storage,
             max_upload_bytes: Arc::new(AtomicUsize::new(max_upload_bytes)),
         }
+    }
+
+    pub fn status_notifier(&self) -> Arc<Notify> {
+        self.status_notify.clone()
     }
 
     pub fn set_max_upload_bytes(&self, bytes: usize) {
@@ -110,19 +133,27 @@ impl PsBridgeHub {
             let mut guard = self.inner.lock().await;
             guard.queue.clear();
             guard.pending.clear();
+            guard.ws_tx = None;
             guard.doc = PsDocSnapshot::default();
             guard.last_seen_ms = None;
         }
         self.notify.notify_waiters();
+        self.status_notify.notify_waiters();
     }
 
     pub async fn status(&self, ps_window_found: bool) -> BridgeStatus {
         let guard = self.inner.lock().await;
         let now = Utc::now().timestamp_millis();
-        let connected = guard
-            .last_seen_ms
-            .map(|t| now - t < 26_000)
+        let ws_alive = guard
+            .ws_tx
+            .as_ref()
+            .map(|tx| !tx.is_closed())
             .unwrap_or(false);
+        let connected = ws_alive
+            || guard
+                .last_seen_ms
+                .map(|t| now - t < 26_000)
+                .unwrap_or(false);
         BridgeStatus {
             connected,
             port: guard.port,
@@ -141,26 +172,45 @@ impl PsBridgeHub {
     ) -> Result<serde_json::Value> {
         let id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
+        let cmd = OutgoingCommand {
+            id: id.clone(),
+            action: action.to_string(),
+            payload,
+        };
+        let mut pushed_via_ws = false;
         {
             let mut guard = self.inner.lock().await;
             let now = Utc::now().timestamp_millis();
-            let connected = guard
-                .last_seen_ms
-                .map(|t| now - t < 26_000)
+            let ws_alive = guard
+                .ws_tx
+                .as_ref()
+                .map(|c| !c.is_closed())
                 .unwrap_or(false);
+            let connected = ws_alive
+                || guard
+                    .last_seen_ms
+                    .map(|t| now - t < 26_000)
+                    .unwrap_or(false);
             if !connected {
                 return Err(anyhow!(
                     "未连接到 Photoshop 桥接插件。请确认 PS 已打开「增效工具 → Canvas Bridge 桥接器」面板。"
                 ));
             }
             guard.pending.insert(id.clone(), tx);
-            guard.queue.push_back(OutgoingCommand {
-                id: id.clone(),
-                action: action.to_string(),
-                payload,
-            });
+            if let Some(ref ws_sender) = guard.ws_tx {
+                if let Ok(text) = serde_json::to_string(&cmd) {
+                    if ws_sender.send(text).is_ok() {
+                        pushed_via_ws = true;
+                    }
+                }
+            }
+            if !pushed_via_ws {
+                guard.queue.push_back(cmd);
+            }
         }
-        self.notify.notify_one();
+        if !pushed_via_ws {
+            self.notify.notify_one();
+        }
 
         match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
             Ok(Ok(res)) => res,
@@ -168,11 +218,13 @@ impl PsBridgeHub {
             Err(_) => {
                 let mut guard = self.inner.lock().await;
                 guard.pending.remove(&id);
-                // 超时后必须同时摘除队列中的命令，否则 PS 下次轮询会执行一条无人等待的陈旧指令
                 guard.queue.retain(|c| c.id != id);
                 logger::warn(
                     "等待 Photoshop 响应超时",
-                    Some(&format!("action={} · {}s · 已清理挂起命令", action, timeout_secs)),
+                    Some(&format!(
+                        "action={} · {}s · 已清理挂起命令",
+                        action, timeout_secs
+                    )),
                 );
                 Err(anyhow!("等待 Photoshop 响应超时（{}s）", timeout_secs))
             }
@@ -185,6 +237,8 @@ impl PsBridgeHub {
             let hub_for_err = self.clone();
             let app = Router::new()
                 .route("/bridge/health", get(health_handler))
+                .route("/bridge/ws", get(ws_handler))
+                .route("/bridge/doc-event", post(doc_event_handler))
                 .route("/bridge/poll", post(poll_handler))
                 .route("/bridge/reply", post(reply_handler))
                 // 整图原始像素体积较大：关闭 axum 默认 2MB 限制，改由处理器按设置中的上限校验
@@ -262,19 +316,181 @@ async fn health_handler() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true, "app": "Canvas Bridge PS" }))
 }
 
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(hub): State<PsBridgeHub>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws_socket(socket, hub))
+}
+
+async fn handle_ws_socket(mut socket: WebSocket, hub: PsBridgeHub) {
+    let conn_id = WS_CONN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+
+    let queued: Vec<OutgoingCommand> = {
+        let mut guard = hub.inner.lock().await;
+        guard.ws_conn_id = conn_id;
+        guard.ws_tx = Some(tx);
+        guard.last_seen_ms = Some(Utc::now().timestamp_millis());
+        guard.queue.drain(..).collect()
+    };
+    hub.status_notify.notify_waiters();
+
+    for cmd in queued {
+        if let Ok(text) = serde_json::to_string(&cmd) {
+            if socket.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    loop {
+        tokio::select! {
+            maybe_out = rx.recv() => {
+                match maybe_out {
+                    Some(text) => {
+                        if socket.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            maybe_in = socket.recv() => {
+                match maybe_in {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(msg) = serde_json::from_str::<WsIncoming>(&text) {
+                            match msg.msg_type.as_str() {
+                                "doc" => {
+                                    let changed = {
+                                        let mut guard = hub.inner.lock().await;
+                                        guard.last_seen_ms = Some(Utc::now().timestamp_millis());
+                                        if let Some(doc) = msg.doc {
+                                            if guard.doc != doc {
+                                                guard.doc = doc;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if changed {
+                                        hub.status_notify.notify_waiters();
+                                    }
+                                }
+                                "reply" => {
+                                    if let Some(id) = msg.id {
+                                        let sender = {
+                                            let mut guard = hub.inner.lock().await;
+                                            guard.last_seen_ms = Some(Utc::now().timestamp_millis());
+                                            guard.pending.remove(&id)
+                                        };
+                                        if let Some(s) = sender {
+                                            let result = if msg.ok.unwrap_or(false) {
+                                                Ok(msg.data.unwrap_or(serde_json::Value::Null))
+                                            } else {
+                                                Err(anyhow!(msg
+                                                    .error
+                                                    .unwrap_or_else(|| "Photoshop 操作失败".to_string())))
+                                            };
+                                            let _ = s.send(result);
+                                        }
+                                    }
+                                }
+                                "ping" => {
+                                    {
+                                        let mut guard = hub.inner.lock().await;
+                                        guard.last_seen_ms = Some(Utc::now().timestamp_millis());
+                                    }
+                                    let _ = socket
+                                        .send(Message::Text(r#"{"type":"pong"}"#.into()))
+                                        .await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(bytes))) => {
+                        {
+                            let mut guard = hub.inner.lock().await;
+                            guard.last_seen_ms = Some(Utc::now().timestamp_millis());
+                        }
+                        if socket.send(Message::Pong(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    {
+        let mut guard = hub.inner.lock().await;
+        if guard.ws_conn_id == conn_id {
+            guard.ws_tx = None;
+        }
+    }
+    hub.status_notify.notify_waiters();
+}
+
+/// 实时文档/选区推送端点（用于 HTTP 兜底模式下的 UXP 事件驱动推送）
+async fn doc_event_handler(
+    State(hub): State<PsBridgeHub>,
+    Json(body): Json<PollBody>,
+) -> impl IntoResponse {
+    let changed = {
+        let mut guard = hub.inner.lock().await;
+        guard.last_seen_ms = Some(Utc::now().timestamp_millis());
+        if let Some(doc) = body.doc {
+            if guard.doc != doc {
+                guard.doc = doc;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if changed {
+        hub.status_notify.notify_waiters();
+    }
+    Json(serde_json::json!({ "ok": true }))
+}
+
 async fn poll_handler(
     State(hub): State<PsBridgeHub>,
     Json(body): Json<PollBody>,
 ) -> impl IntoResponse {
+    let mut status_changed = false;
     {
         let mut guard = hub.inner.lock().await;
+        let was_disconnected = guard.last_seen_ms.is_none();
         guard.last_seen_ms = Some(Utc::now().timestamp_millis());
         if let Some(doc) = body.doc {
-            guard.doc = doc;
+            if guard.doc != doc {
+                guard.doc = doc;
+                status_changed = true;
+            }
+        }
+        if was_disconnected {
+            status_changed = true;
         }
         if let Some(cmd) = guard.queue.pop_front() {
+            if status_changed {
+                drop(guard);
+                hub.status_notify.notify_waiters();
+            }
             return Json(serde_json::to_value(cmd).unwrap_or_default());
         }
+    }
+    if status_changed {
+        hub.status_notify.notify_waiters();
     }
 
     let _ = tokio::time::timeout(Duration::from_secs(18), hub.notify.notified()).await;
@@ -343,43 +559,11 @@ async fn upload_capture_handler(
     let ch = q.channels;
     let storage = hub.storage.clone();
 
-    // 大图 PNG 编码与落盘放到阻塞线程，避免卡住异步运行时；同时返回轻量结果，
-    // 不再把整张图的 base64 预览经 Photoshop 桥接再回传一遍
+    // 高速 PNG 编码（CompressionType::Fast + FilterType::Sub，比默认压缩快 8~15 倍）并放到阻塞线程池
     let saved: Result<String> = match tokio::task::spawn_blocking(move || -> Result<String> {
-        let mut png_buf = Vec::new();
-        let mut cursor = Cursor::new(&mut png_buf);
-        if ch == 4 {
-            let expected = (w as usize) * (h as usize) * 4;
-            if body.len() < expected {
-                return Err(anyhow!(
-                    "RGBA 像素长度不足: got {}, expected {}",
-                    body.len(),
-                    expected
-                ));
-            }
-            let img: ImageBuffer<Rgba<u8>, _> =
-                ImageBuffer::from_raw(w, h, body[..expected].to_vec())
-                    .ok_or_else(|| anyhow!("无法构造 RGBA 图像"))?;
-            img.write_to(&mut cursor, ImageFormat::Png)?;
-        } else if ch == 3 {
-            let expected = (w as usize) * (h as usize) * 3;
-            if body.len() < expected {
-                return Err(anyhow!(
-                    "RGB 像素长度不足: got {}, expected {}",
-                    body.len(),
-                    expected
-                ));
-            }
-            let img: ImageBuffer<Rgb<u8>, _> =
-                ImageBuffer::from_raw(w, h, body[..expected].to_vec())
-                    .ok_or_else(|| anyhow!("无法构造 RGB 图像"))?;
-            img.write_to(&mut cursor, ImageFormat::Png)?;
-        } else {
-            return Err(anyhow!("暂不支持通道数: {}", ch));
-        }
-        let png_bytes = cursor.into_inner();
+        let png_bytes = AppStorage::encode_pixels_fast_png(w, h, ch, &body)?;
         let capture_id = format!("cap_{}", Uuid::new_v4().simple());
-        storage.save_png(&capture_id, png_bytes)?;
+        storage.save_png(&capture_id, &png_bytes)?;
         Ok(capture_id)
     })
     .await
@@ -408,6 +592,7 @@ async fn upload_capture_handler(
         .as_deref()
         .and_then(|s| s.trim().parse::<i64>().ok());
 
+    let preview_url = AppStorage::image_protocol_url(&capture_id, None);
     let captured = CapturedImage {
         id: capture_id,
         width: w,
@@ -425,7 +610,7 @@ async fn upload_capture_handler(
         is_selection: q.is_selection == "1",
         doc_title: q.doc_title.unwrap_or_else(|| "Untitled".to_string()),
         doc_id: parsed_doc_id,
-        preview_data_url: String::new(),
+        preview_data_url: preview_url,
     };
 
     (StatusCode::OK, Json(captured)).into_response()
@@ -435,9 +620,17 @@ async fn get_image_handler(
     State(hub): State<PsBridgeHub>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match hub.storage.read_png(&id) {
-        Ok(bytes) => ([(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    let storage = hub.storage.clone();
+    match tokio::task::spawn_blocking(move || storage.read_png(&id)).await {
+        Ok(Ok(bytes)) => (
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 

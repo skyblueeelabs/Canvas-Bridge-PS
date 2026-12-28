@@ -6,6 +6,7 @@
   "use strict";
 
   const BRIDGE_BASE = "http://127.0.0.1:27182";
+  const BRIDGE_WS = "ws://127.0.0.1:27182/bridge/ws";
   const ps = require("photoshop");
   const uxp = require("uxp");
   const app = ps.app;
@@ -288,6 +289,8 @@
     const expectedDocId =
       payload && typeof payload.expectedDocId === "number" ? payload.expectedDocId : null;
     const preserveAspect = !!(payload && payload.preserveAspect);
+    const replaceLayerId =
+      payload && typeof payload.replaceLayerId === "number" ? payload.replaceLayerId : null;
 
     if (expectedDocId !== null && doc.id !== expectedDocId) {
       let matched = null;
@@ -585,6 +588,16 @@
             }
           }
 
+          // 可选无损替换：若用户开启“替换上次图层”，先归位新图层再删除旧的 AI 图层，避免反复抽卡堆积废图层
+          if (replaceLayerId != null && replaceLayerId !== layer.id) {
+            try {
+              const oldInfo = findLayerInTree(replaceLayerId, app.activeDocument);
+              if (oldInfo && oldInfo.layer && typeof oldInfo.layer.delete === "function") {
+                await Promise.resolve(oldInfo.layer.delete());
+              }
+            } catch (_) {}
+          }
+
           const finalB = readBounds(layer.boundsNoEffects || layer.bounds, docRes);
           if (finalB) {
             placedBounds = {
@@ -653,6 +666,118 @@
     };
   }
 
+  let activeWs = null;
+  let wsPingTimer = null;
+  let docPushTimer = null;
+  let lastDocSig = "";
+
+  function docSignature(snap) {
+    if (!snap || !snap.hasDocument) return "none";
+    const b = snap.selectionBounds;
+    return [
+      snap.documentId,
+      snap.title,
+      snap.width,
+      snap.height,
+      snap.hasSelection ? 1 : 0,
+      b ? `${b.left},${b.top},${b.right},${b.bottom}` : ""
+    ].join("|");
+  }
+
+  async function pushDocSnapshot(force) {
+    const snap = getDocSnapshot();
+    const sig = docSignature(snap);
+    if (!force && sig === lastDocSig) return;
+    lastDocSig = sig;
+    if (activeWs && activeWs.readyState === 1) {
+      try {
+        activeWs.send(JSON.stringify({ type: "doc", doc: snap }));
+        return;
+      } catch (_) {}
+    }
+    try {
+      await fetchWithTimeout(
+        `${BRIDGE_BASE}/bridge/doc-event`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ doc: snap })
+        },
+        3000,
+        "推送文档状态"
+      );
+    } catch (_) {}
+  }
+
+  function scheduleDocPush() {
+    if (docPushTimer) clearTimeout(docPushTimer);
+    docPushTimer = setTimeout(() => {
+      docPushTimer = null;
+      pushDocSnapshot(false);
+    }, 80);
+  }
+
+  function installPsEventListeners() {
+    if (!action || typeof action.addNotificationListener !== "function") return;
+    const events = [
+      "select",
+      "set",
+      "make",
+      "open",
+      "close",
+      "hostFocusChanged",
+      "delete",
+      "crop",
+      "canvasSize",
+      "imageSize"
+    ];
+    try {
+      action.addNotificationListener(events, () => {
+        scheduleDocPush();
+      });
+    } catch (_) {}
+  }
+
+  async function executeBridgeCommand(msg) {
+    setStatus("busy", `执行：${msg.action}`);
+    let ok = true;
+    let data = null;
+    let errText = null;
+    try {
+      if (msg.action === "get_doc_info") {
+        data = getDocSnapshot();
+      } else if (msg.action === "capture") {
+        data = await handleCapture(msg.id, msg.payload || {});
+      } else if (msg.action === "place_image") {
+        data = await handlePlaceImage(msg.payload || {});
+      } else {
+        throw new Error(`未知桥接命令: ${msg.action}`);
+      }
+    } catch (err) {
+      ok = false;
+      errText = err && err.message ? err.message : String(err);
+      setLog(`失败：${errText}`);
+    }
+    if (activeWs && activeWs.readyState === 1) {
+      try {
+        activeWs.send(
+          JSON.stringify({
+            type: "reply",
+            id: msg.id,
+            ok,
+            data: ok ? data : null,
+            error: ok ? null : errText
+          })
+        );
+      } catch (_) {
+        await replyCommand(msg.id, ok, data, errText);
+      }
+    } else {
+      await replyCommand(msg.id, ok, data, errText);
+    }
+    setStatus("ok", "已连接桌面端");
+  }
+
   async function replyCommand(id, ok, data, error) {
     await fetchWithTimeout(
       `${BRIDGE_BASE}/bridge/reply`,
@@ -671,8 +796,87 @@
     );
   }
 
+  function connectWebSocketOnce(gen) {
+    if (typeof WebSocket === "undefined") {
+      return Promise.resolve(false);
+    }
+    return new Promise((resolve) => {
+      let opened = false;
+      let done = false;
+      const finish = (everOpened) => {
+        if (done) return;
+        done = true;
+        if (wsPingTimer) {
+          clearInterval(wsPingTimer);
+          wsPingTimer = null;
+        }
+        if (activeWs === ws) activeWs = null;
+        resolve(everOpened);
+      };
+      let ws = null;
+      try {
+        ws = new WebSocket(BRIDGE_WS);
+      } catch (_) {
+        finish(false);
+        return;
+      }
+      const openTimeout = setTimeout(() => {
+        if (!opened) {
+          try { ws.close(); } catch (_) {}
+          finish(false);
+        }
+      }, 3000);
+
+      ws.onopen = () => {
+        clearTimeout(openTimeout);
+        if (gen !== pollGeneration) {
+          try { ws.close(); } catch (_) {}
+          finish(false);
+          return;
+        }
+        opened = true;
+        activeWs = ws;
+        setStatus("ok", "已实时连接桌面端");
+        pushDocSnapshot(true);
+        wsPingTimer = setInterval(() => {
+          if (ws.readyState === 1) {
+            try { ws.send(JSON.stringify({ type: "ping" })); } catch (_) {}
+          }
+        }, 12000);
+      };
+
+      ws.onmessage = (ev) => {
+        if (gen !== pollGeneration) return;
+        try {
+          const msg = JSON.parse(String(ev.data || ""));
+          if (!msg || msg.type === "pong" || !msg.id) return;
+          executeBridgeCommand(msg);
+        } catch (_) {}
+      };
+
+      ws.onerror = () => {
+        clearTimeout(openTimeout);
+      };
+
+      ws.onclose = () => {
+        clearTimeout(openTimeout);
+        finish(opened);
+      };
+    });
+  }
+
   async function pollLoop(gen) {
     while (running && gen === pollGeneration) {
+      // 优先建立全双工 WebSocket（<15ms 实时选区推送 + 零延迟指令下发）
+      const usedWs = await connectWebSocketOnce(gen);
+      if (gen !== pollGeneration) return;
+      if (usedWs) {
+        setStatus("idle", "等待桌面端重连...");
+        await new Promise((r) => setTimeout(r, 900));
+        continue;
+      }
+
+      // 兜底：若当前 PS 版本不支持 WebSocket 或握手失败，自动回退 HTTP 长轮询
       try {
         const snap = getDocSnapshot();
         const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -694,26 +898,7 @@
         setStatus("ok", "已连接桌面端");
         const msg = await res.json();
         if (!msg || !msg.id) continue;
-
-        setStatus("busy", `执行：${msg.action}`);
-        try {
-          let result = null;
-          if (msg.action === "get_doc_info") {
-            result = getDocSnapshot();
-          } else if (msg.action === "capture") {
-            result = await handleCapture(msg.id, msg.payload || {});
-          } else if (msg.action === "place_image") {
-            result = await handlePlaceImage(msg.payload || {});
-          } else {
-            throw new Error(`未知桥接命令: ${msg.action}`);
-          }
-          await replyCommand(msg.id, true, result, null);
-        } catch (err) {
-          const errText = err && err.message ? err.message : String(err);
-          setLog(`失败：${errText}`);
-          await replyCommand(msg.id, false, null, errText);
-        }
-        setStatus("ok", "已连接桌面端");
+        await executeBridgeCommand(msg);
       } catch (_) {
         if (gen !== pollGeneration) return;
         setStatus("idle", "等待桌面端启动...");
@@ -724,6 +909,10 @@
 
   function restartPoll() {
     pollGeneration += 1;
+    if (activeWs) {
+      try { activeWs.close(); } catch (_) {}
+      activeWs = null;
+    }
     if (activePollAbort) {
       try { activePollAbort.abort(); } catch (_) {}
       activePollAbort = null;
@@ -735,9 +924,11 @@
   if (btnReconnect) btnReconnect.addEventListener("click", restartPoll);
   if (btnPingDoc) btnPingDoc.addEventListener("click", () => {
     const s = getDocSnapshot();
+    pushDocSnapshot(true);
     setLog(s.hasDocument ? `已刷新：${s.title} (${s.width}×${s.height})` : "未检测到打开的文档");
   });
 
+  installPsEventListeners();
   getDocSnapshot();
   pollLoop(pollGeneration);
 })();

@@ -9,9 +9,11 @@ pub struct PsWindowInfo {
 #[cfg(windows)]
 mod imp {
     use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+    use std::sync::{Arc, OnceLock};
 
     use super::PsWindowInfo;
     use crate::models::{DockMode, FollowAnchor};
+    use tokio::sync::Notify;
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, RECT,
@@ -23,19 +25,119 @@ mod imp {
         CreateMutexW, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW,
         PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, FindWindowW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-        IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow,
-        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SW_RESTORE,
+        DispatchMessageW, EnumWindows, FindWindowW, GetForegroundWindow, GetMessageW,
+        GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_DESTROY,
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+        EVENT_SYSTEM_MINIMIZESTART, HWND_NOTOPMOST, HWND_TOPMOST, MSG, OBJID_WINDOW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS,
     };
 
     static CACHED_PS_HWND: AtomicIsize = AtomicIsize::new(0);
     static CACHED_PS_PID: AtomicU32 = AtomicU32::new(0);
     static SINGLE_INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
+    static HOOK_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe extern "system" fn win_event_proc(
+        _hook: HWINEVENTHOOK,
+        event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        _id_child: i32,
+        _id_event_thread: u32,
+        _time: u32,
+    ) {
+        if id_object != OBJID_WINDOW.0 {
+            return;
+        }
+        let tracked = CACHED_PS_HWND.load(Ordering::Relaxed);
+        let interesting = match event {
+            EVENT_SYSTEM_FOREGROUND => true,
+            EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND => {
+                tracked == 0 || hwnd.0 as isize == tracked
+            }
+            EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_DESTROY => {
+                tracked != 0 && hwnd.0 as isize == tracked
+            }
+            _ => false,
+        };
+        if interesting {
+            if event == EVENT_OBJECT_DESTROY && hwnd.0 as isize == tracked {
+                CACHED_PS_HWND.store(0, Ordering::Relaxed);
+                CACHED_PS_PID.store(0, Ordering::Relaxed);
+            }
+            if let Some(notify) = HOOK_NOTIFY.get() {
+                notify.notify_one();
+            }
+        }
+    }
+
+    /// 启动独立 Win32 消息泵线程挂载 SetWinEventHook：
+    /// 60~144Hz 零延迟响应 PS 移动/缩放/最小化/切前台事件，闲时 0% CPU 唤醒
+    pub fn start_win_event_hook(notify: Arc<Notify>) {
+        if HOOK_NOTIFY.set(notify).is_err() {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("cb-win-event-hook".to_string())
+            .spawn(|| unsafe {
+                let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+                let h1 = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+                let h2 = SetWinEventHook(
+                    EVENT_SYSTEM_MINIMIZESTART,
+                    EVENT_SYSTEM_MINIMIZEEND,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+                let h3 = SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+                let h4 = SetWinEventHook(
+                    EVENT_OBJECT_DESTROY,
+                    EVENT_OBJECT_DESTROY,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                for h in [h1, h2, h3, h4] {
+                    if !h.is_invalid() {
+                        let _ = UnhookWinEvent(h);
+                    }
+                }
+            });
     }
 
     /// 防止用户双开抢占本机桥接端口；若已有实例运行则将其窗口置前并返回 false
@@ -57,7 +159,6 @@ mod imp {
                         }
                         return false;
                     }
-                    // 保持句柄存活至进程结束
                     let prev = SINGLE_INSTANCE_MUTEX.swap(handle.0 as isize, Ordering::SeqCst);
                     if prev != 0 {
                         let _ = CloseHandle(HANDLE(prev as *mut core::ffi::c_void));
@@ -93,6 +194,35 @@ mod imp {
         process_exe_path(pid).and_then(|full| {
             full.rsplit(['\\', '/']).next().map(|s| s.to_ascii_lowercase())
         })
+    }
+
+    fn read_ps_info_from_hwnd(hwnd: HWND) -> Option<PsWindowInfo> {
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                return None;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 {
+                return None;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_err() {
+                return None;
+            }
+            let w = (r.right - r.left) as i64;
+            let h = (r.bottom - r.top) as i64;
+            let minimized = IsIconic(hwnd).as_bool();
+            if !minimized && (w < 400 || h < 300) {
+                return None;
+            }
+            Some(PsWindowInfo {
+                hwnd: hwnd.0 as isize,
+                pid,
+                rect: (r.left, r.top, r.right, r.bottom),
+                minimized,
+            })
+        }
     }
 
     struct SearchCtx {
@@ -141,38 +271,39 @@ mod imp {
         if raw_hwnd == 0 || cached_pid == 0 {
             return None;
         }
-        unsafe {
-            let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
-            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
-                return None;
-            }
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid != cached_pid {
-                return None;
-            }
-            let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r).is_err() {
-                return None;
-            }
-            let w = (r.right - r.left) as i64;
-            let h = (r.bottom - r.top) as i64;
-            let minimized = IsIconic(hwnd).as_bool();
-            if !minimized && (w < 400 || h < 300) {
-                return None;
-            }
-            Some(PsWindowInfo {
-                hwnd: raw_hwnd,
-                pid,
-                rect: (r.left, r.top, r.right, r.bottom),
-                minimized,
-            })
+        let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+        let info = read_ps_info_from_hwnd(hwnd)?;
+        if info.pid != cached_pid {
+            return None;
         }
+        Some(info)
+    }
+
+    /// 零 OpenProcess 快速路径：优先按 Photoshop 主窗口类名直查
+    fn try_find_by_class() -> Option<PsWindowInfo> {
+        let cls = to_wide_null("Photoshop");
+        let hwnd = unsafe { FindWindowW(PCWSTR(cls.as_ptr()), None).ok()? };
+        if hwnd.0.is_null() {
+            return None;
+        }
+        read_ps_info_from_hwnd(hwnd)
     }
 
     pub fn find_photoshop_window() -> Option<PsWindowInfo> {
+        find_photoshop_window_opts(true)
+    }
+
+    pub fn find_photoshop_window_opts(allow_full_enum: bool) -> Option<PsWindowInfo> {
         if let Some(cached) = try_cached_photoshop_window() {
             return Some(cached);
+        }
+        if let Some(fast) = try_find_by_class() {
+            CACHED_PS_HWND.store(fast.hwnd, Ordering::Relaxed);
+            CACHED_PS_PID.store(fast.pid, Ordering::Relaxed);
+            return Some(fast);
+        }
+        if !allow_full_enum {
+            return None;
         }
         let mut ctx = SearchCtx { best: None };
         unsafe {
@@ -353,9 +484,10 @@ mod imp {
         auto_snap: bool,
         follow_anchor_enabled: bool,
         anchor: Option<&FollowAnchor>,
+        allow_full_enum: bool,
         tracker: &mut DockSyncTracker,
     ) -> (bool, Option<FollowAnchor>) {
-        let ps_opt = find_photoshop_window();
+        let ps_opt = find_photoshop_window_opts(allow_full_enum);
         let our_pid = unsafe { GetCurrentProcessId() };
 
         let want_topmost = match mode {
@@ -399,7 +531,6 @@ mod imp {
                         }
                         tracker.last_ps_rect = Some(ps.rect);
                     } else if let Some(cur_our) = get_window_rect(our_hwnd_raw) {
-                        // PS 没动而用户手动拖动/缩放了伴侣窗口：自动微调锁定锚点，不与用户抢鼠标
                         if let Some(prev_our) = tracker.last_our_rect {
                             let moved = (cur_our.0 - prev_our.0).abs() > 2
                                 || (cur_our.1 - prev_our.1).abs() > 2
@@ -447,6 +578,9 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
     use super::PsWindowInfo;
     use crate::models::{DockMode, FollowAnchor};
 
@@ -458,10 +592,14 @@ mod imp {
         pub was_following: bool,
     }
 
+    pub fn start_win_event_hook(_notify: Arc<Notify>) {}
     pub fn acquire_single_instance() -> bool {
         true
     }
     pub fn find_photoshop_window() -> Option<PsWindowInfo> {
+        None
+    }
+    pub fn find_photoshop_window_opts(_allow_full_enum: bool) -> Option<PsWindowInfo> {
         None
     }
     pub fn photoshop_exe_path() -> Option<String> {
@@ -479,6 +617,7 @@ mod imp {
         _auto_snap: bool,
         _follow_anchor_enabled: bool,
         _anchor: Option<&FollowAnchor>,
+        _allow_full_enum: bool,
         _tracker: &mut DockSyncTracker,
     ) -> (bool, Option<FollowAnchor>) {
         (false, None)
@@ -490,5 +629,5 @@ mod imp {
 
 pub use imp::{
     acquire_single_instance, compute_relative_anchor, find_photoshop_window, focus_photoshop,
-    photoshop_exe_path, snap_to_photoshop, sync_dock_state, DockSyncTracker,
+    photoshop_exe_path, snap_to_photoshop, start_win_event_hook, sync_dock_state, DockSyncTracker,
 };
