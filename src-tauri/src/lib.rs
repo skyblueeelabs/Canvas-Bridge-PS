@@ -1,6 +1,7 @@
 mod bridge;
 mod logger;
 mod models;
+mod net_proxy;
 mod plugin_install;
 mod providers;
 mod storage;
@@ -13,7 +14,6 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use chrono::Utc;
-use reqwest::Client;
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Mutex, RwLock};
@@ -23,14 +23,15 @@ use crate::bridge::PsBridgeHub;
 use crate::models::{
     ApiConfigImportResult, AppSettings, BridgeStatus, CapturedImage, DockMode, FetchModelsResult,
     GenerateRequest, GeneratedImage, GenerationSlot, GenerationTask, PromptHistoryItem,
-    PromptPreset, ProviderBalance, ProviderProfile, ProviderProtocol, SelectionBounds, TaskStatus,
+    PromptPreset, ProviderBalance, ProviderProfile, ProviderProtocol, SdWebUiResources,
+    SelectionBounds, TaskStatus,
 };
 use crate::storage::AppStorage;
 
 struct SharedState {
     storage: AppStorage,
     bridge: PsBridgeHub,
-    http: Client,
+    http_pool: net_proxy::DynamicHttpPool,
     settings: RwLock<AppSettings>,
     presets: RwLock<Vec<PromptPreset>>,
     prompt_history: Mutex<Vec<PromptHistoryItem>>,
@@ -845,6 +846,14 @@ async fn capture_from_ps(
 
 fn format_place_verify(res: &serde_json::Value) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if let Some(above) = res
+        .get("placedAboveLayerName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("位于「{}」上方", above));
+    }
     if let Some(dpi) = res.get("docResolution").and_then(|v| v.as_f64()) {
         parts.push(format!("DPI={:.0}", dpi));
     }
@@ -991,20 +1000,40 @@ async fn place_image_to_ps(
 }
 
 #[tauri::command]
+async fn get_proxy_status(
+    state: State<'_, Arc<SharedState>>,
+) -> Result<net_proxy::ProxyStatus, String> {
+    let settings = state.settings.read().await.clone();
+    Ok(net_proxy::resolve_proxy_status(
+        &settings.proxy_mode,
+        &settings.proxy_url,
+    ))
+}
+
+#[tauri::command]
 async fn fetch_provider_models(
     state: State<'_, Arc<SharedState>>,
     profile: ProviderProfile,
 ) -> Result<FetchModelsResult, String> {
     let started = Instant::now();
+    let settings = state.settings.read().await.clone();
+    let (client, proxy_st) = state.http_pool.client_for(&settings).await;
+    let proxy_label = proxy_st
+        .effective_proxy
+        .as_deref()
+        .unwrap_or("直连");
     logger::info(
         "开始拉取模型列表",
         Some(&format!(
-            "provider={} · protocol={:?} · url={}",
-            profile.name, profile.protocol, profile.base_url
+            "provider={} · protocol={:?} · url={} · 网络={}({})",
+            profile.name, profile.protocol, profile.base_url, proxy_st.source, proxy_label
         )),
     );
-    match providers::fetch_models(&state.http, &profile).await {
+    match providers::fetch_models(&client, &profile).await {
         Ok(res) => {
+            if let Some(ref w) = res.warning {
+                logger::warn("拉取模型列表提示", Some(w));
+            }
             logger::ok(
                 "拉取模型列表完成",
                 Some(&format!(
@@ -1028,12 +1057,42 @@ async fn fetch_provider_models(
 }
 
 #[tauri::command]
+async fn fetch_sd_webui_resources(
+    profile: ProviderProfile,
+) -> Result<SdWebUiResources, String> {
+    let started = Instant::now();
+    match providers::fetch_sd_webui_resources(&profile).await {
+        Ok(res) => {
+            logger::ok(
+                "拉取本地 SD 资源完成",
+                Some(&format!(
+                    "LoRA={} · 采样器={} · 调度器={} · VAE={} · 放大算法={} · 耗时={}ms",
+                    res.loras.len(),
+                    res.samplers.len(),
+                    res.schedulers.len(),
+                    res.vaes.len(),
+                    res.upscalers.len(),
+                    started.elapsed().as_millis()
+                )),
+            );
+            Ok(res)
+        }
+        Err(e) => {
+            logger::warn("拉取本地 SD 资源失败", Some(&e.to_string()));
+            Err(e.to_string())
+        }
+    }
+}
+
+#[tauri::command]
 async fn query_provider_balance(
     state: State<'_, Arc<SharedState>>,
     profile: ProviderProfile,
 ) -> Result<ProviderBalance, String> {
     let started = Instant::now();
-    match providers::fetch_provider_balance(&state.http, &profile).await {
+    let settings = state.settings.read().await.clone();
+    let (client, _) = state.http_pool.client_for(&settings).await;
+    match providers::fetch_provider_balance(&client, &profile).await {
         Ok(res) => {
             if res.supported {
                 logger::ok(
@@ -1089,8 +1148,9 @@ async fn polish_prompt(
             lock
         )),
     );
+    let (client, _) = state.http_pool.client_for(&settings).await;
     match providers::polish_prompt(
-        &state.http,
+        &client,
         &profile,
         &prompt,
         &model,
@@ -1381,9 +1441,16 @@ async fn submit_generation(
             !input_images.is_empty(),
             req.lock_shape,
         );
+        let (gen_client, gen_proxy) = {
+            let cur_settings = shared.settings.read().await.clone();
+            shared.http_pool.client_for(&cur_settings).await
+        };
+        if let Some(ref p) = gen_proxy.effective_proxy {
+            logger::info("生图网络通道", Some(&format!("{} ({})", gen_proxy.source, p)));
+        }
         let mut join_set = tokio::task::JoinSet::new();
         for group in groups {
-            let client = shared.http.clone();
+            let client = gen_client.clone();
             let profile = group.profile;
             let model = group.model;
             let provider_name = profile.name.clone();
@@ -1602,11 +1669,22 @@ async fn submit_generation(
             }
         }
         if let Some(ref final_task) = updated_task {
+            let dims_desc = if final_task.results.is_empty() {
+                String::new()
+            } else {
+                let items: Vec<String> = final_task
+                    .results
+                    .iter()
+                    .map(|r| format!("{}×{}", r.width, r.height))
+                    .collect();
+                format!(" · 实际像素=[{}]", items.join(", "))
+            };
             let detail = format!(
-                "task={} · 状态={} · 结果={}张 · 已回贴={} · 耗时={:.1}s · {}",
+                "task={} · 状态={} · 结果={}张{} · 已回贴={} · 耗时={:.1}s · {}",
                 final_task.id,
                 final_task.status_text,
                 final_task.results.len(),
+                dims_desc,
                 final_task.placed,
                 elapsed as f64 / 1000.0,
                 final_task.error.as_deref().unwrap_or("无错误")
@@ -1853,15 +1931,18 @@ pub fn run() {
         storage.clone(),
         capture_upload_limit_bytes(&settings),
     );
-    let http = Client::builder()
-        .timeout(Duration::from_secs(240))
-        .build()
-        .expect("Failed to build HTTP client");
+    let http_pool = net_proxy::DynamicHttpPool::new(&settings);
+    let init_proxy = net_proxy::resolve_proxy_status(&settings.proxy_mode, &settings.proxy_url);
+    let init_proxy_desc = format!(
+        "{} ({})",
+        init_proxy.source,
+        init_proxy.effective_proxy.as_deref().unwrap_or("直连")
+    );
 
     let shared = Arc::new(SharedState {
         storage,
         bridge: bridge.clone(),
-        http,
+        http_pool,
         settings: RwLock::new(settings),
         presets: RwLock::new(presets),
         prompt_history: Mutex::new(prompt_history),
@@ -1880,7 +1961,7 @@ pub fn run() {
         .manage(shared)
         .setup(move |app| {
             logger::attach_app(app.handle().clone());
-            logger::info("软件启动", Some(&startup_log_detail));
+            logger::info("软件启动", Some(&format!("{} · 网络={}", startup_log_detail, init_proxy_desc)));
             if let Some(log_file) = logger::current_file() {
                 logger::info("日志文件位置", Some(&log_file.to_string_lossy()));
             }
@@ -1983,7 +2064,9 @@ pub fn run() {
             get_capture_preview,
             get_image_preview,
             place_image_to_ps,
+            get_proxy_status,
             fetch_provider_models,
+            fetch_sd_webui_resources,
             query_provider_balance,
             polish_prompt,
             submit_generation,

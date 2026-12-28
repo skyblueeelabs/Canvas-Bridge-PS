@@ -12,7 +12,7 @@ use tokio::task::JoinSet;
 
 use crate::models::{
     FetchModelsResult, GenerateRequest, ProviderBalance, ProviderProfile, ProviderProtocol,
-    RUNNINGHUB_DEFAULT_MODELS,
+    SdLoraItem, SdLoraSelection, SdWebUiResources, RUNNINGHUB_DEFAULT_MODELS,
 };
 
 const TIMEOUT_MODELS: Duration = Duration::from_secs(35);
@@ -164,23 +164,61 @@ fn extract_model_ids_from_json(json: &Value) -> Vec<String> {
 }
 
 enum ModelsHttpOutcome {
-    Ok(Vec<String>),
-    HttpError { status: u16, body: String },
+    Ok {
+        models: Vec<String>,
+        compliance_filtered_cn: bool,
+    },
+    HttpError {
+        status: u16,
+        body: String,
+    },
     OtherError(String),
 }
 
-async fn request_models_endpoint(client: &Client, url: &str, api_key: &str) -> ModelsHttpOutcome {
+fn is_runninghub_profile(profile: &ProviderProfile) -> bool {
+    if profile.protocol == ProviderProtocol::RunningHub {
+        return true;
+    }
+    if profile.preset_tag.eq_ignore_ascii_case("runninghub") {
+        return true;
+    }
+    let lower = profile.base_url.trim().to_ascii_lowercase();
+    lower.contains("runninghub.cn") || lower.contains("runninghub.ai")
+}
+
+async fn send_models_once(client: &Client, url: &str, api_key: &str) -> Result<reqwest::Response, reqwest::Error> {
     let mut builder = client.get(url).timeout(TIMEOUT_MODELS);
     if !api_key.is_empty() {
         builder = builder.bearer_auth(api_key);
     }
-    let resp = match builder.send().await {
+    builder.send().await
+}
+
+async fn request_models_endpoint(client: &Client, url: &str, api_key: &str) -> ModelsHttpOutcome {
+    let resp = match send_models_once(client, url, api_key).await {
         Ok(r) => r,
-        Err(e) => {
-            return ModelsHttpOutcome::OtherError(format!("请求模型列表失败: {} ({})", url, e))
+        Err(first_err) => {
+            // 若当前代理失效/端口未启动，尝试一次直连兜底
+            let direct = crate::net_proxy::build_direct_http_client(TIMEOUT_MODELS);
+            match send_models_once(&direct, url, api_key).await {
+                Ok(r) => r,
+                Err(_) => {
+                    return ModelsHttpOutcome::OtherError(format!(
+                        "请求模型列表失败: {}",
+                        describe_reqwest_error(&first_err, Some(url))
+                    ));
+                }
+            }
         }
     };
     let status = resp.status();
+    let compliance_filtered_cn = resp
+        .headers()
+        .get("x-compliance-filtered")
+        .or_else(|| resp.headers().get("x-pricing-filtered"))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("cn"))
+        .unwrap_or(false);
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
         return ModelsHttpOutcome::HttpError {
@@ -189,7 +227,10 @@ async fn request_models_endpoint(client: &Client, url: &str, api_key: &str) -> M
         };
     }
     match serde_json::from_str::<Value>(&text) {
-        Ok(json) => ModelsHttpOutcome::Ok(extract_model_ids_from_json(&json)),
+        Ok(json) => ModelsHttpOutcome::Ok {
+            models: extract_model_ids_from_json(&json),
+            compliance_filtered_cn,
+        },
         Err(_) => ModelsHttpOutcome::OtherError(format!(
             "模型列表响应不是合法 JSON: {}",
             truncate(&text, 180)
@@ -198,11 +239,17 @@ async fn request_models_endpoint(client: &Client, url: &str, api_key: &str) -> M
 }
 
 pub async fn fetch_models(client: &Client, profile: &ProviderProfile) -> Result<FetchModelsResult> {
-    if profile.protocol != ProviderProtocol::RunningHub && profile.base_url.trim().is_empty() {
+    let effective_protocol = if is_runninghub_profile(profile) {
+        ProviderProtocol::RunningHub
+    } else {
+        profile.protocol.clone()
+    };
+
+    if effective_protocol != ProviderProtocol::RunningHub && profile.base_url.trim().is_empty() {
         return Err(anyhow!("请先填写 API Base URL"));
     }
     if !matches!(
-        profile.protocol,
+        effective_protocol,
         ProviderProtocol::RunningHub | ProviderProtocol::SdWebUi
     ) && profile.api_key.trim().is_empty()
     {
@@ -210,8 +257,9 @@ pub async fn fetch_models(client: &Client, profile: &ProviderProfile) -> Result<
     }
 
     let mut all_models: Vec<String> = Vec::new();
+    let mut tokeness_cn_filtered = false;
 
-    match profile.protocol {
+    match effective_protocol {
         ProviderProtocol::OpenAiCompat => {
             let api_key = profile.api_key.trim();
             let primary_url = openai_v1_url(&profile.base_url, "models");
@@ -225,13 +273,20 @@ pub async fn fetch_models(client: &Client, profile: &ProviderProfile) -> Result<
                 .and_then(|u| u.host_str())
                 .map(|h| h.to_ascii_lowercase())
                 .unwrap_or_default();
-            let is_tokeness_ai = host_lower == "tokeness.ai";
+            let is_tokeness_ai = host_lower == "tokeness.ai" || host_lower.ends_with(".tokeness.ai");
+            let is_tokeness_any = is_tokeness_ai || host_lower.contains("tokeness.dev");
 
             let mut primary_err: Option<anyhow::Error> = None;
             let mut should_try_fallback = false;
 
             match request_models_endpoint(client, &primary_url, api_key).await {
-                ModelsHttpOutcome::Ok(models) => {
+                ModelsHttpOutcome::Ok {
+                    models,
+                    compliance_filtered_cn,
+                } => {
+                    if is_tokeness_any && compliance_filtered_cn {
+                        tokeness_cn_filtered = true;
+                    }
                     for m in models {
                         push_unique_model(&mut all_models, m);
                     }
@@ -245,13 +300,13 @@ pub async fn fetch_models(client: &Client, profile: &ProviderProfile) -> Result<
                         status,
                         truncate(&body, 240)
                     ));
-                    if matches!(status, 404 | 405) || is_tokeness_ai {
+                    if matches!(status, 404 | 405) || is_tokeness_any {
                         should_try_fallback = true;
                     }
                 }
                 ModelsHttpOutcome::OtherError(msg) => {
                     primary_err = Some(anyhow!("{}", msg));
-                    if is_tokeness_ai {
+                    if is_tokeness_any {
                         should_try_fallback = true;
                     }
                 }
@@ -277,9 +332,14 @@ pub async fn fetch_models(client: &Client, profile: &ProviderProfile) -> Result<
                 }
 
                 for fb_url in fallback_urls {
-                    if let ModelsHttpOutcome::Ok(models) =
-                        request_models_endpoint(client, &fb_url, api_key).await
+                    if let ModelsHttpOutcome::Ok {
+                        models,
+                        compliance_filtered_cn,
+                    } = request_models_endpoint(client, &fb_url, api_key).await
                     {
+                        if is_tokeness_any && compliance_filtered_cn {
+                            tokeness_cn_filtered = true;
+                        }
                         for m in models {
                             push_unique_model(&mut all_models, m);
                         }
@@ -310,7 +370,7 @@ pub async fn fetch_models(client: &Client, profile: &ProviderProfile) -> Result<
                 .bearer_auth(profile.api_key.trim())
                 .send()
                 .await
-                .with_context(|| format!("请求 Gemini 模型列表失败: {}", url))?;
+                .map_err(|e| anyhow!("请求 Gemini 模型列表失败: {}", describe_reqwest_error(&e, Some(&url))))?;
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             if !status.is_success() {
@@ -348,7 +408,7 @@ pub async fn fetch_models(client: &Client, profile: &ProviderProfile) -> Result<
 
     all_models.sort();
     let image_models: Vec<String> = if matches!(
-        profile.protocol,
+        effective_protocol,
         ProviderProtocol::RunningHub | ProviderProtocol::SdWebUi
     ) {
         all_models.clone()
@@ -359,11 +419,17 @@ pub async fn fetch_models(client: &Client, profile: &ProviderProfile) -> Result<
             .cloned()
             .collect()
     };
+    let warning = if tokeness_cn_filtered && image_models.is_empty() {
+        Some("检测到 Tokeness 对当前国内 IP 开启了合规过滤（隐藏了海外生图模型）。请确认系统代理已开启且 tokeness.ai 走海外节点，或直接手动添加模型 ID。".to_string())
+    } else {
+        None
+    };
     let total = all_models.len();
     Ok(FetchModelsResult {
         image_models,
         all_models,
         total,
+        warning,
     })
 }
 
@@ -374,10 +440,15 @@ pub async fn generate_images(
     input_images: Vec<(String, String, Vec<u8>)>, // (filename, mime, bytes)
 ) -> Result<Vec<DecodedImage>> {
     let input_images = input_images.as_slice();
-    if profile.protocol != ProviderProtocol::RunningHub && profile.base_url.trim().is_empty() {
+    let effective_protocol = if is_runninghub_profile(profile) {
+        ProviderProtocol::RunningHub
+    } else {
+        profile.protocol.clone()
+    };
+    if effective_protocol != ProviderProtocol::RunningHub && profile.base_url.trim().is_empty() {
         return Err(anyhow!("请先在供应商设置中填写 Base URL"));
     }
-    if profile.protocol != ProviderProtocol::SdWebUi && profile.api_key.trim().is_empty() {
+    if effective_protocol != ProviderProtocol::SdWebUi && profile.api_key.trim().is_empty() {
         return Err(anyhow!("请先在供应商设置中填写 API Key"));
     }
     if !profile.supports_image {
@@ -391,8 +462,8 @@ pub async fn generate_images(
         profile.default_model.trim().to_string()
     };
     let is_runninghub_webapp =
-        profile.protocol == ProviderProtocol::RunningHub && !profile.auth_code.trim().is_empty();
-    let is_sd_webui = profile.protocol == ProviderProtocol::SdWebUi;
+        effective_protocol == ProviderProtocol::RunningHub && !profile.auth_code.trim().is_empty();
+    let is_sd_webui = effective_protocol == ProviderProtocol::SdWebUi;
     if model.is_empty() && !is_runninghub_webapp && !is_sd_webui {
         return Err(anyhow!("请先选择一个生图模型"));
     }
@@ -400,7 +471,7 @@ pub async fn generate_images(
     // 上游偶发繁忙（429 / 5xx 尤其 509 resource_busy）自动重试一次
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..2u32 {
-        let result = match profile.protocol.clone() {
+        let result = match effective_protocol {
             ProviderProtocol::OpenAiCompat => {
                 generate_openai_compat(client, profile, &model, req, input_images).await
             }
@@ -647,6 +718,130 @@ async fn parse_api_response(
     })
 }
 
+fn is_gemini_native_image_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("gemini") || lower.contains("nano-banana") || lower.contains("banana")
+}
+
+fn is_strict_openai_gpt_image_1(model: &str, base_url: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let is_official_openai = base_url.to_ascii_lowercase().contains("api.openai.com");
+    if is_official_openai && (lower.starts_with("gpt-image") || lower.starts_with("gpt-4o-image")) {
+        return true;
+    }
+    lower == "gpt-image-1"
+        || lower == "gpt-image-1-mini"
+        || lower == "gpt-image-1.5"
+        || lower.starts_with("gpt-image-1-")
+        || lower.starts_with("gpt-4o-image")
+}
+
+fn is_gpt_image_family(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("gpt-image") || lower.starts_with("gpt-4o-image")
+}
+
+fn resolve_openai_size_and_quality(
+    model: &str,
+    base_url: &str,
+    req: &GenerateRequest,
+) -> (Option<String>, Option<&'static str>) {
+    let lower = model.trim().to_ascii_lowercase();
+    let tier = req.resolution_tier.trim();
+    let aspect = req.aspect_ratio.trim();
+
+    if is_strict_openai_gpt_image_1(model, base_url) {
+        // OpenAI 官方 gpt-image-1 / 1.5 仅接受 1024x1024 / 1536x1024 / 1024x1536 / auto，清晰度由 quality 控制
+        let quality = match tier {
+            "2K" | "4K" => Some("high"),
+            "1K" => Some("medium"),
+            _ => None,
+        };
+        let size = if !req.size.trim().is_empty() && req.size != "auto" {
+            Some(req.size.trim().to_string())
+        } else {
+            match aspect {
+                "1:1" => Some("1024x1024".to_string()),
+                "16:9" | "4:3" | "3:2" => Some("1536x1024".to_string()),
+                "9:16" | "3:4" | "2:3" => Some("1024x1536".to_string()),
+                _ => req.capture_bounds.as_ref().and_then(|b| {
+                    if b.width <= 0 || b.height <= 0 {
+                        return None;
+                    }
+                    let ratio = b.width as f64 / b.height as f64;
+                    if ratio >= 1.2 {
+                        Some("1536x1024".to_string())
+                    } else if ratio <= 1.0 / 1.2 {
+                        Some("1024x1536".to_string())
+                    } else {
+                        None
+                    }
+                }),
+            }
+        };
+        return (size, quality);
+    }
+
+    if lower.contains("dall-e-3") {
+        let quality = if matches!(tier, "2K" | "4K") {
+            Some("hd")
+        } else {
+            None
+        };
+        let size = match aspect {
+            "16:9" | "4:3" | "3:2" => Some("1792x1024".to_string()),
+            "9:16" | "3:4" | "2:3" => Some("1024x1792".to_string()),
+            "1:1" => Some("1024x1024".to_string()),
+            _ => None,
+        };
+        return (size, quality);
+    }
+
+    // 通用 OpenAI 兼容生图模型（含中转 gpt-image-2.x / Seedream / Wan / Qwen / Flux 等）
+    let quality = if is_gpt_image_family(model) {
+        match tier {
+            "2K" | "4K" => Some("high"),
+            "1K" => Some("medium"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let explicit_size = if !req.size.trim().is_empty() && req.size != "auto" {
+        Some(req.size.trim().to_string())
+    } else if !aspect.is_empty() && aspect != "auto" {
+        compute_size_for_aspect(aspect, tier)
+    } else if matches!(tier, "2K" | "4K") {
+        // 比例为 auto 且用户主动选择了 2K / 4K：优先按选区实际比例（64px 对齐）算对应 2K/4K 尺寸，避免被压成 1K
+        if let Some(b) = req.capture_bounds.as_ref().filter(|b| b.width > 0 && b.height > 0) {
+            let max_edge: f64 = if tier == "4K" { 4096.0 } else { 2048.0 };
+            let (bw, bh) = (b.width as f64, b.height as f64);
+            let scale = max_edge / bw.max(bh);
+            let align64 = |v: f64| (((v / 64.0).round() as u32).max(8)) * 64;
+            Some(format!("{}x{}", align64(bw * scale), align64(bh * scale)))
+        } else {
+            compute_size_for_aspect("1:1", tier)
+        }
+    } else {
+        None
+    };
+
+    (explicit_size, quality)
+}
+
+fn is_size_or_quality_rejected(err: &ApiFailure) -> bool {
+    if !matches!(err.status, Some(400) | Some(422)) {
+        return false;
+    }
+    let lower = err.detail.to_ascii_lowercase();
+    lower.contains("size")
+        || lower.contains("quality")
+        || lower.contains("resolution")
+        || lower.contains("dimension")
+        || lower.contains("invalid_value")
+}
+
 async fn generate_openai_compat(
     client: &Client,
     profile: &ProviderProfile,
@@ -654,19 +849,34 @@ async fn generate_openai_compat(
     req: &GenerateRequest,
     input_images: &[(String, String, Vec<u8>)],
 ) -> Result<Vec<DecodedImage>> {
+    // NewAPI / OneAPI 中转（如 Tokeness）的 Gemini / Banana 通道不支持 /v1/images/edits，
+    // 但原生透传 /v1beta/models/{model}:generateContent（且支持 2K/4K 与选区宽高比）。
+    // 优先尝试 Gemini 原生透传；若中转未挂载 /v1beta（404/405），无缝回退 OpenAI /v1/images/*。
+    if is_gemini_native_image_model(model) {
+        match generate_gemini(client, profile, model, req, input_images).await {
+            Ok(imgs) => return Ok(imgs),
+            Err(e) => {
+                let msg = e.to_string();
+                let route_missing = msg.contains("HTTP 404") || msg.contains("HTTP 405");
+                if !route_missing {
+                    return Err(e);
+                }
+                crate::logger::info(
+                    "中转未启用 Gemini /v1beta 透传，回退 OpenAI 图像接口",
+                    Some(&format!("model={} · {}", model, truncate(&msg, 120))),
+                );
+            }
+        }
+    }
+
     let count = req.count.clamp(1, 4);
-    let explicit_size = if !req.size.trim().is_empty() && req.size != "auto" {
-        Some(req.size.trim().to_string())
-    } else if !req.aspect_ratio.trim().is_empty() && req.aspect_ratio != "auto" {
-        compute_size_for_aspect(req.aspect_ratio.trim(), req.resolution_tier.trim())
-    } else {
-        None
-    };
+    let (explicit_size, explicit_quality) =
+        resolve_openai_size_and_quality(model, &profile.base_url, req);
     let size = explicit_size.as_deref();
 
     let response_json: Value = if input_images.is_empty() {
         // Text-to-Image via standard OpenAI JSON /v1/images/generations
-        generate_openai_text2image(client, profile, model, req, count, size)
+        generate_openai_text2image(client, profile, model, req, count, size, explicit_quality)
             .await
             .map_err(|e| anyhow!(e.detail))?
     } else {
@@ -680,13 +890,51 @@ async fn generate_openai_compat(
             input_images,
             count,
             size,
+            quality: explicit_quality,
         };
         match edit_openai_multipart(client, &edit_ctx).await {
             Ok(v) => v,
+            Err(first) if first.detail.to_ascii_lowercase().contains("gemini channel") => {
+                // 即使模型别名不含 gemini/banana，只要上游提示属于 gemini channels，立即自动切换 Gemini 原生透传
+                return generate_gemini(client, profile, model, req, input_images).await;
+            }
+            Err(first)
+                if (size.is_some() || explicit_quality.is_some())
+                    && is_size_or_quality_rejected(&first) =>
+            {
+                // 上游不支持当前大尺寸或 quality 字段时，自动去掉 size/quality 重试一次避免误报错
+                let fallback_ctx = OpenAiEditCtx {
+                    size: None,
+                    quality: None,
+                    ..edit_ctx
+                };
+                match edit_openai_multipart(client, &fallback_ctx).await {
+                    Ok(v) => v,
+                    Err(second) if second.is_encoding_mismatch() => {
+                        edit_openai_json(client, &fallback_ctx)
+                            .await
+                            .map_err(|e| anyhow!(e.detail))?
+                    }
+                    Err(second) => return Err(anyhow!(second.detail)),
+                }
+            }
             Err(first) if first.is_encoding_mismatch() => {
                 // 部分中转（如蚂蚁 MaaS）无法转换 multipart，改为 JSON + data URL 提交
                 match edit_openai_json(client, &edit_ctx).await {
                     Ok(v) => v,
+                    Err(second)
+                        if (size.is_some() || explicit_quality.is_some())
+                            && is_size_or_quality_rejected(&second) =>
+                    {
+                        let fallback_ctx = OpenAiEditCtx {
+                            size: None,
+                            quality: None,
+                            ..edit_ctx
+                        };
+                        edit_openai_json(client, &fallback_ctx)
+                            .await
+                            .map_err(|e| anyhow!(e.detail))?
+                    }
                     Err(second) => {
                         return Err(anyhow!(
                             "图生图失败\n· multipart 提交: {}\n· JSON 提交: {}",
@@ -730,6 +978,7 @@ struct OpenAiEditCtx<'a> {
     input_images: &'a [(String, String, Vec<u8>)],
     count: u8,
     size: Option<&'a str>,
+    quality: Option<&'a str>,
 }
 
 async fn generate_openai_text2image(
@@ -739,46 +988,58 @@ async fn generate_openai_text2image(
     req: &GenerateRequest,
     count: u8,
     size: Option<&str>,
+    quality: Option<&str>,
 ) -> Result<Value, ApiFailure> {
     let url = openai_v1_url(&profile.base_url, "images/generations");
-    let send_b64_param = !model.to_ascii_lowercase().starts_with("gpt-image");
-    let build_payload = |with_response_format: bool| {
-        let mut payload = json!({
-            "model": model,
-            "prompt": req.prompt,
-            "n": count,
-        });
-        if let Some(obj) = payload.as_object_mut() {
-            if let Some(sz) = size {
-                // Only send size, never combine size + aspect_ratio
-                obj.insert("size".to_string(), Value::String(sz.to_string()));
+    let send_b64_param = !is_gpt_image_family(model);
+    let build_payload =
+        |with_response_format: bool, use_size: Option<&str>, use_quality: Option<&str>| {
+            let mut payload = json!({
+                "model": model,
+                "prompt": req.prompt,
+                "n": count,
+            });
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(sz) = use_size {
+                    // Only send size, never combine size + aspect_ratio
+                    obj.insert("size".to_string(), Value::String(sz.to_string()));
+                }
+                if let Some(q) = use_quality {
+                    obj.insert("quality".to_string(), Value::String(q.to_string()));
+                }
+                if with_response_format {
+                    obj.insert(
+                        "response_format".to_string(),
+                        Value::String("b64_json".to_string()),
+                    );
+                }
             }
-            if with_response_format {
-                obj.insert(
-                    "response_format".to_string(),
-                    Value::String("b64_json".to_string()),
-                );
-            }
-        }
-        payload
-    };
+            payload
+        };
 
     let resp = client
         .post(&url)
         .timeout(TIMEOUT_IMAGE_GEN)
         .bearer_auth(profile.api_key.trim())
-        .json(&build_payload(send_b64_param))
+        .json(&build_payload(send_b64_param, size, quality))
         .send()
         .await;
     match parse_api_response(resp, "文生图接口").await {
         Ok(v) => Ok(v),
-        Err(first) if send_b64_param && matches!(first.status, Some(400) | Some(422)) => {
-            // 部分国产厂商/中转不支持 response_format=b64_json，自动去掉该字段重试一次
+        Err(first) if matches!(first.status, Some(400) | Some(422)) => {
+            // 部分国产厂商/中转不支持 response_format=b64_json 或不支持高分辨率 size/quality，自动降级重试一次
+            let drop_size_q = is_size_or_quality_rejected(&first);
+            let next_b64 = if drop_size_q { send_b64_param } else { false };
+            let next_size = if drop_size_q { None } else { size };
+            let next_quality = if drop_size_q { None } else { quality };
+            if next_b64 == send_b64_param && next_size == size && next_quality == quality {
+                return Err(first);
+            }
             let retry = client
                 .post(&url)
                 .timeout(TIMEOUT_IMAGE_GEN)
                 .bearer_auth(profile.api_key.trim())
-                .json(&build_payload(false))
+                .json(&build_payload(next_b64, next_size, next_quality))
                 .send()
                 .await;
             parse_api_response(retry, "文生图接口").await
@@ -797,6 +1058,9 @@ async fn edit_openai_multipart(
         .text("n", ctx.count.to_string());
     if let Some(sz) = ctx.size {
         form = form.text("size", sz.to_string());
+    }
+    if let Some(q) = ctx.quality {
+        form = form.text("quality", q.to_string());
     }
     let field_name = if ctx.input_images.len() > 1 {
         "image[]"
@@ -836,6 +1100,9 @@ async fn edit_openai_json(client: &Client, ctx: &OpenAiEditCtx<'_>) -> Result<Va
     if let Some(obj) = payload.as_object_mut() {
         if let Some(sz) = ctx.size {
             obj.insert("size".to_string(), Value::String(sz.to_string()));
+        }
+        if let Some(q) = ctx.quality {
+            obj.insert("quality".to_string(), Value::String(q.to_string()));
         }
         let image_value = if images.len() == 1 {
             Value::String(images[0].clone())
@@ -901,6 +1168,8 @@ async fn generate_gemini(
     let base = normalize_base(&profile.base_url);
     let prefix = if base.ends_with("/v1beta") {
         base
+    } else if let Some(stripped) = base.strip_suffix("/v1") {
+        format!("{}/v1beta", stripped.trim_end_matches('/'))
     } else {
         format!("{}/v1beta", base)
     };
@@ -2228,6 +2497,163 @@ async fn fetch_sd_webui_models(profile: &ProviderProfile) -> Result<Vec<String>>
     Ok(out)
 }
 
+/// 并发拉取本地 SD WebUI / Forge 的 LoRA、采样器、调度器、VAE 与放大算法资源
+pub async fn fetch_sd_webui_resources(profile: &ProviderProfile) -> Result<SdWebUiResources> {
+    let base = normalize_sd_webui_base(&profile.base_url);
+    let sd_client = build_sd_webui_client(Duration::from_secs(15))?;
+    let api_key = profile.api_key.clone();
+
+    let get_json = |path: &'static str| {
+        let client = sd_client.clone();
+        let url = format!("{}{}", base, path);
+        let key = api_key.clone();
+        async move {
+            let resp = attach_sd_webui_auth(client.get(&url), &key).send().await;
+            match resp {
+                Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+                Ok(r) if r.status().as_u16() == 404 => None,
+                Ok(_) => None,
+                Err(_) => None,
+            }
+        }
+    };
+
+    // 先探测可达性（用 /sdapi/v1/samplers 或 /sdapi/v1/loras 判断服务在线）
+    let (loras_v, samplers_v, schedulers_v, vaes_v, upscalers_v) = tokio::join!(
+        get_json("/sdapi/v1/loras"),
+        get_json("/sdapi/v1/samplers"),
+        get_json("/sdapi/v1/schedulers"),
+        get_json("/sdapi/v1/sd-vae"),
+        get_json("/sdapi/v1/upscalers"),
+    );
+
+    if loras_v.is_none()
+        && samplers_v.is_none()
+        && schedulers_v.is_none()
+        && vaes_v.is_none()
+        && upscalers_v.is_none()
+    {
+        return Err(anyhow!(
+            "无法读取本地 SD WebUI 资源 ({})：请确认已启动 WebUI / Forge 并在启动参数中添加 --api",
+            base
+        ));
+    }
+
+    let mut loras = Vec::new();
+    if let Some(arr) = loras_v.and_then(|v| v.as_array().cloned()) {
+        for item in arr {
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(n) = name {
+                let alias = item
+                    .get("alias")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(n);
+                if !loras.iter().any(|x: &SdLoraItem| x.name == n) {
+                    loras.push(SdLoraItem {
+                        name: n.to_string(),
+                        alias: alias.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut samplers = Vec::new();
+    if let Some(arr) = samplers_v.and_then(|v| v.as_array().cloned()) {
+        for item in arr {
+            if let Some(n) = item.get("name").and_then(|v| v.as_str()) {
+                push_unique_model(&mut samplers, n.to_string());
+            }
+        }
+    }
+
+    let mut schedulers = Vec::new();
+    if let Some(arr) = schedulers_v.and_then(|v| v.as_array().cloned()) {
+        for item in arr {
+            let label = item
+                .get("label")
+                .and_then(|v| v.as_str())
+                .or_else(|| item.get("name").and_then(|v| v.as_str()));
+            if let Some(n) = label {
+                push_unique_model(&mut schedulers, n.to_string());
+            }
+        }
+    }
+
+    let mut vaes = Vec::new();
+    if let Some(arr) = vaes_v.and_then(|v| v.as_array().cloned()) {
+        for item in arr {
+            let name = item
+                .get("model_name")
+                .and_then(|v| v.as_str())
+                .or_else(|| item.get("name").and_then(|v| v.as_str()));
+            if let Some(n) = name {
+                push_unique_model(&mut vaes, n.to_string());
+            }
+        }
+    }
+
+    let mut upscalers = Vec::new();
+    if let Some(arr) = upscalers_v.and_then(|v| v.as_array().cloned()) {
+        for item in arr {
+            if let Some(n) = item.get("name").and_then(|v| v.as_str()) {
+                if n != "None" {
+                    push_unique_model(&mut upscalers, n.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(SdWebUiResources {
+        loras,
+        samplers,
+        schedulers,
+        vaes,
+        upscalers,
+    })
+}
+
+/// 将勾选的 LoRA 注入到发送给 SD WebUI 的提示词中（若用户已手写同名 `<lora:xxx:...>` 则不重复注入）
+fn inject_sd_loras_into_prompt(prompt: &str, loras: &[SdLoraSelection]) -> String {
+    let mut out = prompt.trim().to_string();
+    let lower_orig = out.to_ascii_lowercase();
+    let mut appended = Vec::new();
+    for lora in loras {
+        let name = lora.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let needle = format!("<lora:{}:", name.to_ascii_lowercase());
+        if lower_orig.contains(&needle) {
+            continue;
+        }
+        let w = if lora.weight.is_finite() {
+            lora.weight.clamp(-2.0, 2.0)
+        } else {
+            0.8
+        };
+        let w_str = format!("{:.2}", w)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string();
+        appended.push(format!("<lora:{}:{}>", name, if w_str.is_empty() { "0" } else { &w_str }));
+    }
+    if appended.is_empty() {
+        return out;
+    }
+    if !out.is_empty() {
+        out.push_str(", ");
+    }
+    out.push_str(&appended.join(" "));
+    out
+}
+
 fn align_to_8(v: u32) -> u32 {
     ((v.max(64) + 4) / 8) * 8
 }
@@ -2292,13 +2718,17 @@ async fn generate_sd_webui(
         format!("{}/sdapi/v1/txt2img", base)
     };
 
+    let effective_prompt = inject_sd_loras_into_prompt(&req.prompt, &req.sd_loras);
+    let seed = req.sd_seed.unwrap_or(-1);
+
     let mut payload = json!({
-        "prompt": req.prompt,
+        "prompt": effective_prompt,
         "negative_prompt": req.negative_prompt.trim(),
         "width": width,
         "height": height,
         "steps": steps,
         "cfg_scale": cfg_scale,
+        "seed": seed,
         "batch_size": count,
         "n_iter": 1,
         "save_images": false,
@@ -2306,6 +2736,15 @@ async fn generate_sd_webui(
     });
 
     if let Some(obj) = payload.as_object_mut() {
+        let sampler = req.sd_sampler.trim();
+        if !sampler.is_empty() {
+            obj.insert("sampler_name".to_string(), json!(sampler));
+        }
+        let scheduler = req.sd_scheduler.trim();
+        if !scheduler.is_empty() && !scheduler.eq_ignore_ascii_case("automatic") {
+            obj.insert("scheduler".to_string(), json!(scheduler));
+        }
+
         if is_img2img {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&input_images[0].2);
             obj.insert(
@@ -2314,14 +2753,39 @@ async fn generate_sd_webui(
             );
             let denoise = req.denoising_strength.unwrap_or(0.45).clamp(0.05, 1.0);
             obj.insert("denoising_strength".to_string(), json!(denoise));
-            obj.insert("resize_mode".to_string(), json!(0));
+            let resize_mode = req.sd_resize_mode.unwrap_or(0).min(3);
+            obj.insert("resize_mode".to_string(), json!(resize_mode));
+        } else if req.sd_hires_fix {
+            let hr_scale = req.sd_hires_scale.unwrap_or(1.5).clamp(1.0, 4.0);
+            let hr_denoise = req.sd_hires_denoising.unwrap_or(0.45).clamp(0.05, 1.0);
+            let hr_upscaler = if req.sd_hires_upscaler.trim().is_empty() {
+                "Latent"
+            } else {
+                req.sd_hires_upscaler.trim()
+            };
+            obj.insert("enable_hr".to_string(), json!(true));
+            obj.insert("hr_scale".to_string(), json!(hr_scale));
+            obj.insert("hr_upscaler".to_string(), json!(hr_upscaler));
+            obj.insert("denoising_strength".to_string(), json!(hr_denoise));
+            obj.insert("hr_second_pass_steps".to_string(), json!((steps / 2).max(10)));
         }
+
+        let mut overrides = serde_json::Map::new();
         let clean_model = model.trim();
         if !clean_model.is_empty() && clean_model != "本地当前模型" {
-            obj.insert(
-                "override_settings".to_string(),
-                json!({ "sd_model_checkpoint": clean_model }),
-            );
+            overrides.insert("sd_model_checkpoint".to_string(), json!(clean_model));
+        }
+        if let Some(clip) = req.sd_clip_skip {
+            if (1..=12).contains(&clip) {
+                overrides.insert("CLIP_stop_at_last_layers".to_string(), json!(clip));
+            }
+        }
+        let vae = req.sd_vae.trim();
+        if !vae.is_empty() && !vae.eq_ignore_ascii_case("automatic") {
+            overrides.insert("sd_vae".to_string(), json!(vae));
+        }
+        if !overrides.is_empty() {
+            obj.insert("override_settings".to_string(), Value::Object(overrides));
             obj.insert("override_settings_restore_afterwards".to_string(), json!(false));
         }
     }
@@ -2509,7 +2973,65 @@ fn format_coins_compact(val: &str) -> String {
     trimmed.to_string()
 }
 
-/// 统一查询各供应商余额 / 账户状态（RunningHub、DeepSeek、硅基流动、Kimi、NewAPI/OneAPI 中转、本地 SD 等）
+fn format_rate_compact(rate: f64) -> String {
+    if (rate - rate.round()).abs() < 1e-6 {
+        format!("{:.0}", rate.round())
+    } else {
+        let s = format!("{:.2}", rate);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// 读取 NewAPI / OneAPI 中转站（如 Tokeness）的公开 `/api/status` 人民币汇率（usd_exchange_rate / price）
+async fn fetch_relay_cny_rate(client: &Client, origin: &str) -> Option<f64> {
+    let url = format!("{}/api/status", origin);
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: Value = resp.json().await.ok()?;
+    let data = v.get("data").unwrap_or(&v);
+    let rate = data
+        .get("usd_exchange_rate")
+        .or_else(|| data.get("price"))
+        .and_then(|x| x.as_f64())?;
+    if rate.is_finite() && rate > 1.0 && rate <= 100.0 {
+        Some(rate)
+    } else {
+        None
+    }
+}
+
+fn format_relay_balance(
+    remain_usd: f64,
+    total_usd: Option<f64>,
+    used_usd: Option<f64>,
+    cny_rate: Option<f64>,
+) -> (String, String) {
+    if let Some(rate) = cny_rate {
+        let remain_cny = remain_usd * rate;
+        let mut detail = format!("≈ ${:.2}（汇率 1:{}）", remain_usd, format_rate_compact(rate));
+        if let (Some(t), Some(u)) = (total_usd, used_usd) {
+            detail.push_str(&format!(" · 总额 ¥{:.2} · 已用 ¥{:.2}", t * rate, u * rate));
+        } else if let Some(t) = total_usd {
+            detail.push_str(&format!(" · 总额 ¥{:.2}", t * rate));
+        }
+        (format!("¥{:.2}", remain_cny), detail)
+    } else {
+        let detail = match (total_usd, used_usd) {
+            (Some(t), Some(u)) => format!("总额度 ${:.2} · 已用 ${:.2}", t, u),
+            _ => String::new(),
+        };
+        (format!("${:.2}", remain_usd), detail)
+    }
+}
+
+/// 统一查询各供应商余额 / 账户状态（RunningHub、DeepSeek、硅基流动、Kimi、小米 MiMo、NewAPI/OneAPI 中转、本地 SD 等）
 pub async fn fetch_provider_balance(
     client: &Client,
     profile: &ProviderProfile,
@@ -2972,17 +3494,29 @@ pub async fn fetch_provider_balance(
                     };
                     if let Some(used) = used_usd {
                         let remain = (limit - used).max(0.0);
+                        let cny_rate = fetch_relay_cny_rate(client, &origin).await;
+                        let (summary, detail) =
+                            format_relay_balance(remain, Some(limit), Some(used), cny_rate);
                         return Ok(ProviderBalance {
                             supported: true,
-                            summary: format!("${:.2}", remain),
-                            detail: format!("总额度 ${:.2} · 已用 ${:.2}", limit, used),
+                            summary,
+                            detail,
                             checked_at,
                         });
                     }
+                    let cny_rate = fetch_relay_cny_rate(client, &origin).await;
+                    let (summary, detail) = if let Some(rate) = cny_rate {
+                        (
+                            format!("总额 ¥{:.2}", limit * rate),
+                            format!("≈ ${:.2}（汇率 1:{}）· 未返回已用明细", limit, format_rate_compact(rate)),
+                        )
+                    } else {
+                        (format!("总额度 ${:.2}", limit), "未返回已用明细".to_string())
+                    };
                     return Ok(ProviderBalance {
                         supported: true,
-                        summary: format!("总额度 ${:.2}", limit),
-                        detail: "未返回已用明细".to_string(),
+                        summary,
+                        detail,
                         checked_at,
                     });
                 }
@@ -3004,13 +3538,11 @@ pub async fn fetch_provider_balance(
                 if let Some(avail) = v.get("total_available").and_then(|x| x.as_f64()) {
                     let granted = v.get("total_granted").and_then(|x| x.as_f64());
                     let used = v.get("total_used").and_then(|x| x.as_f64());
-                    let detail = match (granted, used) {
-                        (Some(g), Some(u)) => format!("总额度 ${:.2} · 已用 ${:.2}", g, u),
-                        _ => String::new(),
-                    };
+                    let cny_rate = fetch_relay_cny_rate(client, &origin).await;
+                    let (summary, detail) = format_relay_balance(avail, granted, used, cny_rate);
                     return Ok(ProviderBalance {
                         supported: true,
-                        summary: format!("${:.2}", avail),
+                        summary,
                         detail,
                         checked_at,
                     });
@@ -3286,15 +3818,72 @@ mod tests {
                 }),
             )
             .route(
+                "/sdapi/v1/loras",
+                get(|| async {
+                    Json(json!([
+                        { "name": "add_detail", "alias": "add_detail" },
+                        { "name": "coser_skin_v2", "alias": "coser_skin_v2" }
+                    ]))
+                }),
+            )
+            .route(
+                "/sdapi/v1/samplers",
+                get(|| async {
+                    Json(json!([
+                        { "name": "DPM++ 2M" },
+                        { "name": "Euler a" }
+                    ]))
+                }),
+            )
+            .route(
+                "/sdapi/v1/schedulers",
+                get(|| async {
+                    Json(json!([
+                        { "name": "automatic", "label": "Automatic" },
+                        { "name": "karras", "label": "Karras" }
+                    ]))
+                }),
+            )
+            .route(
+                "/sdapi/v1/sd-vae",
+                get(|| async {
+                    Json(json!([
+                        { "model_name": "sdxl_vae.safetensors" }
+                    ]))
+                }),
+            )
+            .route(
+                "/sdapi/v1/upscalers",
+                get(|| async {
+                    Json(json!([
+                        { "name": "Latent" },
+                        { "name": "R-ESRGAN 4x+ Anime6B" }
+                    ]))
+                }),
+            )
+            .route(
                 "/sdapi/v1/img2img",
                 post(move |Json(body): Json<Value>| {
                     let b64 = b64_for_i2i.clone();
                     async move {
                         assert!(body.get("init_images").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0) == 1);
                         assert!((body["denoising_strength"].as_f64().unwrap() - 0.38).abs() < 1e-6);
+                        assert_eq!(body["sampler_name"].as_str(), Some("DPM++ 2M"));
+                        assert_eq!(body["scheduler"].as_str(), Some("Karras"));
+                        assert_eq!(body["seed"].as_i64(), Some(42));
+                        assert_eq!(body["resize_mode"].as_u64(), Some(1));
+                        assert!(body["prompt"].as_str().unwrap().contains("<lora:coser_skin_v2:0.75>"));
                         assert_eq!(
                             body["override_settings"]["sd_model_checkpoint"].as_str(),
                             Some("illustriousXL_v10.safetensors [abc123]")
+                        );
+                        assert_eq!(
+                            body["override_settings"]["CLIP_stop_at_last_layers"].as_u64(),
+                            Some(2)
+                        );
+                        assert_eq!(
+                            body["override_settings"]["sd_vae"].as_str(),
+                            Some("sdxl_vae.safetensors")
                         );
                         Json(json!({ "images": [b64] }))
                     }
@@ -3307,6 +3896,8 @@ mod tests {
                     async move {
                         assert!(body.get("init_images").is_none());
                         assert_eq!(body["steps"].as_u64(), Some(20));
+                        assert_eq!(body["enable_hr"].as_bool(), Some(true));
+                        assert_eq!(body["hr_upscaler"].as_str(), Some("R-ESRGAN 4x+ Anime6B"));
                         Json(json!({ "images": [b64, b64] }))
                     }
                 }),
@@ -3339,13 +3930,20 @@ mod tests {
         };
 
         let http = Client::new();
-        // 1. 拉取模型：无需 API Key，且保留手动模型
+        // 1. 拉取模型 + 本机资源（LoRA / 采样器 / 调度器 / VAE / 放大算法）
         let fetched = fetch_models(&http, &profile).await.unwrap();
         assert_eq!(fetched.total, 3);
         assert!(fetched.image_models.contains(&"illustriousXL_v10.safetensors [abc123]".to_string()));
         assert!(fetched.image_models.contains(&"my-custom-sd.safetensors".to_string()));
 
-        // 2. 图生图 img2img（模拟 PS 选区传图并原路返回）
+        let res = fetch_sd_webui_resources(&profile).await.unwrap();
+        assert_eq!(res.loras.len(), 2);
+        assert_eq!(res.samplers, vec!["DPM++ 2M", "Euler a"]);
+        assert_eq!(res.schedulers, vec!["Automatic", "Karras"]);
+        assert_eq!(res.vaes, vec!["sdxl_vae.safetensors"]);
+        assert_eq!(res.upscalers, vec!["Latent", "R-ESRGAN 4x+ Anime6B"]);
+
+        // 2. 图生图 img2img（含 LoRA 权重注入、采样器、调度器、种子、CLIP 跳过、VAE、缩放模式）
         let req_i2i = GenerateRequest {
             profile_id: profile.id.clone(),
             model: "illustriousXL_v10.safetensors [abc123]".to_string(),
@@ -3354,19 +3952,23 @@ mod tests {
             size: "auto".to_string(),
             resolution_tier: "1K".to_string(),
             count: 1,
-            capture_id: None,
-            capture_bounds: None,
-            reference_images: vec![],
-            source_name: None,
-            capture_doc_id: None,
-            slots: vec![],
             auto_place: true,
             fit_mode: "selection".to_string(),
-            lock_shape: false,
             denoising_strength: Some(0.38),
             negative_prompt: "blurry".to_string(),
             steps: Some(24),
             cfg_scale: Some(7.0),
+            sd_loras: vec![SdLoraSelection {
+                name: "coser_skin_v2".to_string(),
+                weight: 0.75,
+            }],
+            sd_sampler: "DPM++ 2M".to_string(),
+            sd_scheduler: "Karras".to_string(),
+            sd_seed: Some(42),
+            sd_clip_skip: Some(2),
+            sd_vae: "sdxl_vae.safetensors".to_string(),
+            sd_resize_mode: Some(1),
+            ..Default::default()
         };
         let out_i2i = generate_images(
             &http,
@@ -3379,10 +3981,13 @@ mod tests {
         assert_eq!(out_i2i.len(), 1);
         assert_eq!(out_i2i[0].width, 16);
 
-        // 3. 文生图 txt2img（2 张）
+        // 3. 文生图 txt2img（2 张 + Hires.fix 高清修复）
         let mut req_t2i = req_i2i;
         req_t2i.count = 2;
         req_t2i.steps = Some(20);
+        req_t2i.sd_hires_fix = true;
+        req_t2i.sd_hires_scale = Some(1.5);
+        req_t2i.sd_hires_upscaler = "R-ESRGAN 4x+ Anime6B".to_string();
         let out_t2i = generate_images(&http, &profile, &req_t2i, vec![]).await.unwrap();
         assert_eq!(out_t2i.len(), 2);
 
@@ -3491,6 +4096,15 @@ mod tests {
             .route(
                 "/v1/dashboard/billing/usage",
                 get(|| async { Json(json!({ "total_usage": 350.0 })) }),
+            )
+            .route(
+                "/api/status",
+                get(|| async {
+                    Json(json!({
+                        "success": true,
+                        "data": { "usd_exchange_rate": 7, "price": 7 }
+                    }))
+                }),
             );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3562,7 +4176,7 @@ mod tests {
         assert!(ms.supported);
         assert_eq!(ms.summary, "¥29.50");
 
-        // 5. NewAPI / OneAPI relay
+        // 5. NewAPI / OneAPI relay (按 /api/status 汇率 1:7 自动折算人民币，明细保留原美元)
         let relay = fetch_provider_balance(
             &http,
             &make_profile(ProviderProtocol::OpenAiCompat, "custom", "sk-relay"),
@@ -3570,8 +4184,9 @@ mod tests {
         .await
         .unwrap();
         assert!(relay.supported);
-        assert_eq!(relay.summary, "$16.50");
-        assert!(relay.detail.contains("已用 $3.50"));
+        assert_eq!(relay.summary, "¥115.50");
+        assert!(relay.detail.contains("$16.50"));
+        assert!(relay.detail.contains("汇率 1:7"));
 
         // 6. Local SD WebUI
         let sd = fetch_provider_balance(
@@ -3604,5 +4219,164 @@ mod tests {
         assert_eq!(mimo_tp.summary, "PRO 剩 85.0%");
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_openai_compat_gemini_banana_passthrough_e2e() {
+        use axum::{routing::post, Json, Router};
+
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([250, 210, 40, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let b64_resp = png_b64.clone();
+
+        let app = Router::new().route(
+            "/v1beta/models/gemini-nano-banana-pro:generateContent",
+            post(move |Json(body): Json<Value>| {
+                let b64 = b64_resp.clone();
+                async move {
+                    let parts = body["contents"][0]["parts"].as_array().unwrap();
+                    assert_eq!(parts.len(), 2);
+                    assert!(parts[1]["inlineData"]["data"].as_str().is_some());
+                    assert_eq!(
+                        body["generationConfig"]["imageConfig"]["imageSize"].as_str(),
+                        Some("2K")
+                    );
+                    Json(json!({
+                        "candidates": [{
+                            "content": {
+                                "parts": [{
+                                    "inlineData": { "mimeType": "image/png", "data": b64 }
+                                }]
+                            }
+                        }]
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let profile = ProviderProfile {
+            id: "profile-tokeness".to_string(),
+            name: "Tokeness".to_string(),
+            protocol: ProviderProtocol::OpenAiCompat,
+            preset_tag: "custom".to_string(),
+            base_url: format!("http://{}/v1", addr),
+            website_url: "https://tokeness.ai".to_string(),
+            api_key: "sk-test".to_string(),
+            default_model: "gemini-nano-banana-pro".to_string(),
+            image_models: vec!["gemini-nano-banana-pro".to_string()],
+            all_models: vec!["gemini-nano-banana-pro".to_string()],
+            custom_models: vec![],
+            enabled_image_models: vec![],
+            enabled_text_models: vec![],
+            auth_code: String::new(),
+            polish_model: String::new(),
+            supports_image: true,
+            supports_text: true,
+        };
+        let req = GenerateRequest {
+            profile_id: profile.id.clone(),
+            model: "gemini-nano-banana-pro".to_string(),
+            prompt: "recolor nails to pastel yellow".to_string(),
+            aspect_ratio: "auto".to_string(),
+            size: "auto".to_string(),
+            resolution_tier: "2K".to_string(),
+            count: 1,
+            capture_id: None,
+            capture_bounds: None,
+            reference_images: vec![],
+            source_name: None,
+            capture_doc_id: None,
+            slots: vec![],
+            auto_place: true,
+            fit_mode: "selection".to_string(),
+            lock_shape: false,
+            denoising_strength: None,
+            negative_prompt: String::new(),
+            steps: None,
+            cfg_scale: None,
+            ..Default::default()
+        };
+
+        let http = Client::builder().no_proxy().build().unwrap();
+        let imgs = generate_images(
+            &http,
+            &profile,
+            &req,
+            vec![("canvas.png".to_string(), "image/png".to_string(), png_bytes)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].width, 16);
+
+        server_handle.abort();
+    }
+
+    #[test]
+    fn test_resolve_openai_size_and_quality() {
+        use crate::models::SelectionBounds;
+        let base_req = GenerateRequest {
+            profile_id: "p".to_string(),
+            model: "seedream-v4".to_string(),
+            prompt: "test".to_string(),
+            aspect_ratio: "auto".to_string(),
+            size: "auto".to_string(),
+            resolution_tier: "2K".to_string(),
+            count: 1,
+            capture_id: None,
+            capture_bounds: Some(SelectionBounds {
+                left: 0,
+                top: 0,
+                right: 1600,
+                bottom: 900,
+                width: 1600,
+                height: 900,
+            }),
+            reference_images: vec![],
+            source_name: None,
+            capture_doc_id: None,
+            slots: vec![],
+            auto_place: true,
+            fit_mode: "selection".to_string(),
+            lock_shape: false,
+            denoising_strength: None,
+            negative_prompt: String::new(),
+            steps: None,
+            cfg_scale: None,
+            ..Default::default()
+        };
+
+        // 1. 通用模型在 auto 比例 + 2K 下按选区真实宽高比生成 2K 尺寸（1600x900 → 2048x1152）
+        let (sz, q) = resolve_openai_size_and_quality("seedream-v4", "https://tokeness.ai/v1", &base_req);
+        assert_eq!(sz.as_deref(), Some("2048x1152"));
+        assert_eq!(q, None);
+
+        // 2. 中转 gpt-image-2.6 在 2K 下放行真实 2K 尺寸 + quality=high（不再被误锁 1K）
+        let (gpt2_sz, gpt2_q) =
+            resolve_openai_size_and_quality("gpt-image-2.6", "https://tokeness.ai/v1", &base_req);
+        assert_eq!(gpt2_sz.as_deref(), Some("2048x1152"));
+        assert_eq!(gpt2_q, Some("high"));
+
+        // 3. 官方 gpt-image-1 约束在 OpenAI 合法尺寸表 + quality
+        let (gpt1_sz, gpt1_q) =
+            resolve_openai_size_and_quality("gpt-image-1", "https://api.openai.com/v1", &base_req);
+        assert_eq!(gpt1_sz.as_deref(), Some("1536x1024"));
+        assert_eq!(gpt1_q, Some("high"));
+
+        let mut req_1k = base_req;
+        req_1k.resolution_tier = "1K".to_string();
+        let (_, gpt_q_1k) =
+            resolve_openai_size_and_quality("gpt-image-1", "https://api.openai.com/v1", &req_1k);
+        assert_eq!(gpt_q_1k, Some("medium"));
     }
 }

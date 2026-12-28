@@ -358,6 +358,18 @@ pub fn builtin_domestic_profiles() -> Vec<ProviderProfile> {
     ]
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyMode {
+    /// 自动跟随 Windows 系统代理（注册表）或环境变量代理
+    #[default]
+    System,
+    /// 强制直连（不走任何代理）
+    Direct,
+    /// 使用用户手动填写的代理地址（支持 http:// / https:// / socks5://）
+    Custom,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum DockMode {
@@ -442,6 +454,12 @@ pub struct AppSettings {
     /// 局部修图/图生图时自动附加防变形、保轮廓与保边缘约束（默认关闭，按需勾选）
     #[serde(default)]
     pub lock_shape_on_edit: bool,
+    /// 网络代理模式：system（跟随系统代理）/ direct（直连）/ custom（自定义代理）
+    #[serde(default)]
+    pub proxy_mode: ProxyMode,
+    /// 自定义代理地址（如 http://127.0.0.1:7897 或 socks5://127.0.0.1:7890）
+    #[serde(default)]
+    pub proxy_url: String,
 }
 
 impl Default for AppSettings {
@@ -550,6 +568,8 @@ impl Default for AppSettings {
             last_update_check_at: None,
             favorite_groups: default_favorite_groups(),
             lock_shape_on_edit: false,
+            proxy_mode: ProxyMode::System,
+            proxy_url: String::new(),
         }
     }
 }
@@ -624,6 +644,35 @@ pub struct GenerationSlot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SdLoraSelection {
+    pub name: String,
+    pub weight: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdLoraItem {
+    pub name: String,
+    pub alias: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SdWebUiResources {
+    #[serde(default)]
+    pub loras: Vec<SdLoraItem>,
+    #[serde(default)]
+    pub samplers: Vec<String>,
+    #[serde(default)]
+    pub schedulers: Vec<String>,
+    #[serde(default)]
+    pub vaes: Vec<String>,
+    #[serde(default)]
+    pub upscalers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct GenerateRequest {
     pub profile_id: String,
     pub model: String,
@@ -662,6 +711,39 @@ pub struct GenerateRequest {
     /// 本地 SD WebUI 提示词相关性 CFG Scale（默认 7.0）
     #[serde(default)]
     pub cfg_scale: Option<f64>,
+    /// 本地 SD WebUI LoRA 挂载列表（name + weight）
+    #[serde(default)]
+    pub sd_loras: Vec<SdLoraSelection>,
+    /// 本地 SD WebUI 采样器（如 DPM++ 2M / Euler a）
+    #[serde(default)]
+    pub sd_sampler: String,
+    /// 本地 SD WebUI 调度器（如 Automatic / Karras / SGM Uniform）
+    #[serde(default)]
+    pub sd_scheduler: String,
+    /// 本地 SD WebUI 随机种子（-1 表示随机）
+    #[serde(default)]
+    pub sd_seed: Option<i64>,
+    /// 本地 SD WebUI CLIP 跳过层（1~12，二次元模型常用 2）
+    #[serde(default)]
+    pub sd_clip_skip: Option<u32>,
+    /// 本地 SD WebUI VAE 覆盖（空或 Automatic 不覆盖）
+    #[serde(default)]
+    pub sd_vae: String,
+    /// 本地 SD WebUI 图生图缩放模式（0=拉伸对齐, 1=裁剪缩放, 2=缩放填充）
+    #[serde(default)]
+    pub sd_resize_mode: Option<u32>,
+    /// 本地 SD WebUI 文生图高清修复 Hires.fix 开关
+    #[serde(default)]
+    pub sd_hires_fix: bool,
+    /// 本地 SD WebUI 高清修复倍率（默认 1.5）
+    #[serde(default)]
+    pub sd_hires_scale: Option<f64>,
+    /// 本地 SD WebUI 高清修复放大算法（如 Latent / R-ESRGAN 4x+）
+    #[serde(default)]
+    pub sd_hires_upscaler: String,
+    /// 本地 SD WebUI 高清修复重绘幅度（默认 0.45）
+    #[serde(default)]
+    pub sd_hires_denoising: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -776,6 +858,8 @@ pub struct FetchModelsResult {
     pub image_models: Vec<String>,
     pub all_models: Vec<String>,
     pub total: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
