@@ -21,10 +21,10 @@ use uuid::Uuid;
 
 use crate::bridge::PsBridgeHub;
 use crate::models::{
-    ApiConfigImportResult, AppSettings, BridgeStatus, CapturedImage, DockMode, FetchModelsResult,
-    GenerateRequest, GeneratedImage, GenerationSlot, GenerationTask, PromptHistoryItem,
-    PromptPreset, ProviderBalance, ProviderProfile, ProviderProtocol, SdWebUiResources,
-    SelectionBounds, TaskStatus,
+    ApiConfigImportResult, AppSettings, BackupCleanupResult, BridgeStatus, CapturedImage, DockMode,
+    FetchModelsResult, GenerateRequest, GeneratedImage, GenerationSlot, GenerationTask,
+    PromptHistoryItem, PromptPreset, ProviderBalance, ProviderProfile, ProviderProtocol,
+    SdWebUiResources, SelectionBounds, TaskStatus,
 };
 use crate::storage::AppStorage;
 
@@ -58,6 +58,7 @@ async fn save_settings(
     let mut settings = settings;
     settings.capture_upload_limit_mb = settings.capture_upload_limit_mb.clamp(16, 2048);
     settings.capture_max_edge = settings.capture_max_edge.clamp(256, 4096);
+    settings.auto_cleanup_days = settings.auto_cleanup_days.clamp(1, 3650);
     settings.custom_uxp_dir = settings.custom_uxp_dir.trim().to_string();
     state
         .storage
@@ -543,6 +544,35 @@ fn reveal_in_file_manager(path: &std::path::Path) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn cleanup_expired_backups(
+    state: State<'_, Arc<SharedState>>,
+    days: Option<u32>,
+) -> Result<BackupCleanupResult, String> {
+    let settings = state.settings.read().await.clone();
+    let retention = days.unwrap_or(settings.auto_cleanup_days).clamp(1, 3650);
+    let favs: Vec<GenerationTask> = {
+        let guard = state.tasks.lock().await;
+        guard.iter().filter(|t| t.favorite).cloned().collect()
+    };
+    let res = state
+        .storage
+        .cleanup_expired_backups(&settings.backup_dir, retention, &favs)
+        .map_err(|e| e.to_string())?;
+    logger::info(
+        "执行过期备份清理",
+        Some(&format!(
+            "保留={}天 · 删除目录={} · 删除文件={} · 释放={:.2}MB · 保护收藏目录={}",
+            retention,
+            res.removed_folders,
+            res.removed_files,
+            res.freed_bytes as f64 / (1024.0 * 1024.0),
+            res.skipped_favorite_folders
+        )),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
 async fn open_backup_dir(state: State<'_, Arc<SharedState>>) -> Result<(), String> {
     let settings = state.settings.read().await.clone();
     let dir = if settings.backup_dir.trim().is_empty() {
@@ -717,6 +747,9 @@ async fn get_capture_preview(
 ) -> Result<String, String> {
     let storage = state.storage.clone();
     tokio::task::spawn_blocking(move || {
+        if storage.has_image(&capture_id) {
+            return Ok(AppStorage::image_protocol_url(&capture_id, None));
+        }
         let bytes = storage
             .read_png(&capture_id)
             .map_err(|e| format!("原图已不存在: {}", e))?;
@@ -733,6 +766,9 @@ async fn get_image_preview(
 ) -> Result<String, String> {
     let storage = state.storage.clone();
     tokio::task::spawn_blocking(move || {
+        if storage.has_image(&image_id) {
+            return Ok(AppStorage::image_protocol_url(&image_id, None));
+        }
         let bytes = storage
             .read_png(&image_id)
             .map_err(|e| format!("原尺寸图片已不存在: {}", e))?;
@@ -777,16 +813,11 @@ async fn capture_from_ps(
             msg
         })?;
     if captured.preview_data_url.is_empty() {
-        match state.storage.read_png(&captured.id) {
-            Ok(bytes) => captured.preview_data_url = AppStorage::make_preview_data_url(&bytes),
-            Err(e) => logger::warn(
-                "生成捕获预览失败",
-                Some(&format!("id={} · {}", captured.id, e)),
-            ),
-        }
+        captured.preview_data_url = AppStorage::image_protocol_url(&captured.id, None);
     }
     if settings.backup_original && !settings.backup_dir.trim().is_empty() {
-        // 原图备份保存完整画布（而不是选区裁图）：同一文档会话内只备份一次，选区捕获时放到后台异步执行避免阻塞返回
+        // 原图备份保存完整画布（而不是选区裁图）：同一文档会话内只备份一次；
+        // 延迟 2.5s 到空闲窗口执行，避免立刻与用户的下一步选区/生图/回贴抢占 PS 模态锁
         let doc_key = format!(
             "{}::{}x{}::{}",
             captured.doc_title, captured.doc_width, captured.doc_height, settings.backup_dir
@@ -801,6 +832,7 @@ async fn capture_from_ps(
                 let shared = state.inner().clone();
                 let backup_dir = settings.backup_dir.clone();
                 tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
                     match shared
                         .bridge
                         .call_ps("capture", json!({ "mode": "document", "maxEdge": 4096 }), 45)
@@ -808,12 +840,14 @@ async fn capture_from_ps(
                     {
                         Ok(v) => {
                             if let Ok(orig) = serde_json::from_value::<CapturedImage>(v) {
-                                if let Err(e) =
-                                    shared.storage.backup_capture_image(&backup_dir, &orig)
-                                {
-                                    logger::warn("保存 original.png 失败", Some(&e.to_string()));
-                                }
-                                shared.storage.remove_image(&orig.id);
+                                let st = shared.storage.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    if let Err(e) = st.backup_capture_image(&backup_dir, &orig) {
+                                        logger::warn("保存 original.png 失败", Some(&e.to_string()));
+                                    }
+                                    st.remove_image(&orig.id);
+                                })
+                                .await;
                             }
                         }
                         Err(e) => {
@@ -821,11 +855,18 @@ async fn capture_from_ps(
                         }
                     }
                 });
-            } else if let Err(e) = state
-                .storage
-                .backup_capture_image(&settings.backup_dir, &captured)
-            {
-                logger::warn("保存 original.png 失败", Some(&e.to_string()));
+            } else {
+                let st = state.storage.clone();
+                let backup_dir = settings.backup_dir.clone();
+                let cap_clone = captured.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(e) = st.backup_capture_image(&backup_dir, &cap_clone) {
+                            logger::warn("保存 original.png 失败", Some(&e.to_string()));
+                        }
+                    })
+                    .await;
+                });
             }
         }
     }
@@ -901,6 +942,7 @@ async fn place_image_to_ps(
     task_id: Option<String>,
     expected_doc_id: Option<i64>,
     preserve_aspect: Option<bool>,
+    replace_layer_id: Option<i64>,
 ) -> Result<serde_json::Value, String> {
     let started = Instant::now();
     let settings = state.settings.read().await.clone();
@@ -933,6 +975,7 @@ async fn place_image_to_ps(
                 "bounds": bounds,
                 "expectedDocId": expected_doc_id,
                 "preserveAspect": keep_aspect,
+                "replaceLayerId": replace_layer_id,
             }),
             30,
         )
@@ -945,36 +988,58 @@ async fn place_image_to_ps(
             e.to_string()
         })?;
 
+    let returned_layer_id = res.get("layerId").and_then(|v| v.as_i64());
     let mut placed_task: Option<GenerationTask> = None;
-    if let Some(tid) = task_id.clone() {
+    let history_snapshot = if let Some(tid) = task_id.clone() {
         let mut guard = state.tasks.lock().await;
         if let Some(t) = guard.iter_mut().find(|x| x.id == tid) {
             t.placed = true;
+            if returned_layer_id.is_some() {
+                t.placed_layer_id = returned_layer_id;
+            }
             placed_task = Some(t.clone());
         }
-        let _ = state.storage.save_history(&guard);
-    }
-
-    // 仅保留已回贴图片的模式：回贴成功后把该图落到备份目录
-    if settings.save_ai_images && settings.keep_placed_only && !settings.backup_dir.trim().is_empty() {
-        if let Some(task) = placed_task {
-            if let Err(e) = state.storage.backup_generated_image(
-                &settings.backup_dir,
-                &task,
-                &image_id,
-                settings.keep_latest_only,
-            ) {
-                logger::warn(
-                    "回贴后归档生成图失败",
-                    Some(&format!("task={} · image={} · {}", task.id, image_id, e)),
-                );
-            }
-        }
-    }
+        Some(guard.clone())
+    } else {
+        None
+    };
 
     if settings.return_focus_to_ps {
         let _ = win32_dock::focus_photoshop();
     }
+
+    // 历史写盘与备份归档下沉到后台阻塞线程，让回贴操作零延迟返回
+    let st_bg = state.storage.clone();
+    let keep_placed_backup =
+        settings.save_ai_images && settings.keep_placed_only && !settings.backup_dir.trim().is_empty();
+    let backup_dir_bg = settings.backup_dir.clone();
+    let keep_latest_bg = settings.keep_latest_only;
+    let save_crop_bg = settings.save_selection_crop;
+    let img_id_bg = image_id.clone();
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(hist) = history_snapshot {
+                let _ = st_bg.save_history(&hist);
+            }
+            if keep_placed_backup {
+                if let Some(task) = placed_task {
+                    if let Err(e) = st_bg.backup_generated_image(
+                        &backup_dir_bg,
+                        &task,
+                        &img_id_bg,
+                        keep_latest_bg,
+                        save_crop_bg,
+                    ) {
+                        logger::warn(
+                            "回贴后归档生成图失败",
+                            Some(&format!("task={} · image={} · {}", task.id, img_id_bg, e)),
+                        );
+                    }
+                }
+            }
+        })
+        .await;
+    });
 
     let verify = format_place_verify(&res);
     logger::ok(
@@ -1353,6 +1418,7 @@ async fn submit_generation(
         auto_place: req.auto_place,
         fit_mode: req.fit_mode.clone(),
         placed: false,
+        placed_layer_id: None,
         duration_ms: None,
         favorite: false,
         favorite_group: String::new(),
@@ -1467,24 +1533,144 @@ async fn submit_generation(
             });
         }
 
-        let mut slot_results: Vec<Option<(providers::DecodedImage, String, String)>> =
-            (0..slot_count).map(|_| None).collect();
+        let mut slot_results: Vec<Option<GeneratedImage>> = (0..slot_count).map(|_| None).collect();
         let mut errors: Vec<String> = Vec::new();
+        let mut placed_ok = false;
+        let mut placed_layer_id: Option<i64> = None;
+        let mut auto_place_image_id: Option<String> = None;
+        let mut auto_place_attempted = false;
+
+        // 流式逐张出图：每回来一批就立即异步落盘并通过轻量 cbimg URL 推送前端，
+        // 开启自动回贴时首张到位立即回贴，不必苦等最慢的模型！
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok((indices, model, provider_name, Ok(decoded_list))) => {
                     let expected = indices.len();
                     let returned = decoded_list.len();
+                    let mut newly_arrived: Vec<(usize, GeneratedImage)> = Vec::new();
+
                     for (idx, dec) in indices.into_iter().zip(decoded_list) {
-                        if idx < slot_results.len() {
-                            slot_results[idx] = Some((dec, model.clone(), provider_name.clone()));
+                        if idx >= slot_results.len() {
+                            continue;
                         }
+                        let img_id = format!("gen_{}", Uuid::new_v4().simple());
+                        let st_save = shared.storage.clone();
+                        let save_id = img_id.clone();
+                        let png_bytes = dec.png_bytes;
+                        let saved_ok = tokio::task::spawn_blocking(move || {
+                            st_save.save_png(&save_id, &png_bytes).is_ok()
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if saved_ok {
+                            let full_url = AppStorage::image_protocol_url(&img_id, None);
+                            let thumb_url = AppStorage::image_protocol_url(&img_id, Some(360));
+                            newly_arrived.push((
+                                idx,
+                                GeneratedImage {
+                                    id: img_id,
+                                    width: dec.width,
+                                    height: dec.height,
+                                    preview_data_url: full_url,
+                                    thumb_data_url: thumb_url,
+                                    model: model.clone(),
+                                    provider_name: provider_name.clone(),
+                                },
+                            ));
+                        }
+                    }
+
+                    for (idx, gimg) in newly_arrived {
+                        if auto_place_image_id.is_none() {
+                            auto_place_image_id = Some(gimg.id.clone());
+                        }
+                        slot_results[idx] = Some(gimg);
                     }
                     if returned < expected {
                         errors.push(format!(
                             "{}：返回图片数量不足 ({}/{})",
                             model, returned, expected
                         ));
+                    }
+
+                    // 首张到位即刻执行自动回贴（多图模式下不等其余慢模型）
+                    if req.auto_place && !auto_place_attempted {
+                        if let Some(ref first_id) = auto_place_image_id {
+                            auto_place_attempted = true;
+                            let first_model = slot_results
+                                .iter()
+                                .flatten()
+                                .next()
+                                .map(|r| r.model.clone())
+                                .unwrap_or_else(|| "AI".to_string());
+                            let layer_name = format!("AI · {}", first_model);
+                            match shared
+                                .bridge
+                                .call_ps(
+                                    "place_image",
+                                    json!({
+                                        "imageId": first_id,
+                                        "layerName": layer_name,
+                                        "fitMode": req.fit_mode,
+                                        "bounds": req.capture_bounds,
+                                        "expectedDocId": req.capture_doc_id,
+                                    }),
+                                    30,
+                                )
+                                .await
+                            {
+                                Ok(res) => {
+                                    placed_ok = true;
+                                    placed_layer_id = res.get("layerId").and_then(|v| v.as_i64());
+                                    let verify = format_place_verify(&res);
+                                    logger::ok(
+                                        "自动回贴 PS 完成",
+                                        Some(&if verify.is_empty() {
+                                            format!("task={} · image={} · fit={}", tid, first_id, req.fit_mode)
+                                        } else {
+                                            format!(
+                                                "task={} · image={} · fit={} · {}",
+                                                tid, first_id, req.fit_mode, verify
+                                            )
+                                        }),
+                                    );
+                                }
+                                Err(e) => {
+                                    logger::error(
+                                        "自动回贴 PS 失败",
+                                        Some(&format!(
+                                            "task={} · image={} · fit={} · {}",
+                                            tid, first_id, req.fit_mode, e
+                                        )),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 多图未全部完成前，实时推送已到达的结果到前端画廊（首图延迟砍半）
+                    let partial_results: Vec<GeneratedImage> =
+                        slot_results.iter().flatten().cloned().collect();
+                    if !partial_results.is_empty() && partial_results.len() < slot_count {
+                        let partial_opt = {
+                            let mut guard = shared.tasks.lock().await;
+                            if let Some(t) = guard.iter_mut().find(|x| x.id == tid) {
+                                t.results = partial_results.clone();
+                                t.placed = placed_ok;
+                                t.placed_layer_id = placed_layer_id;
+                                t.status_text = format!(
+                                    "已出图 {}/{} 张，其余生成中...",
+                                    partial_results.len(),
+                                    slot_count
+                                );
+                                Some(t.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(pt) = partial_opt {
+                            let _ = app_clone.emit("task:updated", &pt);
+                        }
                     }
                 }
                 Ok((_, model, _, Err(e))) => {
@@ -1497,29 +1683,7 @@ async fn submit_generation(
         }
         let elapsed = started.elapsed().as_millis() as u64;
         let mut updated_task: Option<GenerationTask> = None;
-
-        let mut results = Vec::new();
-        let mut auto_place_image_id: Option<String> = None;
-        for slot in slot_results.into_iter().flatten() {
-            let (decoded, model, provider_name) = slot;
-            let img_id = format!("gen_{}", Uuid::new_v4().simple());
-            if shared.storage.save_png(&img_id, &decoded.png_bytes).is_ok() {
-                let preview = AppStorage::make_preview_data_url(&decoded.png_bytes);
-                let thumb = AppStorage::make_thumb_data_url(&decoded.png_bytes, 320);
-                if auto_place_image_id.is_none() {
-                    auto_place_image_id = Some(img_id.clone());
-                }
-                results.push(GeneratedImage {
-                    id: img_id,
-                    width: decoded.width,
-                    height: decoded.height,
-                    preview_data_url: preview,
-                    thumb_data_url: thumb,
-                    model,
-                    provider_name,
-                });
-            }
-        }
+        let results: Vec<GeneratedImage> = slot_results.into_iter().flatten().collect();
 
         if results.is_empty() {
             let err_text = if errors.is_empty() {
@@ -1536,18 +1700,29 @@ async fn submit_generation(
                     err_text.replace('\n', " | ")
                 )),
             );
-            let mut guard = shared.tasks.lock().await;
-            if let Some(t) = guard.iter_mut().find(|x| x.id == tid) {
-                t.status = TaskStatus::Failed;
-                t.status_text = "生成失败".to_string();
-                t.error = Some(err_text);
-                t.duration_ms = Some(elapsed);
-                updated_task = Some(t.clone());
-            }
-            let _ = shared.storage.save_history(&guard);
+            let hist_snap = {
+                let mut guard = shared.tasks.lock().await;
+                if let Some(t) = guard.iter_mut().find(|x| x.id == tid) {
+                    t.status = TaskStatus::Failed;
+                    t.status_text = "生成失败".to_string();
+                    t.error = Some(err_text);
+                    t.duration_ms = Some(elapsed);
+                    updated_task = Some(t.clone());
+                }
+                guard.clone()
+            };
+            let st_save = shared.storage.clone();
+            let _ = tokio::task::spawn_blocking(move || st_save.save_history(&hist_snap)).await;
         } else {
-            let mut placed_ok = false;
-            let mut status_text = if errors.is_empty() {
+            let status_text = if placed_ok {
+                if errors.is_empty() {
+                    format!("已生成并回贴 PS ({:.1}s)", elapsed as f64 / 1000.0)
+                } else {
+                    format!("已生成并回贴 PS（部分失败 · {:.1}s）", elapsed as f64 / 1000.0)
+                }
+            } else if req.auto_place && auto_place_attempted {
+                format!("已生成（自动回贴失败 · {:.1}s）", elapsed as f64 / 1000.0)
+            } else if errors.is_empty() {
                 format!(
                     "生成完成 ({} 张 · {:.1}s)",
                     results.len(),
@@ -1562,111 +1737,83 @@ async fn submit_generation(
                 )
             };
 
-            if req.auto_place {
-                if let Some(ref first_id) = auto_place_image_id {
-                    let first_model = results
-                        .first()
-                        .map(|r| r.model.clone())
-                        .unwrap_or_else(|| "AI".to_string());
-                    let layer_name = format!("AI · {}", first_model);
-                    match shared
-                        .bridge
-                        .call_ps(
-                            "place_image",
-                            json!({
-                                "imageId": first_id,
-                                "layerName": layer_name,
-                                "fitMode": req.fit_mode,
-                                "bounds": req.capture_bounds,
-                                "expectedDocId": req.capture_doc_id,
-                            }),
-                            30,
-                        )
-                        .await
-                    {
-                        Ok(res) => {
-                            placed_ok = true;
-                            let verify = format_place_verify(&res);
-                            logger::ok(
-                                "自动回贴 PS 完成",
-                                Some(&if verify.is_empty() {
-                                    format!("task={} · image={} · fit={}", tid, first_id, req.fit_mode)
-                                } else {
-                                    format!(
-                                        "task={} · image={} · fit={} · {}",
-                                        tid, first_id, req.fit_mode, verify
-                                    )
-                                }),
-                            );
-                            status_text = if errors.is_empty() {
-                                format!("已生成并回贴 PS ({:.1}s)", elapsed as f64 / 1000.0)
-                            } else {
-                                format!("已生成并回贴 PS（部分失败 · {:.1}s）", elapsed as f64 / 1000.0)
-                            };
-                        }
-                        Err(e) => {
-                            logger::error(
-                                "自动回贴 PS 失败",
-                                Some(&format!(
-                                    "task={} · image={} · fit={} · {}",
-                                    tid, first_id, req.fit_mode, e
-                                )),
-                            );
-                            status_text = format!("已生成（自动回贴失败：{}）", e);
-                        }
-                    }
+            let hist_snap = {
+                let mut guard = shared.tasks.lock().await;
+                if let Some(t) = guard.iter_mut().find(|x| x.id == tid) {
+                    t.status = TaskStatus::Succeeded;
+                    t.status_text = status_text;
+                    t.results = results;
+                    t.placed = placed_ok;
+                    t.placed_layer_id = placed_layer_id;
+                    t.duration_ms = Some(elapsed);
+                    t.error = if errors.is_empty() {
+                        None
+                    } else {
+                        Some(errors.join("\n"))
+                    };
+                    updated_task = Some(t.clone());
                 }
+                guard.clone()
+            };
+
+            // 先立刻推送最终任务结果给 UI（0ms 延迟），再在后台阻塞线程池完成历史写盘与归档备份
+            if let Some(ref t) = updated_task {
+                let _ = app_clone.emit("task:updated", t);
             }
 
-            let mut guard = shared.tasks.lock().await;
-            if let Some(t) = guard.iter_mut().find(|x| x.id == tid) {
-                t.status = TaskStatus::Succeeded;
-                t.status_text = status_text;
-                t.results = results;
-                t.placed = placed_ok;
-                t.duration_ms = Some(elapsed);
-                t.error = if errors.is_empty() {
-                    None
-                } else {
-                    Some(errors.join("\n"))
-                };
-                updated_task = Some(t.clone());
-            }
-            let _ = shared.storage.save_history(&guard);
-
-            if settings.save_ai_images && !settings.backup_dir.trim().is_empty() {
-                if let Some(ref final_task) = updated_task {
-                    if !settings.keep_placed_only {
-                        for img in &final_task.results {
-                            if let Err(e) = shared.storage.backup_generated_image(
-                                &settings.backup_dir,
-                                final_task,
-                                &img.id,
-                                settings.keep_latest_only,
-                            ) {
-                                logger::warn(
-                                    "生成图写入备份目录失败",
-                                    Some(&format!("task={} · image={} · {}", final_task.id, img.id, e)),
-                                );
+            let st_bg = shared.storage.clone();
+            let final_task_bg = updated_task.clone();
+            let first_id_bg = auto_place_image_id.clone();
+            let backup_dir_bg = settings.backup_dir.clone();
+            let save_ai_bg = settings.save_ai_images;
+            let keep_placed_bg = settings.keep_placed_only;
+            let keep_latest_bg = settings.keep_latest_only;
+            let save_crop_bg = settings.save_selection_crop;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = st_bg.save_history(&hist_snap);
+                if save_ai_bg && !backup_dir_bg.trim().is_empty() {
+                    if let Some(ref final_task) = final_task_bg {
+                        if !keep_placed_bg {
+                            for img in &final_task.results {
+                                if let Err(e) = st_bg.backup_generated_image(
+                                    &backup_dir_bg,
+                                    final_task,
+                                    &img.id,
+                                    keep_latest_bg,
+                                    save_crop_bg,
+                                ) {
+                                    logger::warn(
+                                        "生成图写入备份目录失败",
+                                        Some(&format!(
+                                            "task={} · image={} · {}",
+                                            final_task.id, img.id, e
+                                        )),
+                                    );
+                                }
                             }
-                        }
-                    } else if placed_ok {
-                        if let Some(ref first_id) = auto_place_image_id {
-                            if let Err(e) = shared.storage.backup_generated_image(
-                                &settings.backup_dir,
-                                final_task,
-                                first_id,
-                                settings.keep_latest_only,
-                            ) {
-                                logger::warn(
-                                    "回贴图写入备份目录失败",
-                                    Some(&format!("task={} · image={} · {}", final_task.id, first_id, e)),
-                                );
+                        } else if placed_ok {
+                            if let Some(ref first_id) = first_id_bg {
+                                if let Err(e) = st_bg.backup_generated_image(
+                                    &backup_dir_bg,
+                                    final_task,
+                                    first_id,
+                                    keep_latest_bg,
+                                    save_crop_bg,
+                                ) {
+                                    logger::warn(
+                                        "回贴图写入备份目录失败",
+                                        Some(&format!(
+                                            "task={} · image={} · {}",
+                                            final_task.id, first_id, e
+                                        )),
+                                    );
+                                }
                             }
                         }
                     }
                 }
-            }
+            })
+            .await;
         }
         if let Some(ref final_task) = updated_task {
             let dims_desc = if final_task.results.is_empty() {
@@ -1698,7 +1845,9 @@ async fn submit_generation(
 
         shared.running_handles.lock().await.remove(&tid);
         if let Some(t) = updated_task {
-            let _ = app_clone.emit("task:updated", &t);
+            if t.status != TaskStatus::Succeeded {
+                let _ = app_clone.emit("task:updated", &t);
+            }
         }
     });
 
@@ -1911,19 +2060,6 @@ pub fn run() {
     let presets = storage.load_presets();
     let prompt_history = storage.load_prompt_history();
     let history = storage.load_history();
-    // 图片缓存统一放在备份目录：先把旧版 C 盘 AppData\images 的大文件迁移过去
-    storage.migrate_legacy_images(&history, &settings.backup_dir);
-    // 启动时清理 .cache 与旧缓存中已无历史记录引用的残留图片
-    let mut referenced: HashSet<String> = HashSet::new();
-    for task in &history {
-        if let Some(ref cid) = task.capture_id {
-            referenced.insert(cid.clone());
-        }
-        for img in &task.results {
-            referenced.insert(img.id.clone());
-        }
-    }
-    storage.prune_images_except(&referenced);
     let port = settings.bridge_port;
 
     let bridge = PsBridgeHub::new(
@@ -1939,6 +2075,14 @@ pub fn run() {
         init_proxy.effective_proxy.as_deref().unwrap_or("直连")
     );
 
+    let dock_notify = Arc::new(tokio::sync::Notify::new());
+    let storage_for_protocol = storage.clone();
+    let storage_for_bg_maint = storage.clone();
+    let history_for_bg_maint = history.clone();
+    let backup_dir_for_bg_maint = settings.backup_dir.clone();
+    let auto_cleanup_enabled_bg = settings.auto_cleanup_enabled;
+    let auto_cleanup_days_bg = settings.auto_cleanup_days;
+
     let shared = Arc::new(SharedState {
         storage,
         bridge: bridge.clone(),
@@ -1953,33 +2097,151 @@ pub fn run() {
     });
 
     let shared_for_setup = shared.clone();
+    let dock_notify_for_win = dock_notify.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .register_asynchronous_uri_scheme_protocol("cbimg", move |_ctx, req, responder| {
+            let storage = storage_for_protocol.clone();
+            let uri = req.uri().to_string();
+            tauri::async_runtime::spawn(async move {
+                let parsed = url::Url::parse(&uri).ok();
+                let raw_id = parsed
+                    .as_ref()
+                    .map(|u| u.path().trim_start_matches('/').to_string())
+                    .unwrap_or_default();
+                let max_width = parsed.as_ref().and_then(|u| {
+                    u.query_pairs()
+                        .find(|(k, _)| k == "w")
+                        .and_then(|(_, v)| v.parse::<u32>().ok())
+                });
+                let result = tokio::task::spawn_blocking(move || {
+                    storage.read_image_for_protocol(&raw_id, max_width)
+                })
+                .await;
+                let resp = match result {
+                    Ok(Ok((bytes, mime))) => tauri::http::Response::builder()
+                        .status(200)
+                        .header("Content-Type", mime)
+                        .header("Cache-Control", "public, max-age=31536000, immutable")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(bytes)
+                        .unwrap_or_else(|_| {
+                            tauri::http::Response::builder()
+                                .status(500)
+                                .body(Vec::new())
+                                .unwrap()
+                        }),
+                    _ => tauri::http::Response::builder()
+                        .status(404)
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(Vec::new())
+                        .unwrap(),
+                };
+                responder.respond(resp);
+            });
+        })
+        .on_window_event(move |_win, event| {
+            if matches!(
+                event,
+                tauri::WindowEvent::Moved(_)
+                    | tauri::WindowEvent::Resized(_)
+                    | tauri::WindowEvent::Focused(_)
+            ) {
+                dock_notify_for_win.notify_one();
+            }
+        })
         .manage(shared)
         .setup(move |app| {
             logger::attach_app(app.handle().clone());
-            logger::info("软件启动", Some(&format!("{} · 网络={}", startup_log_detail, init_proxy_desc)));
+            logger::info(
+                "软件启动",
+                Some(&format!("{} · 网络={}", startup_log_detail, init_proxy_desc)),
+            );
             if let Some(log_file) = logger::current_file() {
                 logger::info("日志文件位置", Some(&log_file.to_string_lossy()));
             }
-            // Start localhost bridge HTTP server
+            // Start localhost bridge HTTP + WebSocket server
+            let bridge_status_notify = bridge.status_notifier();
             tauri::async_runtime::spawn(async move {
                 bridge.spawn_server().await.ok();
             });
 
-            // Start Win32 smart PS-top, relative anchor follow & status watcher loop
+            // 窗口首帧渲染完成后再异步执行旧图迁移、孤儿缓存清理与过期目录清理，实现秒开启动
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    storage_for_bg_maint
+                        .migrate_legacy_images(&history_for_bg_maint, &backup_dir_for_bg_maint);
+                    let mut referenced: HashSet<String> = HashSet::new();
+                    for task in &history_for_bg_maint {
+                        if let Some(ref cid) = task.capture_id {
+                            referenced.insert(cid.clone());
+                        }
+                        for img in &task.results {
+                            referenced.insert(img.id.clone());
+                        }
+                    }
+                    storage_for_bg_maint.prune_images_except(&referenced);
+                    if auto_cleanup_enabled_bg && !backup_dir_for_bg_maint.trim().is_empty() {
+                        let favs: Vec<GenerationTask> = history_for_bg_maint
+                            .iter()
+                            .filter(|t| t.favorite)
+                            .cloned()
+                            .collect();
+                        if let Ok(c) = storage_for_bg_maint.cleanup_expired_backups(
+                            &backup_dir_for_bg_maint,
+                            auto_cleanup_days_bg,
+                            &favs,
+                        ) {
+                            if c.removed_folders > 0 || c.removed_files > 0 {
+                                logger::ok(
+                                    "自动清理过期备份",
+                                    Some(&format!(
+                                        "已自动清理超过 {} 天的备份：目录 {} 个、文件 {} 个（释放 {:.2} MB）",
+                                        auto_cleanup_days_bg,
+                                        c.removed_folders,
+                                        c.removed_files,
+                                        c.freed_bytes as f64 / (1024.0 * 1024.0)
+                                    )),
+                                );
+                            }
+                        }
+                    }
+                })
+                .await;
+            });
+
+            // 事件驱动 Win32 窗口跟随（SetWinEventHook 60~144Hz 零延迟）+ 严格状态 Diff 推送（闲时 0 次前端重渲染）
+            win32_dock::start_win_event_hook(dock_notify.clone());
             let app_handle = app.handle().clone();
             let state_clone = shared_for_setup.clone();
             tauri::async_runtime::spawn(async move {
                 let mut tracker = win32_dock::DockSyncTracker::default();
                 let mut pending_anchor_save: Option<Instant> = None;
-                let mut tick: u64 = 0;
+                let mut fallback_ticks: u64 = 0;
+                let mut last_emitted: Option<(bool, bool, Option<String>, models::PsDocSnapshot)> =
+                    None;
+
                 loop {
-                    tokio::time::sleep(Duration::from_millis(180)).await;
-                    tick += 1;
+                    let wait_dur = if pending_anchor_save.is_some() {
+                        Duration::from_millis(500)
+                    } else {
+                        Duration::from_millis(2500)
+                    };
+                    let woke_by_timeout = tokio::select! {
+                        _ = dock_notify.notified() => false,
+                        _ = bridge_status_notify.notified() => false,
+                        _ = tokio::time::sleep(wait_dur) => true,
+                    };
+                    if woke_by_timeout {
+                        fallback_ticks += 1;
+                    }
+                    // PS 未打开时仅用 FindWindowW 快速探测；每 3 个慢周期（~7.5s）才兜底 EnumWindows 一次
+                    let allow_full_enum = woke_by_timeout && (fallback_ticks % 3 == 1);
+
                     let (mode, auto_snap, follow_enabled, anchor) = {
                         let s = state_clone.settings.read().await;
                         (
@@ -2000,6 +2262,7 @@ pub fn run() {
                                 auto_snap,
                                 follow_enabled,
                                 anchor.as_ref(),
+                                allow_full_enum,
                                 &mut tracker,
                             );
                             ps_found = found;
@@ -2015,14 +2278,25 @@ pub fn run() {
                     } else if let Some(since) = pending_anchor_save {
                         if since.elapsed() >= Duration::from_millis(500) {
                             let snapshot = state_clone.settings.read().await.clone();
-                            let _ = state_clone.storage.save_settings(&snapshot);
+                            let st_bg = state_clone.storage.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = st_bg.save_settings(&snapshot);
+                            })
+                            .await;
                             pending_anchor_save = None;
                         }
                     }
                     *state_clone.ps_window_found.write().await = ps_found;
 
-                    if tick % 8 == 0 {
-                        let st = state_clone.bridge.status(ps_found).await;
+                    let st = state_clone.bridge.status(ps_found).await;
+                    let sig = (
+                        st.connected,
+                        st.ps_window_found,
+                        st.bind_error.clone(),
+                        st.doc.clone(),
+                    );
+                    if last_emitted.as_ref() != Some(&sig) {
+                        last_emitted = Some(sig);
                         let _ = app_handle.emit("ps:status", &st);
                     }
                 }
@@ -2054,6 +2328,7 @@ pub fn run() {
             rename_favorite_group,
             delete_favorite_group,
             open_backup_dir,
+            cleanup_expired_backups,
             open_task_folder,
             get_bridge_status,
             reset_bridge_connection,
@@ -2109,6 +2384,7 @@ mod tests {
             auto_place: false,
             fit_mode: "selection".to_string(),
             placed: false,
+            placed_layer_id: None,
             duration_ms: None,
             favorite,
             favorite_group: if favorite {
