@@ -7,12 +7,12 @@
 **面向 Windows Photoshop（2025 / 26.0+）的 0 像素误差 AI 局部修图与图层回贴伴侣**
 （Rust + Tauri 2 + Photoshop UXP 本机桥接）
 
-[![国内镜像官网](https://img.shields.io/badge/国内镜像官网-MiniMax%20Space-10b981?style=for-the-badge)](https://1j8rgqux2ygtj.space.mcode.cn)
-[![国际官网](https://img.shields.io/badge/国际官网-GitHub%20Pages-6366f1?style=for-the-badge)](https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/)
+[![国内镜像站](https://img.shields.io/badge/国内镜像站-免代理直连-10b981?style=for-the-badge)](https://1j8rgqux2ygtj.space.mcode.cn)
+[![官网](https://img.shields.io/badge/官网-GitHub%20Pages-6366f1?style=for-the-badge)](https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/)
 [![GitHub Releases](https://img.shields.io/github/v/release/SkyblueeeLabs/Canvas-Bridge-PS-Releases?style=for-the-badge&color=06b6d4&label=Releases)](https://github.com/SkyblueeeLabs/Canvas-Bridge-PS-Releases/releases/latest)
 [![Gitee 国内镜像](https://img.shields.io/badge/国内下载-Gitee%20Releases-c71d23?style=for-the-badge)](https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases)
 
-> 镜像官网部署记录（MiniMax Space）：`https://1j8rgqux2ygtj.space.mcode.cn`（`node_id: 478129896026889`，原地更新保持原域名不变）
+> **双官网入口**：国内用户推荐直接访问 **国内镜像站**（[https://1j8rgqux2ygtj.space.mcode.cn](https://1j8rgqux2ygtj.space.mcode.cn)，国内免代理直连，自动拉取 Gitee 最新直链安装包）；海外或开启代理环境可访问 **官网**（[https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/](https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/)）。（MiniMax Space 部署标识：`node_id: 478129896026889`，原地更新保持原域名不变）
 
 </div>
 
@@ -61,7 +61,7 @@
 
 ### 终端用户（当前用户安装）
 
-1. 前往 [产品官网](https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/)、[Gitee 国内镜像](https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases) 或 [GitHub Releases](https://github.com/SkyblueeeLabs/Canvas-Bridge-PS-Releases/releases/latest) 下载最新 `Canvas-Bridge-PS_<版本>_x64-setup.exe`（当前用户安装，无需管理员权限）；
+1. 前往 [国内镜像站（国内免代理直连）](https://1j8rgqux2ygtj.space.mcode.cn)、[官网](https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/)、[Gitee 国内镜像](https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases) 或 [GitHub Releases](https://github.com/SkyblueeeLabs/Canvas-Bridge-PS-Releases/releases/latest) 下载最新 `Canvas-Bridge-PS_<版本>_x64-setup.exe`（当前用户安装，无需管理员权限）；
 2. 启动软件，按工作台顶部引导点击「一键安装桥接插件」（自动探测不到时可「手动选择目录」）；
 3. 重启 Photoshop，在菜单 **增效工具 → Canvas Bridge 桥接器** 打开面板；
 4. 在「供应商」中填写接口地址与 API Key，点「刷新模型」选好模型即可使用。
@@ -106,10 +106,11 @@ npm run tauri build -- --bundles nsis
 | `SkyblueeeLabs/Canvas-Bridge-PS-Releases`（GitHub） | **Public（公开）** | **零源码**，仅放官网静态页（`docs/` → GitHub Pages）、README 与 GitHub Releases（NSIS 安装包、`.sig`、便携版、`latest.json`、`SHA256SUMS.txt`） |
 | `skyblueee_1024/Canvas-Bridge-PS-Releases`（Gitee） | **Public（公开）** | **零源码**，仅放 README、Gitee Releases（NSIS 安装包、`.sig`、`SHA256SUMS.txt`）与 `update` 分支下的 `latest-cn.json` |
 
-客户端内置双源地址（可在「设置 → 软件更新」运行时切换，默认 `auto` 按顺序回退）：
-- 产品官网：`https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/`
-- 国内镜像（优先）：`https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/raw/update/latest-cn.json`
-- GitHub 官方（兜底）：`https://github.com/SkyblueeeLabs/Canvas-Bridge-PS-Releases/releases/latest/download/latest.json`
+客户端与推广双官网 / 双更新源地址（可在「设置 → 软件更新」切换更新源，默认 `auto` 按顺序回退）：
+- 国内镜像站（免代理直连，优先对接 Gitee 下载）：`https://1j8rgqux2ygtj.space.mcode.cn`
+- 官网（GitHub Pages）：`https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/`
+- 国内更新源（优先）：`https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/raw/update/latest-cn.json`
+- GitHub 更新源（兜底）：`https://github.com/SkyblueeeLabs/Canvas-Bridge-PS-Releases/releases/latest/download/latest.json`
 
 ### 2. 标准发版流程（每次发新版按顺序执行）
 
@@ -150,6 +151,7 @@ GitHub Actions 收到 `v*` Tag 后会自动执行：校验 Tag 与 `package.json
 5. **Gitee 镜像不要塞大体积未压缩便携版**：GitHub 海外 Runner 跨境上传 15MB+ 文件到 Gitee 容易触发 5 分钟超时；Gitee 镜像只同步自动更新和国内安装必需的签名 NSIS 安装包（~4.5MB）、`.sig` 与 `SHA256SUMS.txt`（便携版仅放 GitHub）。
 6. **不要随意重跑已经公开的 Release 工作流**：发版脚本会先把对应 Tag 的 GitHub Release 设回草稿；若只是 Gitee 偶发抖动失败（此时 GitHub 仍为草稿），可直接 `gh run rerun <run-id> --failed` 重试；若要修线上小问题请直接发下一个补丁版本（如 `v0.1.2`）。
 7. **修改了 `uxp-bridge/` 插件代码时**：记得升级版本号发版；用户在线更新重启后，顶部会自动弹出「桥接插件版本需要更新」提示，点一键更新并重启 Photoshop 即可生效。
+8. **Gitee 内容合规避坑**：`CHANGELOG.md` 中避免写入代理工具具体品牌名，防止 `raw/update/latest-cn.json` 触发 Gitee 审核拦截；`scripts/sync-gitee-release.mjs` 已内置自动脱敏，如需秒级单独重刷 Gitee 清单可直接手动触发 `.github/workflows/refresh-gitee-manifest.yml`。
 
 详细配置说明另见 [docs/release-and-update.md](docs/release-and-update.md)。
 
