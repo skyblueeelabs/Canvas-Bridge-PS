@@ -1376,21 +1376,123 @@ impl AppStorage {
         Ok(dir)
     }
 
-    /// 备份完整的 P 图原图到 <root>/<日期>/<原图名>/original.png
+/// 把模型 ID 规范化为适合做文件名的清晰标签（支持 RunningHub 中文名、自定义「中文 | 路径」、本地 SD 去后缀）
+fn friendly_model_filename_label(raw_model: &str) -> String {
+    let trimmed = raw_model.trim();
+    if trimmed.is_empty() {
+        return "AI生图".to_string();
+    }
+    if let Some((left, _)) = trimmed.split_once('|') {
+        let l = left.trim();
+        if !l.is_empty() {
+            return sanitize_component(l);
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rh_friendly = match lower.as_str() {
+        "rhart-image-n-pro-official/edit" => Some("全能图片PRO-图生图"),
+        "rhart-image-n-pro-official/text-to-image" => Some("全能图片PRO-文生图"),
+        "rhart-image-n-g31-flash-official/image-to-image" => Some("全能图片2-图生图"),
+        "rhart-image-n-g31-flash-official/text-to-image" => Some("全能图片2-文生图"),
+        "rhart-image-n-g31-flash/image-to-image" => Some("全能图片2通用-图生图"),
+        "rhart-image-n-g31-flash/text-to-image" => Some("全能图片2通用-文生图"),
+        "rhart-image-v1-official/text-to-image" => Some("全能图片1.5-文生图"),
+        "rhart-image/f-2-dev/edit" => Some("Flux2-图生图"),
+        "rhart-image-g-2-official/image-to-image" => Some("全能图片G2-图生图"),
+        "rhart-image-g-2-official/text-to-image" => Some("全能图片G2-文生图"),
+        "qwen-image-edit" => Some("千问图像编辑"),
+        "seedream-v4" => Some("即梦Seedream-V4"),
+        _ => None,
+    };
+    if let Some(zh) = rh_friendly {
+        return zh.to_string();
+    }
+
+    // 本地 SD 模型名去掉 "[hash]" 与 ".safetensors" / ".ckpt" 后缀
+    let mut base = trimmed;
+    if let Some(pos) = base.find(" [") {
+        base = base[..pos].trim();
+    }
+    for ext in [".safetensors", ".ckpt", ".pt"] {
+        if base.to_ascii_lowercase().ends_with(ext) {
+            base = &base[..base.len() - ext.len()];
+            break;
+        }
+    }
+    // 去掉厂商前缀（如 "black-forest-labs/FLUX-1.1-pro" → "FLUX-1.1-pro"）
+    if let Some((_, tail)) = base.rsplit_once('/') {
+        if !tail.trim().is_empty() {
+            base = tail.trim();
+        }
+    }
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '-',
+            c if c.is_control() => '-',
+            c => c,
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches(['.', '-', '_']).trim();
+    if cleaned.is_empty() {
+        "AI生图".to_string()
+    } else if cleaned.chars().count() > 48 {
+        cleaned.chars().take(48).collect()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// 解析文件夹中已有的序号前缀（如 `001_模型名.png` → Some(1)）
+fn parse_numbered_png_seq(file_name: &str) -> Option<u32> {
+    if !file_name.to_ascii_lowercase().ends_with(".png") {
+        return None;
+    }
+    let (prefix, _) = file_name.split_once('_')?;
+    if prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    prefix.parse::<u32>().ok()
+}
+
+fn next_numbered_png_path(dir: &Path, model_label: &str) -> PathBuf {
+    let mut max_seq: u32 = 0;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if let Some(seq) = Self::parse_numbered_png_seq(name) {
+                    if seq > max_seq {
+                        max_seq = seq;
+                    }
+                }
+            }
+        }
+    }
+    let mut seq = max_seq.saturating_add(1).max(1);
+    loop {
+        let candidate = dir.join(format!("{:03}_{}.png", seq, model_label));
+        if !candidate.exists() {
+            return candidate;
+        }
+        seq = seq.saturating_add(1);
+    }
+}
+
+/// 备份完整的 P 图原图到 <root>/<日期>/<原图名>/000_原图.png
     pub fn backup_capture_image(&self, backup_dir: &str, captured: &CapturedImage) -> Result<PathBuf> {
         let date = Local::now().format("%Y-%m-%d").to_string();
         let dir = self.backup_folder(backup_dir, &date, &captured.doc_title)?;
         let bytes = self.read_png(&captured.id)?;
-        let file = dir.join("original.png");
+        let file = dir.join("000_原图.png");
         fs::write(&file, bytes)?;
-        // 清掉旧版本按选区裁图备份的 original_<id>.png
+        // 清掉旧版本按选区裁图备份的 original_<id>.png 与旧英文 original.png
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if name != "original.png" && name.starts_with("original_") && name.ends_with(".png") {
+                if (name == "original.png" || name.starts_with("original_")) && name.ends_with(".png") {
                     let _ = fs::remove_file(&path);
                 }
             }
@@ -1398,7 +1500,7 @@ impl AppStorage {
         Ok(file)
     }
 
-    /// 备份 AI 生成图并写入/更新对应任务的 JSON 记录
+    /// 备份 AI 生成图（按 `001_<模型名>.png` 递增序号命名）并写入/更新对应任务的 JSON 记录
     pub fn backup_generated_image(
         &self,
         backup_dir: &str,
@@ -1409,8 +1511,33 @@ impl AppStorage {
         let source = task.source_name.as_deref().unwrap_or("文生图");
         let date = task_date_folder(&task.created_at);
         let dir = self.backup_folder(backup_dir, &date, source)?;
-        let safe_image = sanitize_image_id(image_id);
-        let file = dir.join(format!("{}.png", safe_image));
+
+        // 若该 image_id 已经归档到当前目标目录中，直接沿用原序号文件，避免重复生成新序号
+        let existing_in_dir = self.lookup_path(image_id).filter(|p| {
+            p.is_file()
+                && p.parent()
+                    .map(|parent| paths_equal(parent, &dir))
+                    .unwrap_or(false)
+        });
+        let file = if let Some(existing) = existing_in_dir {
+            existing
+        } else {
+            let item_model = task
+                .results
+                .iter()
+                .find(|r| r.id == image_id)
+                .map(|r| r.model.trim())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| task.model.trim());
+            let model_label = Self::friendly_model_filename_label(item_model);
+            Self::next_numbered_png_path(&dir, &model_label)
+        };
+        let archived_file_name = file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("{}.png", sanitize_image_id(image_id)));
+
         // 图片本体已经在备份目录的 .cache 中，这里直接移动到 日期/原图名 归档目录，不再复制
         self.relocate_image_to(image_id, &file)?;
 
@@ -1428,11 +1555,18 @@ impl AppStorage {
         if !images.contains(&img_value) {
             images.push(img_value);
         }
-        let files: Vec<String> = images
-            .iter()
-            .filter_map(|v| v.as_str())
-            .map(|id| format!("{}.png", sanitize_component(id)))
-            .collect();
+        let mut files: Vec<String> = doc
+            .get("files")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !files.iter().any(|f| f == &archived_file_name) {
+            files.push(archived_file_name.clone());
+        }
         let prev_placed = doc
             .get("placed")
             .and_then(|v| v.as_bool())
@@ -1452,8 +1586,12 @@ impl AppStorage {
                 .results
                 .iter()
                 .map(|r| {
+                    let fname = self
+                        .lookup_path(&r.id)
+                        .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()));
                     serde_json::json!({
                         "id": r.id,
+                        "file": fname,
                         "model": r.model,
                         "provider": r.provider_name,
                     })
@@ -1468,14 +1606,14 @@ impl AppStorage {
         )?;
 
         if prune_older {
-            let mut keep_files: std::collections::HashSet<String> = task
-                .results
-                .iter()
-                .map(|r| format!("{}.png", sanitize_component(&r.id)))
-                .collect();
-            keep_files.insert(format!("{}.png", safe_image));
-            for id in images.iter().filter_map(|v| v.as_str()) {
-                keep_files.insert(format!("{}.png", sanitize_component(id)));
+            let mut keep_files: std::collections::HashSet<String> = files.into_iter().collect();
+            keep_files.insert(archived_file_name);
+            for r in &task.results {
+                if let Some(p) = self.lookup_path(&r.id) {
+                    if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                        keep_files.insert(name.to_string());
+                    }
+                }
             }
             let current_record = format!("{}.json", sanitize_component(&task.id));
             if let Ok(entries) = fs::read_dir(&dir) {
@@ -1484,13 +1622,14 @@ impl AppStorage {
                     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                         continue;
                     };
-                    if name == current_record {
+                    if name == current_record || name == "000_原图.png" || name == "original.png" {
                         continue;
                     }
+                    let is_generated_png = (name.starts_with("gen_") && name.ends_with(".png"))
+                        || Self::parse_numbered_png_seq(name).map(|s| s >= 1).unwrap_or(false);
                     if name.starts_with("task_") && name.ends_with(".json") {
                         let _ = fs::remove_file(&path);
-                    } else if name.starts_with("gen_")
-                        && name.ends_with(".png")
+                    } else if is_generated_png
                         && !keep_files.contains(name)
                         && fs::remove_file(&path).is_ok()
                     {
@@ -1594,11 +1733,36 @@ mod tests {
             .backup_generated_image(backup.to_str().unwrap(), &task, id, false)
             .unwrap();
         let date = task_date_folder(&task.created_at);
-        assert!(archive.starts_with(backup.join(date).join("sample")));
+        assert!(archive.starts_with(backup.join(&date).join("sample")));
+        assert_eq!(
+            archive.file_name().and_then(|s| s.to_str()),
+            Some("001_test-model.png")
+        );
         assert!(!backup.join(".cache").join(format!("{}.png", id)).exists());
         assert_eq!(storage2.read_png(id).unwrap(), bytes);
         let record = archive.parent().unwrap().join(format!("{}.json", task.id));
         assert!(record.is_file());
+
+        // 同一张图再次调用备份保持幂等，不重复新增序号
+        let archive_again = storage2
+            .backup_generated_image(backup.to_str().unwrap(), &task, id, false)
+            .unwrap();
+        assert_eq!(archive_again, archive);
+
+        // 第二张图自动递增为 002_<模型名>.png（并测试 RunningHub 中文友好名）
+        let id2 = "gen_unit_test_2";
+        storage2.save_png(id2, b"PNGDATA2").unwrap();
+        let mut task2 = sample_task(id2);
+        task2.id = "task_unit_test_2".to_string();
+        task2.model = "rhart-image-n-pro-official/edit".to_string();
+        task2.results[0].model = "rhart-image-n-pro-official/edit".to_string();
+        let archive2 = storage2
+            .backup_generated_image(backup.to_str().unwrap(), &task2, id2, false)
+            .unwrap();
+        assert_eq!(
+            archive2.file_name().and_then(|s| s.to_str()),
+            Some("002_全能图片PRO-图生图.png")
+        );
 
         // 清理历史缓存时，已归档到日期目录的文件保留
         storage2.remove_image(id);
