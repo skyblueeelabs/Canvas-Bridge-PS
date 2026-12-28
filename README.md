@@ -9,7 +9,7 @@
 
 [![国内镜像站](https://img.shields.io/badge/国内镜像站-免代理直连-10b981?style=for-the-badge)](https://1j8rgqux2ygtj.space.mcode.cn)
 [![官网](https://img.shields.io/badge/官网-GitHub%20Pages-6366f1?style=for-the-badge)](https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/)
-[![GitHub Releases](https://img.shields.io/github/v/release/SkyblueeeLabs/Canvas-Bridge-PS-Releases?style=for-the-badge&color=06b6d4&label=Releases)](https://github.com/SkyblueeeLabs/Canvas-Bridge-PS-Releases/releases/latest)
+[![GitHub Releases](https://img.shields.io/github/v/release/skyblueeelabs/Canvas-Bridge-PS-Releases?style=for-the-badge&color=06b6d4&label=Releases)](https://github.com/skyblueeelabs/Canvas-Bridge-PS-Releases/releases/latest)
 [![Gitee 国内镜像](https://img.shields.io/badge/国内下载-Gitee%20Releases-c71d23?style=for-the-badge)](https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases)
 
 > **双官网入口**：国内用户推荐直接访问 **国内镜像站**（[https://1j8rgqux2ygtj.space.mcode.cn](https://1j8rgqux2ygtj.space.mcode.cn)，国内免代理直连，自动拉取 Gitee 最新直链安装包）；海外或开启代理环境可访问 **官网**（[https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/](https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/)）。（MiniMax Space 部署标识：`node_id: 478129896026889`，原地更新保持原域名不变）
@@ -61,7 +61,7 @@
 
 ### 终端用户（当前用户安装）
 
-1. 前往 [国内镜像站（国内免代理直连）](https://1j8rgqux2ygtj.space.mcode.cn)、[官网](https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/)、[Gitee 国内镜像](https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases) 或 [GitHub Releases](https://github.com/SkyblueeeLabs/Canvas-Bridge-PS-Releases/releases/latest) 下载最新 `Canvas-Bridge-PS_<版本>_x64-setup.exe`（当前用户安装，无需管理员权限）；
+1. 前往 [国内镜像站（国内免代理直连）](https://1j8rgqux2ygtj.space.mcode.cn)、[官网](https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/)、[Gitee 国内镜像](https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases) 或 [GitHub Releases](https://github.com/skyblueeelabs/Canvas-Bridge-PS-Releases/releases/latest) 下载最新 `Canvas-Bridge-PS_<版本>_x64-setup.exe`（当前用户安装，无需管理员权限）；
 2. 启动软件，按工作台顶部引导点击「一键安装桥接插件」（自动探测不到时可「手动选择目录」）；
 3. 重启 Photoshop，在菜单 **增效工具 → Canvas Bridge 桥接器** 打开面板；
 4. 在「供应商」中填写接口地址与 API Key，点「刷新模型」选好模型即可使用。
@@ -102,15 +102,15 @@ npm run tauri build -- --bundles nsis
 
 | 仓库 | 可见性 | 用途与内容 |
 | :--- | :---: | :--- |
-| `SkyblueeeLabs/Canvas-Bridge-PS`（GitHub） | **Private（私有）** | 唯一源代码仓，存放全部源码、CI 工作流与 Actions Secrets |
-| `SkyblueeeLabs/Canvas-Bridge-PS-Releases`（GitHub） | **Public（公开）** | **零源码**，仅放官网静态页（`docs/` → GitHub Pages）、README 与 GitHub Releases（NSIS 安装包、`.sig`、便携版、`latest.json`、`SHA256SUMS.txt`） |
+| `skyblueeelabs/Canvas-Bridge-PS`（GitHub） | **Private（私有）** | 唯一源代码仓，存放全部源码、CI 工作流与 Actions Secrets |
+| `skyblueeelabs/Canvas-Bridge-PS-Releases`（GitHub） | **Public（公开）** | **零源码**，仅放官网静态页（`docs/` → GitHub Pages）、README 与 GitHub Releases（NSIS 安装包、`.sig`、便携版、`latest.json`、`SHA256SUMS.txt`） |
 | `skyblueee_1024/Canvas-Bridge-PS-Releases`（Gitee） | **Public（公开）** | **零源码**，仅放 README、Gitee Releases（NSIS 安装包、`.sig`、`SHA256SUMS.txt`）与 `update` 分支下的 `latest-cn.json` |
 
 客户端与推广双官网 / 双更新源地址（可在「设置 → 软件更新」切换更新源，默认 `auto` 按顺序回退）：
 - 国内镜像站（免代理直连，优先对接 Gitee 下载）：`https://1j8rgqux2ygtj.space.mcode.cn`
 - 官网（GitHub Pages）：`https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/`
 - 国内更新源（优先）：`https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/raw/update/latest-cn.json`
-- GitHub 更新源（兜底）：`https://github.com/SkyblueeeLabs/Canvas-Bridge-PS-Releases/releases/latest/download/latest.json`
+- GitHub 更新源（兜底）：`https://github.com/skyblueeelabs/Canvas-Bridge-PS-Releases/releases/latest/download/latest.json`
 
 ### 2. 标准发版流程（每次发新版按顺序执行）
 
@@ -133,7 +133,7 @@ git push origin main --tags
 
 GitHub Actions 收到 `v*` Tag 后会自动执行：校验 Tag 与 `package.json` 版本一致 → 提取 `CHANGELOG.md` → 运行 Rust 单测 → 编译并签名 NSIS 安装包 → 生成同签名的 `latest.json` 与 `latest-cn.json` → 上传草稿到 GitHub 公开 Releases 仓 → 同步附件与 `update/latest-cn.json` 到 Gitee 公开 Releases 仓 → **Gitee 同步成功后**自动把 GitHub Release 转为正式公开。
 
-### 3. Secrets 配置清单（仅配置在私有源码仓 `SkyblueeeLabs/Canvas-Bridge-PS`）
+### 3. Secrets 配置清单（仅配置在私有源码仓 `skyblueeelabs/Canvas-Bridge-PS`）
 
 | Secret 名称 | 来源与权限要求 | 安全红线 |
 | :--- | :--- | :--- |

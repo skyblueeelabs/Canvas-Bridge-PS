@@ -2,7 +2,7 @@
 //!
 //! 源码仓可保持 Private；发版产物仅发布到独立的 Public Releases-only 仓库：
 //! - Gitee 国内镜像：`https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/raw/update/latest-cn.json`
-//! - GitHub 官方源：`https://github.com/SkyblueeeLabs/Canvas-Bridge-PS-Releases/releases/latest/download/latest.json`
+//! - GitHub 官方源：`https://github.com/skyblueeelabs/Canvas-Bridge-PS-Releases/releases/latest/download/latest.json`
 
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use url::Url;
 pub const GITEE_MANIFEST_URL: &str =
     "https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/raw/update/latest-cn.json";
 pub const GITHUB_MANIFEST_URL: &str =
-    "https://github.com/SkyblueeeLabs/Canvas-Bridge-PS-Releases/releases/latest/download/latest.json";
+    "https://github.com/skyblueeelabs/Canvas-Bridge-PS-Releases/releases/latest/download/latest.json";
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 

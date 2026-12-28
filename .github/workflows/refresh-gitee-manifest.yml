@@ -30,7 +30,7 @@ jobs:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           GITEE_OWNER: ${{ vars.GITEE_OWNER || 'skyblueee_1024' }}
           GITEE_REPO: ${{ vars.GITEE_REPO || 'Canvas-Bridge-PS-Releases' }}
-          RELEASE_REPO: ${{ vars.RELEASE_REPO || 'SkyblueeeLabs/Canvas-Bridge-PS-Releases' }}
+          RELEASE_REPO: ${{ vars.RELEASE_REPO || 'skyblueeelabs/Canvas-Bridge-PS-Releases' }}
           TAG: ${{ github.event.inputs.tag }}
         run: |
           set -euo pipefail
