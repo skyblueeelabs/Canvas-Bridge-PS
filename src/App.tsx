@@ -11,6 +11,14 @@ import { ProviderSelect, ProviderIcon, capabilityText, hostOf, profileShortName 
 import { LogPanel } from "./components/LogPanel";
 import { OutputWorkbench } from "./components/OutputWorkbench";
 import { UpdateModal } from "./components/UpdateModal";
+import {
+  loadCachedBalances,
+  logsStore,
+  protocolFullUrlFrom,
+  recordModelDuration,
+  saveCachedBalance,
+  useLogCount
+} from "./stores/runtimeStores";
 import type {
   AppDataInfo,
   AppSettings,
@@ -135,6 +143,11 @@ function pickDefaultImageModel(p?: ProviderProfile | null): string {
   );
 }
 
+const LogTabLabel: React.FC = React.memo(() => {
+  const count = useLogCount();
+  return <>日志{count > 0 ? ` (${count})` : ""}</>;
+});
+
 export const App: React.FC = () => {
   const [tab, setTab] = useState<TabId>("workspace");
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -194,11 +207,16 @@ export const App: React.FC = () => {
   // UI feedback states
   const [busyCapture, setBusyCapture] = useState(false);
   const [busyModelIds, setBusyModelIds] = useState<string[]>([]);
-  const [balances, setBalances] = useState<Record<string, ProviderBalance>>({});
+  const [balances, setBalances] = useState<Record<string, ProviderBalance>>(() =>
+    loadCachedBalances()
+  );
   const [balanceErrors, setBalanceErrors] = useState<Record<string, string>>({});
   const [busyBalanceIds, setBusyBalanceIds] = useState<string[]>([]);
   const [polishing, setPolishing] = useState(false);
-  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [lastPlacedLayer, setLastPlacedLayer] = useState<{
+    docId: number | null;
+    layerId: number;
+  } | null>(null);
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     try {
       return localStorage.getItem("cb_theme") === "light" ? "light" : "dark";
@@ -234,6 +252,7 @@ export const App: React.FC = () => {
   const [capturePreviews, setCapturePreviews] = useState<Record<string, string>>({});
   const [fullImagePreviews, setFullImagePreviews] = useState<Record<string, string>>({});
   const [backupDirDraft, setBackupDirDraft] = useState("");
+  const [cleaningBackup, setCleaningBackup] = useState(false);
   const [proxyStatus, setProxyStatus] = useState<ProxyStatus | null>(null);
   const [proxyUrlDraft, setProxyUrlDraft] = useState("");
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
@@ -261,17 +280,10 @@ export const App: React.FC = () => {
   const queriedBalanceKeyRef = useRef<Record<string, string>>({});
   const fetchedSdResKeyRef = useRef<string>("");
   const taskStatusRef = useRef<Record<string, string>>({});
+  const lastAutoCapSigRef = useRef<string>("");
 
   const pushLog = (level: LogLevel, text: string, detail?: string) => {
-    const now = new Date();
-    const entry: LogEntry = {
-      id: `${now.getTime()}_${Math.random().toString(36).slice(2, 7)}`,
-      time: now.toLocaleTimeString("zh-CN", { hour12: false }),
-      level,
-      text,
-      detail: detail || undefined
-    };
-    setLogs((prev) => [entry, ...prev].slice(0, 600));
+    logsStore.push(level, text, detail);
   };
 
   const showToast = (
@@ -347,8 +359,7 @@ export const App: React.FC = () => {
     let unlistenLog: (() => void) | null = null;
 
     listen<LogEntry>("app:log", (ev) => {
-      const entry = ev.payload;
-      setLogs((prev) => [entry, ...prev].slice(0, 600));
+      logsStore.pushEntry(ev.payload);
     }).then((fn) => {
       unlistenLog = fn;
     });
@@ -384,7 +395,16 @@ export const App: React.FC = () => {
       if (updated.status === "cancelled") {
         pushLog("warn", `已取消 · ${updated.model}`);
       }
+      if (updated.placed && typeof updated.placedLayerId === "number") {
+        setLastPlacedLayer({
+          docId: updated.captureDocId ?? null,
+          layerId: updated.placedLayerId
+        });
+      }
       if (updated.status === "succeeded" && prevStatus !== "succeeded") {
+        if (typeof updated.durationMs === "number" && updated.durationMs > 0) {
+          recordModelDuration(updated.model, updated.durationMs);
+        }
         const cur = activeProfileRef.current;
         if (cur && cur.protocol !== "sd-web-ui" && maySupportBalance(cur) && cur.apiKey.trim()) {
           handleQueryBalance(cur, true);
@@ -489,6 +509,8 @@ export const App: React.FC = () => {
 
   const ensureFullImage = (img: GeneratedImage | null) => {
     if (!img) return;
+    // 零拷贝 cbimg 协议直接去除 ?w=360 即得原尺寸 URL，无需 IPC 往返
+    if (protocolFullUrlFrom(img.previewDataUrl)) return;
     const isThumb = img.previewDataUrl.startsWith("data:image/jpeg");
     if (!isThumb || fullImagePreviews[img.id] || fullImageInFlightRef.current.has(img.id)) {
       return;
@@ -636,6 +658,9 @@ export const App: React.FC = () => {
     try {
       const res = await api.queryProviderBalance(prof);
       setBalances((prev) => ({ ...prev, [prof.id]: res }));
+      if (res.supported) {
+        saveCachedBalance(prof.id, res);
+      }
       if (!silent) {
         if (res.supported) {
           showToast(
@@ -1724,25 +1749,110 @@ export const App: React.FC = () => {
     task: GenerationTask,
     img: GeneratedImage,
     overrideFit?: string,
-    preserveAspect = false
+    preserveAspect = false,
+    replaceLastLayer = false
   ) => {
     const targetFit = overrideFit || task.fitMode || fitMode;
+    const targetReplaceId = replaceLastLayer
+      ? task.placedLayerId ??
+        (lastPlacedLayer &&
+        (lastPlacedLayer.docId == null ||
+          task.captureDocId == null ||
+          lastPlacedLayer.docId === task.captureDocId)
+          ? lastPlacedLayer.layerId
+          : null)
+      : null;
     try {
-      await api.placeImageToPs({
+      const res = await api.placeImageToPs({
         imageId: img.id,
         layerName: `AI · ${img.model || task.model}`,
         fitMode: targetFit,
         bounds: task.captureBounds ?? null,
         taskId: task.id,
         expectedDocId: task.captureDocId ?? null,
-        preserveAspect
+        preserveAspect,
+        replaceLayerId: targetReplaceId
       });
-      setTasks((prev) => prev.map((t) => (t.id === task.id ? { ...t, placed: true } : t)));
-      showToast("已回贴到 Photoshop 新图层", "ok", undefined, false);
+      const newLayerId = typeof res?.layerId === "number" ? res.layerId : null;
+      if (newLayerId != null) {
+        setLastPlacedLayer({
+          docId: task.captureDocId ?? null,
+          layerId: newLayerId
+        });
+      }
+      setTasks((prev) =>
+        prev.map((t) =>
+          t.id === task.id
+            ? { ...t, placed: true, placedLayerId: newLayerId ?? t.placedLayerId }
+            : t
+        )
+      );
+      showToast(
+        targetReplaceId != null ? "已替换上次图层并精准回贴 PS" : "已回贴到 Photoshop 新图层",
+        "ok",
+        undefined,
+        false
+      );
     } catch (e) {
       showToast(String(e), "err", undefined, false);
     }
   };
+
+  // Phase 4: 可选「选区变化后自动静默预捕获」（依托 UXP 实时事件推送，停顿 400ms 后零点击捕获）
+  useEffect(() => {
+    if (
+      !settings?.autoCaptureOnSelection ||
+      !bridge.connected ||
+      !bridge.doc.hasDocument ||
+      !bridge.doc.hasSelection ||
+      !bridge.doc.selectionBounds ||
+      busyCapture
+    ) {
+      return;
+    }
+    const b = bridge.doc.selectionBounds;
+    const sig = `${bridge.doc.documentId ?? ""}|${b.left},${b.top},${b.right},${b.bottom}`;
+    if (sig === lastAutoCapSigRef.current) return;
+    const timer = window.setTimeout(async () => {
+      lastAutoCapSigRef.current = sig;
+      try {
+        const res = await api.captureFromPs("selection", settings.captureMaxEdge);
+        setCapture(res);
+        setFitMode("selection");
+      } catch {
+        // 静默预捕获失败不打扰用户
+      }
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [
+    settings?.autoCaptureOnSelection,
+    settings?.captureMaxEdge,
+    bridge.connected,
+    bridge.doc.hasDocument,
+    bridge.doc.hasSelection,
+    bridge.doc.documentId,
+    bridge.doc.selectionBounds?.left,
+    bridge.doc.selectionBounds?.top,
+    bridge.doc.selectionBounds?.right,
+    bridge.doc.selectionBounds?.bottom
+  ]);
+
+  // Phase 4: 工作台快捷回贴（Alt+1..4 一键回贴当前任务第 1~4 张生成图）
+  useEffect(() => {
+    if (tab !== "workspace") return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      const num = Number(ev.key);
+      if (num < 1 || num > 4) return;
+      const activeTask = tasks.find((t) => t.id === selectedOutputTaskId) || tasks[0];
+      const targetImg = activeTask?.results?.[num - 1];
+      if (!activeTask || !targetImg) return;
+      ev.preventDefault();
+      handlePlace(activeTask, targetImg);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [tab, tasks, selectedOutputTaskId, fitMode, lastPlacedLayer]);
 
   const handleDeleteTask = async (task: GenerationTask) => {
     try {
@@ -2046,7 +2156,7 @@ export const App: React.FC = () => {
           className={`tab ${tab === "logs" ? "active" : ""}`}
           onClick={() => setTab("logs")}
         >
-          日志{logs.length > 0 ? ` (${logs.length})` : ""}
+          <LogTabLabel />
         </button>
       </nav>
 
@@ -3155,6 +3265,7 @@ export const App: React.FC = () => {
                 favoriteGroups={favoriteGroups}
                 onToggleFavorite={handleToggleFavorite}
                 onChangeFavoriteGroup={handleChangeFavoriteGroup}
+                hasLastPlacedLayer={!!lastPlacedLayer}
               />
             ) : (
               workspaceTasks.length > 0 && (
@@ -3796,7 +3907,7 @@ export const App: React.FC = () => {
 
         {tab === "logs" && (
           <div className="panel-constrain">
-            <LogPanel logs={logs} onClear={() => setLogs([])} onOpenLogsDir={handleOpenLogsDir} />
+            <LogPanel onClear={() => logsStore.clear()} onOpenLogsDir={handleOpenLogsDir} />
           </div>
         )}
 
@@ -4448,6 +4559,28 @@ export const App: React.FC = () => {
                       <span>MB</span>
                     </div>
                   </div>
+
+                  <div className="setting-row">
+                    <div className="setting-row-info">
+                      <span className="setting-row-title">选区变化后自动预捕获</span>
+                      <span className="setting-row-desc">
+                        默认关闭；开启后在 Photoshop 框选并停顿 0.4 秒即自动静默捕获，无需手动点捕获
+                      </span>
+                    </div>
+                    <label className="switch">
+                      <input
+                        type="checkbox"
+                        checked={!!settings.autoCaptureOnSelection}
+                        onChange={(e) =>
+                          persistSettings(
+                            { ...settings, autoCaptureOnSelection: e.target.checked },
+                            true
+                          )
+                        }
+                      />
+                      <span className="switch-slider" />
+                    </label>
+                  </div>
                 </div>
               </section>
 
@@ -4573,7 +4706,7 @@ export const App: React.FC = () => {
                     <div className="setting-row">
                       <div className="setting-row-info">
                         <span className="setting-row-title">备份完整画布原图</span>
-                        <span className="setting-row-desc">保存整张原始画布（000_原图.png），生成图按 001_模型名.png 序号归档</span>
+                        <span className="setting-row-desc">保存整张原始画布（000_原图.png），生成图按 001_模型名_2K.png 序号归档</span>
                       </div>
                       <label className="switch">
                         <input
@@ -4603,6 +4736,30 @@ export const App: React.FC = () => {
                         <span className="switch-track" />
                       </label>
                     </div>
+
+                    {settings.saveAiImages && (
+                      <div className="setting-row">
+                        <div className="setting-row-info">
+                          <span className="setting-row-title">保存选区裁剪输入图</span>
+                          <span className="setting-row-desc">
+                            默认关闭；开启后会在每张生成图旁同序号留存对应裁剪图（如 001_模型_2K_选区.png）
+                          </span>
+                        </div>
+                        <label className="switch">
+                          <input
+                            type="checkbox"
+                            checked={!!settings.saveSelectionCrop}
+                            onChange={(e) =>
+                              persistSettings(
+                                { ...settings, saveSelectionCrop: e.target.checked },
+                                true
+                              )
+                            }
+                          />
+                          <span className="switch-track" />
+                        </label>
+                      </div>
+                    )}
                   </div>
 
                   {settings.saveAiImages && (
@@ -4645,6 +4802,120 @@ export const App: React.FC = () => {
                         >
                           仅已回贴 PS
                         </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="settings-divider" />
+
+                  <div className="settings-list">
+                    <div className="setting-row">
+                      <div className="setting-row-info">
+                        <span className="setting-row-title">自动清理过期备份数据</span>
+                        <span className="setting-row-desc">
+                          每次启动自动删除超过保留天数的日期文件夹（已收藏任务目录自动跳过保护）
+                        </span>
+                      </div>
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={settings.autoCleanupEnabled !== false}
+                          onChange={(e) =>
+                            persistSettings(
+                              { ...settings, autoCleanupEnabled: e.target.checked },
+                              true
+                            )
+                          }
+                        />
+                        <span className="switch-track" />
+                      </label>
+                    </div>
+                  </div>
+
+                  {settings.autoCleanupEnabled !== false && (
+                    <div className="field">
+                      <div className="row between gap-6">
+                        <span>备份保留天数</span>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          disabled={cleaningBackup}
+                          title="按当前保留天数立即扫描并清理已过期的日期备份目录"
+                          onClick={async () => {
+                            setCleaningBackup(true);
+                            try {
+                              const days = settings.autoCleanupDays ?? 30;
+                              const res = await api.cleanupExpiredBackups(days);
+                              if (res.removedFolders === 0 && res.removedFiles === 0) {
+                                showToast(
+                                  `暂无超过 ${days} 天的过期备份目录`,
+                                  "info",
+                                  undefined,
+                                  false
+                                );
+                              } else {
+                                const mb = (res.freedBytes / (1024 * 1024)).toFixed(2);
+                                showToast(
+                                  `已清理 ${res.removedFolders} 个目录 / ${res.removedFiles} 个文件（释放 ${mb} MB${res.skippedFavoriteFolders > 0 ? `，保护收藏 ${res.skippedFavoriteFolders} 项` : ""}）`,
+                                  "ok",
+                                  undefined,
+                                  false
+                                );
+                              }
+                            } catch (e) {
+                              showToast(`清理失败: ${String(e)}`, "err");
+                            } finally {
+                              setCleaningBackup(false);
+                            }
+                          }}
+                        >
+                          {cleaningBackup ? "清理中…" : "立即清理过期数据"}
+                        </button>
+                      </div>
+                      <div className="settings-inline-control">
+                        <div className="segmented compact flex-1">
+                          {[7, 15, 30, 90].map((d) => (
+                            <button
+                              key={d}
+                              type="button"
+                              className={`seg-btn ${(settings.autoCleanupDays ?? 30) === d ? "active" : ""}`}
+                              onClick={() =>
+                                persistSettings({ ...settings, autoCleanupDays: d }, true)
+                              }
+                            >
+                              {d}天
+                            </button>
+                          ))}
+                        </div>
+                        <div className="settings-num-unit">
+                          <input
+                            className="input input-sm"
+                            type="number"
+                            min={1}
+                            max={3650}
+                            value={settings.autoCleanupDays ?? 30}
+                            onChange={(e) => {
+                              const v = Number(e.target.value);
+                              setSettings((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      autoCleanupDays: Number.isFinite(v) ? Math.round(v) : 30
+                                    }
+                                  : prev
+                              );
+                            }}
+                            onBlur={(e) => {
+                              const raw = Number(e.target.value);
+                              const clamped =
+                                Number.isFinite(raw) && raw > 0
+                                  ? Math.max(1, Math.min(3650, Math.round(raw)))
+                                  : 30;
+                              persistSettings({ ...settings, autoCleanupDays: clamped }, true);
+                            }}
+                          />
+                          <span>天</span>
+                        </div>
                       </div>
                     </div>
                   )}
@@ -4940,10 +5211,10 @@ export const App: React.FC = () => {
                       <button
                         type="button"
                         className="btn btn-xs"
-                        title={`打开 GitHub Pages 国际站：${SITE_URL_GLOBAL}`}
+                        title={`打开官网：${SITE_URL_GLOBAL}`}
                         onClick={() => handleOpenWebsite(SITE_URL_GLOBAL)}
                       >
-                        国际官网 ↗
+                        官网 ↗
                       </button>
                     </div>
                   </div>
@@ -4986,19 +5257,19 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="statusbar-link"
-            title={`打开国内镜像官网：${SITE_URL_CN}`}
+            title={`打开国内镜像站：${SITE_URL_CN}`}
             onClick={() => handleOpenWebsite(SITE_URL_CN)}
           >
-            🌐 官网
+            🌐 国内镜像站
           </button>
           <span className="statusbar-sep">·</span>
           <button
             type="button"
             className="statusbar-link"
-            title={`打开 GitHub Pages 国际官网：${SITE_URL_GLOBAL}`}
+            title={`打开官网：${SITE_URL_GLOBAL}`}
             onClick={() => handleOpenWebsite(SITE_URL_GLOBAL)}
           >
-            国际站 ↗
+            官网 ↗
           </button>
         </div>
       </footer>

@@ -1,5 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { CapturedImage, GeneratedImage, GenerationTask } from "../types";
+import {
+  estimateModelDurationMs,
+  protocolFullUrlFrom
+} from "../stores/runtimeStores";
 
 interface OutputWorkbenchProps {
   tasks: GenerationTask[];
@@ -17,7 +21,8 @@ interface OutputWorkbenchProps {
     task: GenerationTask,
     img: GeneratedImage,
     overrideFit?: string,
-    preserveAspect?: boolean
+    preserveAspect?: boolean,
+    replaceLastLayer?: boolean
   ) => void;
   onRetry: (task: GenerationTask) => void;
   onCancel: (taskId: string) => void;
@@ -28,6 +33,7 @@ interface OutputWorkbenchProps {
   favoriteGroups: string[];
   onToggleFavorite: (task: GenerationTask) => void;
   onChangeFavoriteGroup: (task: GenerationTask, group: string) => void;
+  hasLastPlacedLayer?: boolean;
 }
 
 function formatRunTime(iso: string): string {
@@ -40,7 +46,7 @@ function formatRunTime(iso: string): string {
   });
 }
 
-export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
+export const OutputWorkbench: React.FC<OutputWorkbenchProps> = React.memo(({
   tasks,
   selectedTaskId,
   onSelectTask,
@@ -61,7 +67,8 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
   onGoHistory,
   favoriteGroups,
   onToggleFavorite,
-  onChangeFavoriteGroup
+  onChangeFavoriteGroup,
+  hasLastPlacedLayer = false
 }) => {
   const activeTask =
     tasks.find((t) => t.id === selectedTaskId) || tasks[0] || null;
@@ -69,10 +76,42 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
   const [viewMode, setViewMode] = useState<"grid" | "focus">("focus");
   const [focusedImageId, setFocusedImageId] = useState<string | null>(null);
   const [inlineCompare, setInlineCompare] = useState(false);
-  const [split, setSplit] = useState(50);
+  const [blinkOriginal, setBlinkOriginal] = useState(false);
   const [preserveAspect, setPreserveAspect] = useState(false);
+  const [replaceLastLayer, setReplaceLastLayer] = useState(false);
+  const [elapsedMs, setElapsedMs] = useState(0);
+
   const heroStageRef = useRef<HTMLDivElement>(null);
+  const splitRef = useRef(50);
+  const rafRef = useRef<number | null>(null);
   const draggingSplitRef = useRef(false);
+
+  const flushSplitVar = () => {
+    rafRef.current = null;
+    if (heroStageRef.current) {
+      heroStageRef.current.style.setProperty("--cb-split", `${splitRef.current}%`);
+    }
+  };
+
+  const scheduleSplitFlush = () => {
+    if (rafRef.current === null) {
+      rafRef.current = window.requestAnimationFrame(flushSplitVar);
+    }
+  };
+
+  // 运行中任务实时阶段计时与 ETA 进度条（仅在当前任务 running 时每秒微更新本组件）
+  useEffect(() => {
+    if (!activeTask || activeTask.status !== "running") {
+      setElapsedMs(0);
+      return;
+    }
+    const createdTs = Date.parse(activeTask.createdAt);
+    const startTs = Number.isFinite(createdTs) ? createdTs : Date.now();
+    const tick = () => setElapsedMs(Math.max(0, Date.now() - startTs));
+    tick();
+    const timer = window.setInterval(tick, 250);
+    return () => window.clearInterval(timer);
+  }, [activeTask?.id, activeTask?.status, activeTask?.createdAt]);
 
   // 切换任务时自动决定默认视图：多张默认画廊网格，单张默认聚焦大图
   useEffect(() => {
@@ -82,9 +121,10 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
       return;
     }
     onEnsureOriginal(activeTask);
-    if (activeTask.results.length > 1) {
+    const expectedTotal = Math.max(activeTask.results.length, activeTask.count || 1);
+    if (activeTask.results.length > 1 || (activeTask.status === "running" && expectedTotal > 1 && activeTask.results.length > 0)) {
       setViewMode("grid");
-      setFocusedImageId(activeTask.results[0].id);
+      setFocusedImageId((prev) => prev || activeTask.results[0]?.id || null);
     } else if (activeTask.results.length === 1) {
       setViewMode("focus");
       setFocusedImageId(activeTask.results[0].id);
@@ -92,41 +132,96 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
       setFocusedImageId(null);
     }
     setInlineCompare(false);
-    setSplit(50);
+    setBlinkOriginal(false);
+    splitRef.current = 50;
+    scheduleSplitFlush();
   }, [activeTask?.id, activeTask?.results.length]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+      }
+    };
+  }, []);
 
   const focusedImage: GeneratedImage | null =
     activeTask?.results.find((r) => r.id === focusedImageId) ||
     activeTask?.results[0] ||
     null;
 
-  // 聚焦大图时自动加载原尺寸 PNG
+  // 聚焦大图时仅对旧 Base64 缩略图才按需 IPC 拉取原图；cbimg 协议直接 0ms 切换 URL
   useEffect(() => {
     if (viewMode === "focus" && focusedImage) {
-      onEnsureFullImage(focusedImage);
+      if (!protocolFullUrlFrom(focusedImage.previewDataUrl)) {
+        onEnsureFullImage(focusedImage);
+      }
     }
   }, [viewMode, focusedImage?.id]);
 
-  // 网格展示时也按需加载当前任务的高清图，避免大屏糊图
   useEffect(() => {
     if (viewMode === "grid" && activeTask && activeTask.results.length > 0) {
       for (const img of activeTask.results) {
-        onEnsureFullImage(img);
+        if (!protocolFullUrlFrom(img.previewDataUrl)) {
+          onEnsureFullImage(img);
+        }
       }
     }
   }, [viewMode, activeTask?.id, activeTask?.results.length]);
 
   const originalUrl = originalUrlForTask(activeTask);
+
+  // 聚焦舞台按住空格眨眼对比原图（焦点不在输入框时生效）
+  useEffect(() => {
+    if (viewMode !== "focus" || !focusedImage || !originalUrl) return;
+    const isTypingTarget = (el: EventTarget | null) => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.code === "Space" && !ev.repeat && !isTypingTarget(ev.target)) {
+        ev.preventDefault();
+        setBlinkOriginal(true);
+      }
+    };
+    const onKeyUp = (ev: KeyboardEvent) => {
+      if (ev.code === "Space") setBlinkOriginal(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [viewMode, focusedImage?.id, originalUrl]);
+
   const recentStrip = tasks.slice(0, 14);
 
-  const imageSrc = (img: GeneratedImage) => fullImagePreviews[img.id] || img.previewDataUrl;
+  const imageSrc = (img: GeneratedImage) =>
+    fullImagePreviews[img.id] ||
+    protocolFullUrlFrom(img.previewDataUrl) ||
+    img.previewDataUrl;
 
   const updateSplit = (clientX: number) => {
     const rect = heroStageRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return;
     const pct = ((clientX - rect.left) / rect.width) * 100;
-    setSplit(Math.max(0, Math.min(100, Math.round(pct))));
+    splitRef.current = Math.max(0, Math.min(100, pct));
+    scheduleSplitFlush();
   };
+
+  const expectedSlots = activeTask ? Math.max(activeTask.results.length, activeTask.count || 1) : 1;
+  const pendingSkeletonCount =
+    activeTask && activeTask.status === "running"
+      ? Math.max(0, expectedSlots - activeTask.results.length)
+      : 0;
+  const estMs = activeTask ? estimateModelDurationMs(activeTask.model) : 20_000;
+  const progressPct =
+    activeTask && activeTask.status === "running"
+      ? Math.min(96, Math.round((elapsedMs / Math.max(3000, estMs)) * 92 + 4))
+      : 0;
+  const canReplaceLayer = Boolean(hasLastPlacedLayer || activeTask?.placedLayerId);
 
   return (
     <section className="wb-output">
@@ -271,16 +366,16 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
                   {capture.height}（{capture.docTitle}）
                 </div>
                 <div className="wb-empty-capture-frame">
-                  <img src={capture.previewDataUrl} alt="Captured canvas" />
+                  <img src={capture.previewDataUrl} alt="Captured canvas" decoding="async" />
                 </div>
-                <span className="muted-xs">在左侧输入提示词并点击「开始生成」，结果将在此高清呈现</span>
+                <span className="muted-xs">在左侧输入提示词并按 Ctrl+Enter 或点击「开始生成」</span>
               </div>
             ) : (
               <div className="wb-empty-placeholder">
                 <div className="wb-empty-glyph">✦</div>
                 <strong>左侧输入，右侧实时出图</strong>
                 <span className="muted-xs">
-                  捕获 Photoshop 选区或直接输入提示词开始生成，支持原图对比、滚轮缩放与一键回贴图层
+                  捕获 Photoshop 选区或直接输入提示词开始生成，支持按住空格眨眼对比、Alt+1~4 一键回贴
                 </span>
               </div>
             )}
@@ -288,11 +383,17 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
         ) : activeTask.status === "running" && activeTask.results.length === 0 ? (
           <div className="wb-running-stage">
             <div className="wb-spinner" />
-            <strong>正在调用模型生成…</strong>
-            <span className="muted-xs">{activeTask.model}</span>
+            <strong>{activeTask.statusText || "正在调用模型生成…"}</strong>
+            <span className="muted-xs">
+              {activeTask.model} · 已用 {(elapsedMs / 1000).toFixed(1)}s（预计 ~
+              {Math.round(estMs / 1000)}s）
+            </span>
+            <div className="wb-eta-track" role="progressbar" aria-valuenow={progressPct}>
+              <div className="wb-eta-fill" style={{ width: `${progressPct}%` }} />
+            </div>
             {originalUrl && (
               <div className="wb-running-ref">
-                <img src={originalUrl} alt="Source capture" />
+                <img src={originalUrl} alt="Source capture" decoding="async" />
                 <span>参考原图</span>
               </div>
             )}
@@ -313,12 +414,12 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
               </button>
             </div>
           </div>
-        ) : viewMode === "grid" && activeTask.results.length > 1 ? (
-          /* 多图宽屏画廊网格 */
+        ) : (viewMode === "grid" && (activeTask.results.length > 1 || pendingSkeletonCount > 0)) ? (
+          /* 多图宽屏画廊网格（支持流式逐张出图 + 骨架占位） */
           <div className="wb-gallery-wrap">
             {originalUrl && (
               <div className="wb-gallery-source-bar">
-                <img src={originalUrl} alt="Original" />
+                <img src={originalUrl} alt="Original" loading="lazy" decoding="async" />
                 <div className="stack gap-4">
                   <strong>捕获原图参考</strong>
                   <span className="muted-xs">
@@ -326,12 +427,13 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
                     {activeTask.captureBounds
                       ? ` · 选区 ${activeTask.captureBounds.width}×${activeTask.captureBounds.height}`
                       : ""}
+                    {" · 快捷键 Alt+1~4 回贴对应结果"}
                   </span>
                 </div>
               </div>
             )}
             <div
-              className={`wb-gallery-grid ${activeTask.results.length === 2 ? "cols-2" : "cols-auto"}`}
+              className={`wb-gallery-grid ${expectedSlots === 2 ? "cols-2" : "cols-auto"}`}
             >
               {activeTask.results.map((img, idx) => (
                 <div key={img.id} className="wb-gallery-card">
@@ -343,7 +445,7 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
                     }}
                     title="点击在大图舞台聚焦查看"
                   >
-                    <img src={imageSrc(img)} alt={`result-${idx + 1}`} />
+                    <img src={imageSrc(img)} alt={`result-${idx + 1}`} loading="lazy" decoding="async" />
                     <span className="overview-index">#{idx + 1}</span>
                     <button
                       type="button"
@@ -382,11 +484,28 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
                       <button
                         type="button"
                         className="btn btn-xs btn-primary"
-                        onClick={() => onPlace(activeTask, img, undefined, preserveAspect)}
+                        onClick={() =>
+                          onPlace(activeTask, img, undefined, preserveAspect, replaceLastLayer)
+                        }
                       >
                         {activeTask.placed ? "再次回贴" : "回贴 PS"}
                       </button>
                     </div>
+                  </div>
+                </div>
+              ))}
+              {Array.from({ length: pendingSkeletonCount }).map((_, idx) => (
+                <div key={`pending-${idx}`} className="wb-gallery-card wb-gallery-skeleton">
+                  <div className="wb-gallery-frame wb-skeleton-frame">
+                    <div className="wb-spinner" />
+                    <span className="muted-xs">
+                      生成中… {(elapsedMs / 1000).toFixed(0)}s
+                    </span>
+                  </div>
+                  <div className="wb-gallery-foot">
+                    <span className="muted-xs">
+                      #{activeTask.results.length + idx + 1} 等待返回
+                    </span>
                   </div>
                 </div>
               ))}
@@ -422,7 +541,8 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
                 }}
                 onDoubleClick={() => {
                   if (inlineCompare && originalUrl) {
-                    setSplit(50);
+                    splitRef.current = 50;
+                    scheduleSplitFlush();
                   } else {
                     onCompare(activeTask, focusedImage);
                   }
@@ -432,29 +552,38 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
                   src={imageSrc(focusedImage)}
                   alt="Generated output"
                   className="wb-hero-img"
+                  decoding="async"
                   draggable={false}
                 />
-                {inlineCompare && originalUrl && (
+                {originalUrl && (inlineCompare || blinkOriginal) && (
                   <>
                     <div
                       className="compare-overlay"
-                      style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }}
+                      style={{
+                        clipPath: blinkOriginal
+                          ? "inset(0 0% 0 0)"
+                          : "inset(0 calc(100% - var(--cb-split, 50%)) 0 0)"
+                      }}
                     >
                       <img
                         src={originalUrl}
                         alt="Original"
                         className="wb-hero-img"
+                        decoding="async"
                         draggable={false}
                       />
                     </div>
-                    <div className="compare-divider" style={{ left: `${split}%` }}>
-                      <span className="compare-handle" />
-                    </div>
+                    {!blinkOriginal && (
+                      <div className="compare-divider" style={{ left: "var(--cb-split, 50%)" }}>
+                        <span className="compare-handle" />
+                      </div>
+                    )}
                   </>
                 )}
                 <span className="wb-hero-badge">
-                  {focusedImage.model || activeTask.model} · {focusedImage.width}×
-                  {focusedImage.height}
+                  {blinkOriginal
+                    ? "正在查看原图（松开空格恢复）"
+                    : `${focusedImage.model || activeTask.model} · ${focusedImage.width}×${focusedImage.height}`}
                 </span>
                 <button
                   type="button"
@@ -484,6 +613,7 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
                     <button
                       type="button"
                       className={`btn btn-xs ${inlineCompare ? "btn-tint" : ""}`}
+                      title="也可在非输入状态下长按空格键眨眼对比原图"
                       onClick={() => setInlineCompare((v) => !v)}
                     >
                       {inlineCompare ? "退出原图对比" : "原图分割对比"}
@@ -506,14 +636,33 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
                       <span>等比回贴</span>
                     </label>
                   )}
+                  {canReplaceLayer && (
+                    <label
+                      className="check-label"
+                      title="开启后回贴新图时会自动删除上一次回贴的 AI 图层，反复抽卡不堆积废图层"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={replaceLastLayer}
+                        onChange={(e) => setReplaceLastLayer(e.target.checked)}
+                      />
+                      <span>替换上次图层</span>
+                    </label>
+                  )}
                 </div>
 
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
-                  onClick={() => onPlace(activeTask, focusedImage, fitMode, preserveAspect)}
+                  onClick={() =>
+                    onPlace(activeTask, focusedImage, fitMode, preserveAspect, replaceLastLayer)
+                  }
                 >
-                  {activeTask.placed ? "再次回贴 PS" : "回贴到 Photoshop"}
+                  {replaceLastLayer && canReplaceLayer
+                    ? "替换回贴 PS"
+                    : activeTask.placed
+                      ? "再次回贴 PS"
+                      : "回贴到 Photoshop"}
                 </button>
               </div>
 
@@ -532,7 +681,12 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
                         className={`compare-thumb ${img.id === focusedImage.id ? "active" : ""}`}
                         onClick={() => setFocusedImageId(img.id)}
                       >
-                        <img src={img.previewDataUrl} alt={`thumb-${idx + 1}`} />
+                        <img
+                          src={img.previewDataUrl}
+                          alt={`thumb-${idx + 1}`}
+                          loading="lazy"
+                          decoding="async"
+                        />
                         <span>{img.model || `#${idx + 1}`}</span>
                       </button>
                     ))}
@@ -575,7 +729,7 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
                 >
                   <div className="wb-run-thumb">
                     {thumb ? (
-                      <img src={thumb} alt="" />
+                      <img src={thumb} alt="" loading="lazy" decoding="async" />
                     ) : (
                       <span className={`wb-run-dot dot-${t.status}`} />
                     )}
@@ -608,4 +762,4 @@ export const OutputWorkbench: React.FC<OutputWorkbenchProps> = ({
       )}
     </section>
   );
-};
+});

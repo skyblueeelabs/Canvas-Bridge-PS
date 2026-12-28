@@ -68,6 +68,10 @@ export interface AppSettings {
   saveAiImages: boolean;
   keepPlacedOnly: boolean;
   keepLatestOnly: boolean;
+  saveSelectionCrop?: boolean;
+  autoCaptureOnSelection?: boolean;
+  autoCleanupEnabled?: boolean;
+  autoCleanupDays?: number;
   builtinSeedVersion: number;
   autoCheckUpdate?: boolean;
   updateSource?: UpdateSource;
@@ -235,6 +239,7 @@ export interface GenerationTask {
   autoPlace?: boolean;
   fitMode: string;
   placed: boolean;
+  placedLayerId?: number | null;
   durationMs?: number | null;
   favorite?: boolean;
   favoriteGroup?: string;
@@ -265,6 +270,13 @@ export interface FetchModelsResult {
   allModels: string[];
   total: number;
   warning?: string | null;
+}
+
+export interface BackupCleanupResult {
+  removedFolders: number;
+  removedFiles: number;
+  freedBytes: number;
+  skippedFavoriteFolders: number;
 }
 
 export interface ProviderBalance {

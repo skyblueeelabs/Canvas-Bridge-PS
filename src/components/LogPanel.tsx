@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import type { LogEntry } from "../types";
+import { useLogs } from "../stores/runtimeStores";
 
 const LEVEL_LABEL: Record<string, string> = {
   info: "信息",
@@ -9,12 +9,12 @@ const LEVEL_LABEL: Record<string, string> = {
 };
 
 interface LogPanelProps {
-  logs: LogEntry[];
   onClear: () => void;
   onOpenLogsDir: () => void;
 }
 
-export const LogPanel: React.FC<LogPanelProps> = ({ logs, onClear, onOpenLogsDir }) => {
+export const LogPanel: React.FC<LogPanelProps> = React.memo(({ onClear, onOpenLogsDir }) => {
+  const logs = useLogs();
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -79,7 +79,7 @@ export const LogPanel: React.FC<LogPanelProps> = ({ logs, onClear, onOpenLogsDir
         </div>
       </div>
       <div className="backup-hint">
-        日志会同时写入「软件数据目录\logs\app-日期.log」，重启后仍保留；反馈报错时复制日志或直接发该日志文件即可。
+        日志会异步缓冲写入「软件数据目录\logs\app-日期.log」，重启后仍保留；反馈报错时复制日志或直接发该日志文件即可。
       </div>
       {logs.length === 0 ? (
         <div className="empty-box">暂无日志。捕获、生成、回贴与桥接状态变化都会记录在这里。</div>
@@ -99,4 +99,4 @@ export const LogPanel: React.FC<LogPanelProps> = ({ logs, onClear, onOpenLogsDir
       )}
     </div>
   );
-};
+});

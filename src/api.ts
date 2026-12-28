@@ -3,6 +3,7 @@ import type {
   ApiConfigImportResult,
   AppDataInfo,
   AppSettings,
+  BackupCleanupResult,
   BridgePluginStatus,
   BridgeStatus,
   CapturedImage,
@@ -47,6 +48,8 @@ export const api = {
     invoke<string[]>("rename_favorite_group", { oldName, newName }),
   deleteFavoriteGroup: (name: string) => invoke<string[]>("delete_favorite_group", { name }),
   openBackupDir: () => invoke<void>("open_backup_dir"),
+  cleanupExpiredBackups: (days?: number) =>
+    invoke<BackupCleanupResult>("cleanup_expired_backups", { days: days ?? null }),
   openTaskFolder: (taskId: string) => invoke<string>("open_task_folder", { taskId }),
   getBridgeStatus: () => invoke<BridgeStatus>("get_bridge_status"),
   resetBridgeConnection: () => invoke<BridgeStatus>("reset_bridge_connection"),
@@ -67,15 +70,17 @@ export const api = {
     taskId?: string;
     expectedDocId?: number | null;
     preserveAspect?: boolean;
+    replaceLayerId?: number | null;
   }) =>
-    invoke<{ ok: boolean; layerName?: string }>("place_image_to_ps", {
+    invoke<{ ok: boolean; layerId?: number; layerName?: string }>("place_image_to_ps", {
       imageId: params.imageId,
       layerName: params.layerName,
       fitMode: params.fitMode,
       bounds: params.bounds ?? null,
       taskId: params.taskId,
       expectedDocId: params.expectedDocId ?? null,
-      preserveAspect: params.preserveAspect ?? false
+      preserveAspect: params.preserveAspect ?? false,
+      replaceLayerId: params.replaceLayerId ?? null
     }),
   getProxyStatus: () => invoke<ProxyStatus>("get_proxy_status"),
   fetchProviderModels: (profile: ProviderProfile) =>
