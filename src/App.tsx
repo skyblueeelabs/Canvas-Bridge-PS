@@ -27,7 +27,11 @@ import type {
   ProviderBalance,
   ProviderProfile,
   ProviderProtocol,
+  ProxyMode,
+  ProxyStatus,
   ReferenceImageItem,
+  SdLoraSelection,
+  SdWebUiResources,
   UpdateMetadata,
   UpdateSource
 } from "./types";
@@ -171,6 +175,21 @@ export const App: React.FC = () => {
   const [sdSteps, setSdSteps] = useState(24);
   const [sdCfgScale, setSdCfgScale] = useState(7.0);
   const [sdNegativePrompt, setSdNegativePrompt] = useState("");
+  const [sdLoras, setSdLoras] = useState<SdLoraSelection[]>([]);
+  const [sdLoraDraft, setSdLoraDraft] = useState("");
+  const [sdSampler, setSdSampler] = useState("DPM++ 2M");
+  const [sdScheduler, setSdScheduler] = useState("Automatic");
+  const [sdSeed, setSdSeed] = useState(-1);
+  const [sdClipSkip, setSdClipSkip] = useState<number | null>(null);
+  const [sdVae, setSdVae] = useState("Automatic");
+  const [sdResizeMode, setSdResizeMode] = useState(0);
+  const [sdHiresFix, setSdHiresFix] = useState(false);
+  const [sdHiresScale, setSdHiresScale] = useState(1.5);
+  const [sdHiresUpscaler, setSdHiresUpscaler] = useState("Latent");
+  const [sdHiresDenoising, setSdHiresDenoising] = useState(0.45);
+  const [sdAdvancedOpen, setSdAdvancedOpen] = useState(false);
+  const [sdResources, setSdResources] = useState<SdWebUiResources | null>(null);
+  const [sdResourcesLoading, setSdResourcesLoading] = useState(false);
 
   // UI feedback states
   const [busyCapture, setBusyCapture] = useState(false);
@@ -215,6 +234,8 @@ export const App: React.FC = () => {
   const [capturePreviews, setCapturePreviews] = useState<Record<string, string>>({});
   const [fullImagePreviews, setFullImagePreviews] = useState<Record<string, string>>({});
   const [backupDirDraft, setBackupDirDraft] = useState("");
+  const [proxyStatus, setProxyStatus] = useState<ProxyStatus | null>(null);
+  const [proxyUrlDraft, setProxyUrlDraft] = useState("");
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [confirmClearPromptOpen, setConfirmClearPromptOpen] = useState(false);
   const [confirmClearPromptHistoryOpen, setConfirmClearPromptHistoryOpen] = useState(false);
@@ -238,6 +259,7 @@ export const App: React.FC = () => {
   const fullImageInFlightRef = useRef<Set<string>>(new Set());
   const activeProfileRef = useRef<ProviderProfile | null>(null);
   const queriedBalanceKeyRef = useRef<Record<string, string>>({});
+  const fetchedSdResKeyRef = useRef<string>("");
   const taskStatusRef = useRef<Record<string, string>>({});
 
   const pushLog = (level: LogLevel, text: string, detail?: string) => {
@@ -269,7 +291,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     (async () => {
       try {
-        const [s, p, ph, t, st, pluginSt, dataInfo, ver] = await Promise.all([
+        const [s, p, ph, t, st, pluginSt, dataInfo, ver, proxySt] = await Promise.all([
           api.getSettings(),
           api.getPresets(),
           api.getPromptHistory(),
@@ -277,10 +299,13 @@ export const App: React.FC = () => {
           api.getBridgeStatus(),
           api.getBridgePluginStatus().catch(() => null),
           api.getAppDataInfo().catch(() => null),
-          api.getAppVersion().catch(() => "0.1.0")
+          api.getAppVersion().catch(() => "0.1.0"),
+          api.getProxyStatus().catch(() => null)
         ]);
         setSettings(s);
         setBackupDirDraft(s.backupDir || "");
+        setProxyUrlDraft(s.proxyUrl || "");
+        setProxyStatus(proxySt);
         setPresets(p);
         setPromptHistory(ph);
         setTasks(t);
@@ -381,8 +406,23 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (settings) {
       setBackupDirDraft(settings.backupDir || "");
+      setProxyUrlDraft(settings.proxyUrl || "");
     }
-  }, [settings?.backupDir]);
+  }, [settings?.backupDir, settings?.proxyUrl]);
+
+  const refreshProxyStatus = async () => {
+    try {
+      setProxyStatus(await api.getProxyStatus());
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (tab === "settings") {
+      refreshProxyStatus();
+    }
+  }, [tab]);
 
   useEffect(() => {
     const mq = window.matchMedia("(min-width: 780px)");
@@ -617,6 +657,48 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleFetchSdResources = async (targetProfile?: ProviderProfile | null, silent = false) => {
+    const prof = targetProfile || activeProfileRef.current;
+    if (!prof || prof.protocol !== "sd-web-ui" || !prof.baseUrl.trim()) return;
+    setSdResourcesLoading(true);
+    try {
+      const res = await api.fetchSdWebUiResources(prof);
+      setSdResources(res);
+      if (!silent) {
+        showToast(
+          `已同步本地 SD 资源：LoRA ${res.loras.length} · 采样器 ${res.samplers.length} · VAE ${res.vaes.length}`,
+          "ok",
+          undefined,
+          false
+        );
+      }
+    } catch (e) {
+      if (!silent) showToast(String(e), "err", undefined, false);
+    } finally {
+      setSdResourcesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!activeProfile || activeProfile.protocol !== "sd-web-ui" || !activeProfile.baseUrl.trim()) {
+      return;
+    }
+    const key = `${activeProfile.id}|${activeProfile.baseUrl}|${activeProfile.apiKey}`;
+    if (fetchedSdResKeyRef.current === key) return;
+    fetchedSdResKeyRef.current = key;
+    handleFetchSdResources(activeProfile, true);
+  }, [activeProfile?.id, activeProfile?.protocol, activeProfile?.baseUrl, activeProfile?.apiKey]);
+
+  const handleAddSdLora = (rawName?: string) => {
+    const clean = (rawName ?? sdLoraDraft).trim();
+    if (!clean) return;
+    setSdLoras((prev) => {
+      if (prev.some((x) => x.name === clean)) return prev;
+      return [...prev, { name: clean, weight: 0.8 }];
+    });
+    if (rawName === undefined) setSdLoraDraft("");
+  };
+
   // 工作台切换或加载支持查余额的生图 / 润饰渠道时，自动静默拉取一次余额
   useEffect(() => {
     const targets = [activeProfile, polishProfile].filter(
@@ -790,15 +872,19 @@ export const App: React.FC = () => {
       if (activeProfile && prof.id === activeProfile.id && nextDefault) {
         setSelectedModel(nextDefault);
       }
-      const needPickHint = enabledImageModels.length === 0 || tab === "suppliers";
-      showToast(
-        needPickHint
-          ? `已拉取 ${res.total} 个模型（点「挑选模型」勾选要用的模型）`
-          : `已拉取 ${res.total} 个模型（识别生图 ${res.imageModels.length} 个，已保留手动与启用模型）`,
-        "ok",
-        undefined,
-        false
-      );
+      if (res.warning) {
+        showToast(res.warning, "err", undefined, false);
+      } else {
+        const needPickHint = enabledImageModels.length === 0 || tab === "suppliers";
+        showToast(
+          needPickHint
+            ? `已拉取 ${res.total} 个模型（点「挑选模型」勾选要用的模型）`
+            : `已拉取 ${res.total} 个模型（识别生图 ${res.imageModels.length} 个，已保留手动与启用模型）`,
+          "ok",
+          undefined,
+          false
+        );
+      }
     } catch (e) {
       showToast(String(e), "err", undefined, false);
     } finally {
@@ -1046,7 +1132,18 @@ export const App: React.FC = () => {
         denoisingStrength: sdDenoising,
         negativePrompt: sdNegativePrompt.trim(),
         steps: sdSteps,
-        cfgScale: sdCfgScale
+        cfgScale: sdCfgScale,
+        sdLoras,
+        sdSampler,
+        sdScheduler,
+        sdSeed,
+        sdClipSkip,
+        sdVae,
+        sdResizeMode,
+        sdHiresFix,
+        sdHiresScale,
+        sdHiresUpscaler,
+        sdHiresDenoising
       });
       setSelectedOutputTaskId(created.id);
       const trimmedPrompt = prompt.trim();
@@ -1147,7 +1244,18 @@ export const App: React.FC = () => {
         denoisingStrength: sdDenoising,
         negativePrompt: sdNegativePrompt.trim(),
         steps: sdSteps,
-        cfgScale: sdCfgScale
+        cfgScale: sdCfgScale,
+        sdLoras,
+        sdSampler,
+        sdScheduler,
+        sdSeed,
+        sdClipSkip,
+        sdVae,
+        sdResizeMode,
+        sdHiresFix,
+        sdHiresScale,
+        sdHiresUpscaler,
+        sdHiresDenoising
       });
       setSelectedOutputTaskId(retried.id);
       showToast("已重新提交生成任务", "info", undefined, false);
@@ -2528,65 +2636,422 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
-                {activeProfile?.protocol === "sd-web-ui" && (
-                  <div className="sd-params-box">
-                    <div className="sd-params-head">
-                      <span className="sd-params-title">本地 SD 参数</span>
-                      <span className="muted-xs">直连 {hostOf(activeProfile.baseUrl)} · 绕过系统代理</span>
-                    </div>
-                    <div className="sd-slider-row">
-                      <span className="sd-param-label" title="图生图 / 局部重绘的改动幅度：越小越贴近 PS 原图，越大变化越明显">
-                        重绘幅度
-                      </span>
-                      <input
-                        className="sd-slider"
-                        type="range"
-                        min={0.05}
-                        max={1}
-                        step={0.05}
-                        value={sdDenoising}
-                        onChange={(e) => setSdDenoising(parseFloat(e.target.value))}
-                      />
-                      <span className="sd-slider-val">{sdDenoising.toFixed(2)}</span>
-                    </div>
-                    <div className="sd-num-row">
-                      <label className="sd-num-field">
-                        <span>步数</span>
+                {activeProfile?.protocol === "sd-web-ui" && (() => {
+                  const defaultSamplers = [
+                    "DPM++ 2M",
+                    "Euler a",
+                    "DPM++ SDE",
+                    "DPM++ 2M SDE",
+                    "UniPC",
+                    "DDIM"
+                  ];
+                  const samplerList =
+                    sdResources && sdResources.samplers.length > 0
+                      ? sdResources.samplers
+                      : defaultSamplers;
+                  const schedulerList =
+                    sdResources && sdResources.schedulers.length > 0
+                      ? sdResources.schedulers
+                      : ["Automatic", "Karras", "Exponential", "SGM Uniform", "Simple", "Beta"];
+                  const vaeList = [
+                    "Automatic",
+                    "None",
+                    ...(sdResources?.vaes || []).filter((v) => v !== "Automatic" && v !== "None")
+                  ];
+                  const upscalerList =
+                    sdResources && sdResources.upscalers.length > 0
+                      ? sdResources.upscalers
+                      : ["Latent", "R-ESRGAN 4x+", "R-ESRGAN 4x+ Anime6B", "ESRGAN_4x"];
+                  const availableLoras = sdResources?.loras || [];
+
+                  return (
+                    <div className="sd-params-box">
+                      <div className="sd-params-head">
+                        <span className="sd-params-title">
+                          本地 SD 参数
+                          {sdLoras.length > 0 && (
+                            <span className="sd-lora-count-badge">LoRA ×{sdLoras.length}</span>
+                          )}
+                        </span>
+                        <div className="row gap-4">
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ghost"
+                            disabled={sdResourcesLoading}
+                            title={`从 ${hostOf(activeProfile.baseUrl)} 拉取本机已安装的 LoRA / 采样器 / 调度器 / VAE / 放大算法`}
+                            onClick={() => handleFetchSdResources(activeProfile, false)}
+                          >
+                            {sdResourcesLoading ? "同步中…" : "↻ 同步本地资源"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ghost"
+                            onClick={() => setSdAdvancedOpen((v) => !v)}
+                          >
+                            高级 {sdAdvancedOpen ? "▴" : "▾"}
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* LoRA 挂载区：支持下拉选本机 LoRA 或手填名称，支持多 LoRA 叠加 + 独立权重滑块 */}
+                      <div className="sd-lora-section">
+                        <div className="sd-lora-picker-row">
+                          <span className="sd-param-label">LoRA</span>
+                          {availableLoras.length > 0 ? (
+                            <select
+                              className="input input-sm flex-1"
+                              value=""
+                              onChange={(e) => {
+                                if (e.target.value) handleAddSdLora(e.target.value);
+                              }}
+                            >
+                              <option value="">＋ 选择本机 LoRA（共 {availableLoras.length} 个）…</option>
+                              {availableLoras.map((l) => (
+                                <option
+                                  key={l.name}
+                                  value={l.name}
+                                  disabled={sdLoras.some((x) => x.name === l.name)}
+                                >
+                                  {l.alias !== l.name ? `${l.alias} (${l.name})` : l.name}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              className="input input-sm flex-1"
+                              type="text"
+                              value={sdLoraDraft}
+                              onChange={(e) => setSdLoraDraft(e.target.value)}
+                              placeholder="点右上角同步本机 LoRA，或手动输入 LoRA 名称…"
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  handleAddSdLora();
+                                }
+                              }}
+                            />
+                          )}
+                          {availableLoras.length === 0 && (
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              disabled={!sdLoraDraft.trim()}
+                              onClick={() => handleAddSdLora()}
+                            >
+                              ＋ 添加
+                            </button>
+                          )}
+                        </div>
+
+                        {sdLoras.length > 0 && (
+                          <div className="sd-lora-list">
+                            {sdLoras.map((item) => (
+                              <div key={item.name} className="sd-lora-chip-row">
+                                <span className="sd-lora-name" title={item.name}>
+                                  {item.name}
+                                </span>
+                                <input
+                                  className="sd-slider sd-lora-slider"
+                                  type="range"
+                                  min={-1}
+                                  max={2}
+                                  step={0.05}
+                                  value={item.weight}
+                                  onChange={(e) => {
+                                    const w = parseFloat(e.target.value);
+                                    setSdLoras((prev) =>
+                                      prev.map((x) =>
+                                        x.name === item.name ? { ...x, weight: w } : x
+                                      )
+                                    );
+                                  }}
+                                />
+                                <span className="sd-slider-val">{item.weight.toFixed(2)}</span>
+                                <button
+                                  type="button"
+                                  className="sd-lora-del"
+                                  title="移除该 LoRA"
+                                  onClick={() =>
+                                    setSdLoras((prev) => prev.filter((x) => x.name !== item.name))
+                                  }
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 重绘幅度（带 0.30 / 0.50 / 0.75 快捷档） */}
+                      <div className="sd-slider-row">
+                        <span
+                          className="sd-param-label"
+                          title="图生图 / 局部重绘改动幅度：越小越贴近 PS 原图，越大变化越明显"
+                        >
+                          重绘幅度
+                        </span>
                         <input
-                          className="input input-sm"
-                          type="number"
-                          min={1}
-                          max={100}
-                          value={sdSteps}
-                          onChange={(e) =>
-                            setSdSteps(Math.max(1, Math.min(100, parseInt(e.target.value, 10) || 24)))
-                          }
+                          className="sd-slider"
+                          type="range"
+                          min={0.05}
+                          max={1}
+                          step={0.05}
+                          value={sdDenoising}
+                          onChange={(e) => setSdDenoising(parseFloat(e.target.value))}
                         />
-                      </label>
-                      <label className="sd-num-field">
-                        <span>CFG</span>
+                        <span className="sd-slider-val">{sdDenoising.toFixed(2)}</span>
+                        <div className="sd-quick-denoise">
+                          {[0.3, 0.5, 0.75].map((v) => (
+                            <button
+                              key={v}
+                              type="button"
+                              className={`sd-quick-pill ${Math.abs(sdDenoising - v) < 0.01 ? "active" : ""}`}
+                              onClick={() => setSdDenoising(v)}
+                            >
+                              {v}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* 步数 / CFG / 采样器 */}
+                      <div className="sd-triple-row">
+                        <label className="sd-num-field">
+                          <span>步数</span>
+                          <input
+                            className="input input-sm"
+                            type="number"
+                            min={1}
+                            max={100}
+                            value={sdSteps}
+                            onChange={(e) =>
+                              setSdSteps(
+                                Math.max(1, Math.min(100, parseInt(e.target.value, 10) || 24))
+                              )
+                            }
+                          />
+                        </label>
+                        <label className="sd-num-field">
+                          <span>CFG</span>
+                          <input
+                            className="input input-sm"
+                            type="number"
+                            min={1}
+                            max={20}
+                            step={0.5}
+                            value={sdCfgScale}
+                            onChange={(e) =>
+                              setSdCfgScale(
+                                Math.max(1, Math.min(20, parseFloat(e.target.value) || 7))
+                              )
+                            }
+                          />
+                        </label>
+                        <label className="sd-num-field sd-sampler-field">
+                          <span>采样</span>
+                          <select
+                            className="input input-sm"
+                            value={sdSampler}
+                            onChange={(e) => setSdSampler(e.target.value)}
+                          >
+                            {!samplerList.includes(sdSampler) && sdSampler && (
+                              <option value={sdSampler}>{sdSampler}</option>
+                            )}
+                            {samplerList.map((s) => (
+                              <option key={s} value={s}>
+                                {s}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+
+                      {/* 反向提示词 + 一键常用负向 */}
+                      <div className="row gap-4">
                         <input
-                          className="input input-sm"
-                          type="number"
-                          min={1}
-                          max={20}
-                          step={0.5}
-                          value={sdCfgScale}
-                          onChange={(e) =>
-                            setSdCfgScale(Math.max(1, Math.min(20, parseFloat(e.target.value) || 7)))
-                          }
+                          className="input input-sm flex-1"
+                          type="text"
+                          value={sdNegativePrompt}
+                          onChange={(e) => setSdNegativePrompt(e.target.value)}
+                          placeholder="反向提示词（可选，如 lowres, blurry, bad hands...）"
                         />
-                      </label>
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          title="一键填入通用质量反向提示词"
+                          onClick={() =>
+                            setSdNegativePrompt(
+                              "lowres, bad anatomy, bad hands, extra fingers, blurry, worst quality, low quality, deformed, watermark"
+                            )
+                          }
+                        >
+                          常用负向
+                        </button>
+                      </div>
+
+                      {/* 高级参数折叠区：调度器 / CLIP 跳过 / 随机种子 / VAE / 图生图缩放 / Hires.fix */}
+                      {sdAdvancedOpen && (
+                        <div className="sd-advanced-box">
+                          <div className="sd-num-row">
+                            <label className="sd-num-field">
+                              <span>调度器</span>
+                              <select
+                                className="input input-sm"
+                                value={sdScheduler}
+                                onChange={(e) => setSdScheduler(e.target.value)}
+                              >
+                                {!schedulerList.includes(sdScheduler) && (
+                                  <option value={sdScheduler}>{sdScheduler}</option>
+                                )}
+                                {schedulerList.map((sc) => (
+                                  <option key={sc} value={sc}>
+                                    {sc}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <label className="sd-num-field" title="二次元 / Illustrious 模型常设为 2">
+                              <span>CLIP跳过</span>
+                              <select
+                                className="input input-sm"
+                                value={sdClipSkip === null ? "" : String(sdClipSkip)}
+                                onChange={(e) =>
+                                  setSdClipSkip(e.target.value ? parseInt(e.target.value, 10) : null)
+                                }
+                              >
+                                <option value="">跟随 WebUI</option>
+                                <option value="1">1 层</option>
+                                <option value="2">2 层（推荐）</option>
+                                <option value="3">3 层</option>
+                              </select>
+                            </label>
+                          </div>
+
+                          <div className="sd-num-row">
+                            <label className="sd-num-field">
+                              <span>种子</span>
+                              <div className="row gap-4 flex-1">
+                                <input
+                                  className="input input-sm flex-1"
+                                  type="number"
+                                  value={sdSeed}
+                                  onChange={(e) => {
+                                    const n = parseInt(e.target.value, 10);
+                                    setSdSeed(Number.isFinite(n) ? n : -1);
+                                  }}
+                                  title="-1 表示每次随机种子；填入正整数可固定画面复现"
+                                />
+                                <button
+                                  type="button"
+                                  className="btn btn-xs"
+                                  title="重置为随机种子 (-1)"
+                                  onClick={() => setSdSeed(-1)}
+                                >
+                                  🎲
+                                </button>
+                              </div>
+                            </label>
+                            <label className="sd-num-field">
+                              <span>VAE</span>
+                              <select
+                                className="input input-sm"
+                                value={sdVae}
+                                onChange={(e) => setSdVae(e.target.value)}
+                              >
+                                {vaeList.map((v) => (
+                                  <option key={v} value={v}>
+                                    {v}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          </div>
+
+                          <div className="row between wrap gap-6">
+                            <span className="sd-param-label">图生图缩放</span>
+                            <div className="segmented compact">
+                              {[
+                                { id: 0, label: "拉伸对齐" },
+                                { id: 1, label: "裁剪缩放" },
+                                { id: 2, label: "缩放填充" }
+                              ].map((rm) => (
+                                <button
+                                  key={rm.id}
+                                  type="button"
+                                  className={`seg-btn ${sdResizeMode === rm.id ? "active" : ""}`}
+                                  onClick={() => setSdResizeMode(rm.id)}
+                                >
+                                  {rm.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="sd-hires-block">
+                            <label className="check-label">
+                              <input
+                                type="checkbox"
+                                checked={sdHiresFix}
+                                onChange={(e) => setSdHiresFix(e.target.checked)}
+                              />
+                              <span>高清修复 Hires.fix（文生图生效）</span>
+                            </label>
+                            {sdHiresFix && (
+                              <div className="sd-triple-row">
+                                <label className="sd-num-field">
+                                  <span>倍率</span>
+                                  <select
+                                    className="input input-sm"
+                                    value={String(sdHiresScale)}
+                                    onChange={(e) => setSdHiresScale(parseFloat(e.target.value))}
+                                  >
+                                    <option value="1.25">1.25x</option>
+                                    <option value="1.5">1.5x</option>
+                                    <option value="2">2.0x</option>
+                                  </select>
+                                </label>
+                                <label className="sd-num-field">
+                                  <span>重绘</span>
+                                  <input
+                                    className="input input-sm"
+                                    type="number"
+                                    min={0.05}
+                                    max={1}
+                                    step={0.05}
+                                    value={sdHiresDenoising}
+                                    onChange={(e) =>
+                                      setSdHiresDenoising(
+                                        Math.max(0.05, Math.min(1, parseFloat(e.target.value) || 0.45))
+                                      )
+                                    }
+                                  />
+                                </label>
+                                <label className="sd-num-field sd-sampler-field">
+                                  <span>算法</span>
+                                  <select
+                                    className="input input-sm"
+                                    value={sdHiresUpscaler}
+                                    onChange={(e) => setSdHiresUpscaler(e.target.value)}
+                                  >
+                                    {!upscalerList.includes(sdHiresUpscaler) && (
+                                      <option value={sdHiresUpscaler}>{sdHiresUpscaler}</option>
+                                    )}
+                                    {upscalerList.map((up) => (
+                                      <option key={up} value={up}>
+                                        {up}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </div>
-                    <input
-                      className="input input-sm"
-                      type="text"
-                      value={sdNegativePrompt}
-                      onChange={(e) => setSdNegativePrompt(e.target.value)}
-                      placeholder="反向提示词（可选，如 lowres, blurry, bad hands...）"
-                    />
-                  </div>
-                )}
+                  );
+                })()}
 
                 <div className="row between wrap gap-6">
                   <div className="row wrap gap-8">
@@ -2767,6 +3232,11 @@ export const App: React.FC = () => {
                                 alt="result"
                                 onClick={() => setCompareState({ open: true, image: img, task: t })}
                               />
+                              {img.width > 0 && img.height > 0 && (
+                                <span className="result-size-badge">
+                                  {img.width}×{img.height}
+                                </span>
+                              )}
                               <button
                                 type="button"
                                 className={`tile-fav-btn ${t.favorite ? "active" : ""}`}
@@ -3514,7 +3984,19 @@ export const App: React.FC = () => {
                   <input
                     className="input"
                     value={editingProfile.baseUrl}
-                    onChange={(e) => updateEditingProfile({ baseUrl: e.target.value })}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const lower = val.toLowerCase();
+                      if (
+                        editingProfile.protocol === "open-ai-compat" &&
+                        (lower.includes("runninghub.cn") || lower.includes("runninghub.ai"))
+                      ) {
+                        updateEditingProfile({ baseUrl: val, protocol: "running-hub" });
+                        showToast("已自动切换协议为 RunningHub", "info", undefined, false);
+                      } else {
+                        updateEditingProfile({ baseUrl: val });
+                      }
+                    }}
                     placeholder={
                       editingProfile.protocol === "running-hub"
                         ? "https://www.runninghub.cn"
@@ -4091,7 +4573,7 @@ export const App: React.FC = () => {
                     <div className="setting-row">
                       <div className="setting-row-info">
                         <span className="setting-row-title">备份完整画布原图</span>
-                        <span className="setting-row-desc">保存整张原始画布（original.png），而非选区裁图</span>
+                        <span className="setting-row-desc">保存整张原始画布（000_原图.png），生成图按 001_模型名.png 序号归档</span>
                       </div>
                       <label className="switch">
                         <input
@@ -4287,16 +4769,16 @@ export const App: React.FC = () => {
                 </div>
               </section>
 
-              {/* 4. 软件更新与官网 */}
+              {/* 4. 网络代理、软件更新与官网 */}
               <section className="card settings-card">
                 <div className="settings-card-head">
                   <div>
                     <h3 className="settings-card-title">
-                      更新与关于 <span className="settings-ver-badge">v{appVersion}</span>
+                      网络与更新 <span className="settings-ver-badge">v{appVersion}</span>
                     </h3>
                     <p className="settings-card-sub">
                       {updateStatusHint ||
-                        (availableUpdate ? `发现新版本 v${availableUpdate.version}` : "双源镜像签名安全升级")}
+                        (availableUpdate ? `发现新版本 v${availableUpdate.version}` : "实时跟随系统代理 · 双源签名安全升级")}
                       {settings.lastUpdateCheckAt
                         ? ` · 上次检查 ${formatPromptHistoryTime(settings.lastUpdateCheckAt)}`
                         : ""}
@@ -4313,6 +4795,77 @@ export const App: React.FC = () => {
                 </div>
 
                 <div className="settings-section">
+                  <div className="field">
+                    <div className="row between gap-6">
+                      <span>网络代理（支持实时切换，无需重启）</span>
+                      <button
+                        type="button"
+                        className="link-btn"
+                        title="重新读取当前 Windows 系统代理状态"
+                        onClick={refreshProxyStatus}
+                      >
+                        重新检测
+                      </button>
+                    </div>
+                    <div className="segmented compact">
+                      {(
+                        [
+                          { id: "system", label: "跟随系统代理" },
+                          { id: "direct", label: "直连" },
+                          { id: "custom", label: "自定义代理" }
+                        ] as Array<{ id: ProxyMode; label: string }>
+                      ).map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className={`seg-btn ${(settings.proxyMode || "system") === item.id ? "active" : ""}`}
+                          onClick={async () => {
+                            await persistSettings({ ...settings, proxyMode: item.id }, true);
+                            refreshProxyStatus();
+                          }}
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
+                    {(settings.proxyMode || "system") === "custom" && (
+                      <div className="row gap-6">
+                        <input
+                          className="input input-sm flex-1 mono-input"
+                          value={proxyUrlDraft}
+                          onChange={(e) => setProxyUrlDraft(e.target.value)}
+                          onBlur={async () => {
+                            const trimmed = proxyUrlDraft.trim();
+                            if (trimmed !== (settings.proxyUrl || "")) {
+                              await persistSettings({ ...settings, proxyUrl: trimmed }, true);
+                              refreshProxyStatus();
+                            }
+                          }}
+                          onKeyDown={async (e) => {
+                            if (e.key === "Enter") {
+                              const trimmed = proxyUrlDraft.trim();
+                              if (trimmed !== (settings.proxyUrl || "")) {
+                                await persistSettings({ ...settings, proxyUrl: trimmed }, true);
+                                refreshProxyStatus();
+                              }
+                            }
+                          }}
+                          placeholder="http://127.0.0.1:7897 或 socks5://127.0.0.1:7890"
+                        />
+                      </div>
+                    )}
+                    <div className="setting-row-desc">
+                      当前通道：{proxyStatus
+                        ? proxyStatus.effectiveProxy
+                          ? `${proxyStatus.source}（${proxyStatus.effectiveProxy}）`
+                          : proxyStatus.source
+                        : "检测中…"}
+                      {" · 本地 SD / PS 桥接始终直连"}
+                    </div>
+                  </div>
+
+                  <div className="settings-divider" />
+
                   <div className="field">
                     <span>更新源</span>
                     <div className="segmented compact">

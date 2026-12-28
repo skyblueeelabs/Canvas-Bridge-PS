@@ -30,6 +30,14 @@ export interface FollowAnchor {
 }
 
 export type UpdateSource = "auto" | "gitee" | "github";
+export type ProxyMode = "system" | "direct" | "custom";
+
+export interface ProxyStatus {
+  mode: ProxyMode;
+  effectiveProxy?: string | null;
+  systemProxy?: string | null;
+  source: string;
+}
 
 export interface UpdateMetadata {
   currentVersion: string;
@@ -67,6 +75,8 @@ export interface AppSettings {
   lastUpdateCheckAt?: string | null;
   favoriteGroups?: string[];
   lockShapeOnEdit?: boolean;
+  proxyMode?: ProxyMode;
+  proxyUrl?: string;
 }
 
 export interface SelectionBounds {
@@ -140,6 +150,24 @@ export interface GenerationSlot {
   model: string;
 }
 
+export interface SdLoraSelection {
+  name: string;
+  weight: number;
+}
+
+export interface SdLoraItem {
+  name: string;
+  alias: string;
+}
+
+export interface SdWebUiResources {
+  loras: SdLoraItem[];
+  samplers: string[];
+  schedulers: string[];
+  vaes: string[];
+  upscalers: string[];
+}
+
 export interface GenerateRequest {
   profileId: string;
   model: string;
@@ -161,6 +189,17 @@ export interface GenerateRequest {
   negativePrompt?: string;
   steps?: number;
   cfgScale?: number;
+  sdLoras?: SdLoraSelection[];
+  sdSampler?: string;
+  sdScheduler?: string;
+  sdSeed?: number;
+  sdClipSkip?: number | null;
+  sdVae?: string;
+  sdResizeMode?: number;
+  sdHiresFix?: boolean;
+  sdHiresScale?: number;
+  sdHiresUpscaler?: string;
+  sdHiresDenoising?: number;
 }
 
 export type TaskStatus = "pending" | "running" | "succeeded" | "failed" | "cancelled";
@@ -225,6 +264,7 @@ export interface FetchModelsResult {
   imageModels: string[];
   allModels: string[];
   total: number;
+  warning?: string | null;
 }
 
 export interface ProviderBalance {

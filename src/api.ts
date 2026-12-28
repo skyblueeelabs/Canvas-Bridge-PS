@@ -13,6 +13,8 @@ import type {
   PromptPreset,
   ProviderBalance,
   ProviderProfile,
+  ProxyStatus,
+  SdWebUiResources,
   SelectionBounds,
   UpdateMetadata,
   UpdateSource
@@ -75,8 +77,11 @@ export const api = {
       expectedDocId: params.expectedDocId ?? null,
       preserveAspect: params.preserveAspect ?? false
     }),
+  getProxyStatus: () => invoke<ProxyStatus>("get_proxy_status"),
   fetchProviderModels: (profile: ProviderProfile) =>
     invoke<FetchModelsResult>("fetch_provider_models", { profile }),
+  fetchSdWebUiResources: (profile: ProviderProfile) =>
+    invoke<SdWebUiResources>("fetch_sd_webui_resources", { profile }),
   queryProviderBalance: (profile: ProviderProfile) =>
     invoke<ProviderBalance>("query_provider_balance", { profile }),
   polishPrompt: (params: {
