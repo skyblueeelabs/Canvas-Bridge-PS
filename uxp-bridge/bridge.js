@@ -334,6 +334,52 @@
     let placedBounds = null;
     let targetBox = null;
     let deltaInfo = null;
+    let placedAboveLayerName = null;
+
+    function findLayerInTree(targetId, container) {
+      const list = container && container.layers ? container.layers : [];
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (!item) continue;
+        if (item.id === targetId) {
+          return { parent: container, index: i, layer: item };
+        }
+        if (item.layers && item.layers.length > 0) {
+          const nested = findLayerInTree(targetId, item);
+          if (nested) return nested;
+        }
+      }
+      return null;
+    }
+
+    async function ensureDirectlyAboveAnchor(placedId, anchorId) {
+      if (placedId == null || anchorId == null || placedId === anchorId) return false;
+      const curDoc = app.activeDocument;
+      if (!curDoc) return false;
+      const placedInfo = findLayerInTree(placedId, curDoc);
+      const anchorInfo = findLayerInTree(anchorId, curDoc);
+      if (!placedInfo || !anchorInfo) return false;
+      if (placedInfo.parent === anchorInfo.parent && placedInfo.index === anchorInfo.index - 1) {
+        return true;
+      }
+      const placeBefore =
+        (ps.constants &&
+          ps.constants.ElementPlacement &&
+          ps.constants.ElementPlacement.PLACEBEFORE) ||
+        "placeBefore";
+      try {
+        // 仅调整图层层级与父级组归属，不改变图片位置、尺寸、透明度、混合模式及其他图层
+        await Promise.resolve(placedInfo.layer.move(anchorInfo.layer, placeBefore));
+      } catch (_) {}
+      const afterPlaced = findLayerInTree(placedId, curDoc);
+      const afterAnchor = findLayerInTree(anchorId, curDoc);
+      return !!(
+        afterPlaced &&
+        afterAnchor &&
+        afterPlaced.parent === afterAnchor.parent &&
+        afterPlaced.index === afterAnchor.index - 1
+      );
+    }
 
     async function scaleLayerInPlace(scaleX, scaleY) {
       // 仅执行缩放（offset 固定为 0，彻底规避非 72 DPI 文档下 batchPlay transform offset 的 DPI 乘数偏移 Bug）
@@ -385,6 +431,12 @@
     }
 
     await core.executeAsModal(async () => {
+      // 在暂存选区或置入之前，先记录用户当前选中的最上方图层（多选时 activeLayers[0] 为最靠上的选中图层）
+      const preActiveLayers = doc.activeLayers ? Array.from(doc.activeLayers) : [];
+      const anchorLayer = preActiveLayers.length > 0 ? preActiveLayers[0] : null;
+      const anchorLayerId = anchorLayer ? anchorLayer.id : null;
+      const anchorLayerName = anchorLayer ? String(anchorLayer.name || "") : null;
+
       // 若当前存在活动选区，先暂存到临时通道并取消选区，防止 placeEvent 受选区蒙版/中心偏移干扰，结束后原样恢复
       const tmpChanName = `__cb_sel_${Date.now()}`;
       let savedSelection = false;
@@ -412,6 +464,22 @@
       }
 
       try {
+        // 暂存选区通道可能改变当前焦点，若存在目标锚点图层则先无副作用切回该图层（不改动其可见性）
+        if (savedSelection && anchorLayerId != null) {
+          try {
+            await action.batchPlay(
+              [
+                {
+                  _obj: "select",
+                  _target: [{ _ref: "layer", _id: anchorLayerId }],
+                  makeVisible: false
+                }
+              ],
+              {}
+            );
+          } catch (_) {}
+        }
+
         await action.batchPlay(
           [
             {
@@ -509,6 +577,14 @@
             }
           }
 
+          // 仅调整图层层级归属至当前选中图层正上方（含同图层组内），保持位置、尺寸、透明度与混合模式不变
+          if (anchorLayerId != null) {
+            const aligned = await ensureDirectlyAboveAnchor(layer.id, anchorLayerId);
+            if (aligned && anchorLayerName) {
+              placedAboveLayerName = anchorLayerName;
+            }
+          }
+
           const finalB = readBounds(layer.boundsNoEffects || layer.bounds, docRes);
           if (finalB) {
             placedBounds = {
@@ -533,6 +609,12 @@
               dw: Math.round(finalB.width - wantW),
               dh: Math.round(finalB.height - wantH)
             };
+          }
+        } else if (anchorLayerId != null) {
+          // 居中模式（无缩放/平移）同样归位到当前选中图层正上方
+          const aligned = await ensureDirectlyAboveAnchor(layer.id, anchorLayerId);
+          if (aligned && anchorLayerName) {
+            placedAboveLayerName = anchorLayerName;
           }
         }
       } finally {
@@ -563,6 +645,7 @@
       ok: true,
       layerId: placedLayerId,
       layerName,
+      placedAboveLayerName,
       docResolution: docRes,
       targetBounds: targetBox,
       actualBounds: placedBounds,
