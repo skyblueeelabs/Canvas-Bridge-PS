@@ -271,16 +271,23 @@ pub fn build_direct_http_client(timeout: Duration) -> Client {
     Client::builder()
         .no_proxy()
         .timeout(timeout)
+        .pool_idle_timeout(Duration::from_secs(90))
         .user_agent(USER_AGENT)
         .build()
         .unwrap_or_else(|_| Client::new())
 }
 
+/// 进程级常驻直连 Client，避免每次直连回退都冷建 TLS 根证书库与连接池
+pub fn shared_direct_client() -> &'static Client {
+    static DIRECT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    DIRECT.get_or_init(|| build_direct_http_client(Duration::from_secs(240)))
+}
+
 /// 按当前生效代理动态缓存的 reqwest::Client 池：
-/// - 每次请求实时读取 Windows 系统代理开关，Clash/v2rayN 后启动或关闭立即生效，无需重启软件
-/// - 代理地址未变化时复用已有 Client 与连接池，零额外开销
+/// - 每次请求实时读取 Windows 系统代理开关（1.5s 微缓存防并发风暴），Clash/v2rayN 开关后秒级生效
+/// - 代理地址未变化时复用已有 Client 与 HTTP/2 连接池，零额外开销
 pub struct DynamicHttpPool {
-    cached: Mutex<(Option<String>, Client)>,
+    cached: Mutex<(Option<String>, Client, std::time::Instant, ProxyStatus)>,
 }
 
 impl DynamicHttpPool {
@@ -288,18 +295,33 @@ impl DynamicHttpPool {
         let status = resolve_proxy_status(&settings.proxy_mode, &settings.proxy_url);
         let client = build_http_client(status.effective_proxy.as_deref());
         Self {
-            cached: Mutex::new((status.effective_proxy, client)),
+            cached: Mutex::new((
+                status.effective_proxy.clone(),
+                client,
+                std::time::Instant::now(),
+                status,
+            )),
         }
     }
 
     pub async fn client_for(&self, settings: &AppSettings) -> (Client, ProxyStatus) {
-        let status = resolve_proxy_status(&settings.proxy_mode, &settings.proxy_url);
         let mut guard = self.cached.lock().await;
-        if guard.0 != status.effective_proxy {
-            let next = build_http_client(status.effective_proxy.as_deref());
-            *guard = (status.effective_proxy.clone(), next);
+        // 仅当模式变化、自定义代理变化或距上次检测超过 1.5s 时重新读注册表
+        let need_refresh = guard.3.mode != settings.proxy_mode
+            || (settings.proxy_mode == ProxyMode::Custom
+                && guard.0 != normalize_proxy_url(&settings.proxy_url))
+            || guard.2.elapsed() >= Duration::from_millis(1500);
+        if need_refresh {
+            let status = resolve_proxy_status(&settings.proxy_mode, &settings.proxy_url);
+            if guard.0 != status.effective_proxy {
+                let next = build_http_client(status.effective_proxy.as_deref());
+                guard.0 = status.effective_proxy.clone();
+                guard.1 = next;
+            }
+            guard.2 = std::time::Instant::now();
+            guard.3 = status;
         }
-        (guard.1.clone(), status)
+        (guard.1.clone(), guard.3.clone())
     }
 }
 

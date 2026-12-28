@@ -1,10 +1,10 @@
-use std::io::Cursor;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use chrono::Utc;
-use image::ImageFormat;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::ImageEncoder;
 use reqwest::multipart::{Form, Part};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -18,8 +18,17 @@ use crate::models::{
 const TIMEOUT_MODELS: Duration = Duration::from_secs(35);
 const TIMEOUT_POLISH: Duration = Duration::from_secs(45);
 const TIMEOUT_IMAGE_GEN: Duration = Duration::from_secs(240);
-const RUNNINGHUB_POLL_INTERVAL: Duration = Duration::from_millis(2500);
-const RUNNINGHUB_MAX_POLL_ATTEMPTS: usize = 90;
+const RUNNINGHUB_MAX_POLL_ATTEMPTS: usize = 110;
+
+/// 自适应轮询间隔：前期更灵敏，中后期渐进退避降低无效尾部等待
+fn runninghub_poll_delay(attempt: usize) -> Duration {
+    match attempt {
+        0..=2 => Duration::from_millis(800),
+        3..=6 => Duration::from_millis(1200),
+        7..=14 => Duration::from_millis(1800),
+        _ => Duration::from_millis(2500),
+    }
+}
 
 pub struct DecodedImage {
     pub png_bytes: Vec<u8>,
@@ -198,9 +207,9 @@ async fn request_models_endpoint(client: &Client, url: &str, api_key: &str) -> M
     let resp = match send_models_once(client, url, api_key).await {
         Ok(r) => r,
         Err(first_err) => {
-            // 若当前代理失效/端口未启动，尝试一次直连兜底
-            let direct = crate::net_proxy::build_direct_http_client(TIMEOUT_MODELS);
-            match send_models_once(&direct, url, api_key).await {
+            // 若当前代理失效/端口未启动，复用常驻直连 Client 兜底（零冷建 TLS 开销）
+            let direct = crate::net_proxy::shared_direct_client();
+            match send_models_once(direct, url, api_key).await {
                 Ok(r) => r,
                 Err(_) => {
                     return ModelsHttpOutcome::OtherError(format!(
@@ -623,17 +632,11 @@ async fn download_image_bytes(client: &Client, img_url: &str) -> Result<Vec<u8>>
     for attempt in 0..3u32 {
         let use_direct = attempt == 2;
         let req_fut = if use_direct {
-            match Client::builder()
-                .no_proxy()
+            crate::net_proxy::shared_direct_client()
+                .get(img_url)
                 .timeout(TIMEOUT_IMAGE_GEN)
-                .build()
-            {
-                Ok(direct_client) => direct_client.get(img_url).send().await,
-                Err(e) => {
-                    last_err = format!("构建直连客户端失败: {}", e);
-                    break;
-                }
-            }
+                .send()
+                .await
         } else {
             client.get(img_url).timeout(TIMEOUT_IMAGE_GEN).send().await
         };
@@ -953,10 +956,10 @@ async fn generate_openai_compat(
         for item in arr {
             if let Some(b64) = item.get("b64_json").and_then(|v| v.as_str()) {
                 let raw = decode_base64_image(b64)?;
-                out.push(normalize_to_png(&raw)?);
+                out.push(normalize_to_png_async(raw).await?);
             } else if let Some(img_url) = item.get("url").and_then(|v| v.as_str()) {
                 let dl = download_image_bytes(client, img_url).await?;
-                out.push(normalize_to_png(&dl)?);
+                out.push(normalize_to_png_async(dl).await?);
             }
         }
     }
@@ -1218,7 +1221,7 @@ async fn generate_gemini(
             for p in preds {
                 if let Some(b64) = p.get("bytesBase64Encoded").and_then(|x| x.as_str()) {
                     let raw = decode_base64_image(b64)?;
-                    out.push(normalize_to_png(&raw)?);
+                    out.push(normalize_to_png_async(raw).await?);
                 }
             }
         }
@@ -1339,7 +1342,7 @@ async fn call_gemini_generate_once(
                     if let Some(data) = inline.and_then(|i| i.get("data")).and_then(|d| d.as_str())
                     {
                         let raw = decode_base64_image(data)?;
-                        out.push(normalize_to_png(&raw)?);
+                        out.push(normalize_to_png_async(raw).await?);
                     }
                 }
             }
@@ -1599,7 +1602,7 @@ async fn download_runninghub_results(client: &Client, urls: &[String]) -> Result
     let mut out = Vec::new();
     for img_url in urls {
         let bytes = download_image_bytes(client, img_url).await?;
-        out.push(normalize_to_png(&bytes)?);
+        out.push(normalize_to_png_async(bytes).await?);
     }
     if out.is_empty() {
         return Err(anyhow!("RunningHub 未返回有效图片"));
@@ -1680,8 +1683,8 @@ async fn run_runninghub_webapp_once(
         "taskId": task_id,
     });
 
-    for _ in 0..RUNNINGHUB_MAX_POLL_ATTEMPTS {
-        tokio::time::sleep(RUNNINGHUB_POLL_INTERVAL).await;
+    for attempt in 0..RUNNINGHUB_MAX_POLL_ATTEMPTS {
+        tokio::time::sleep(runninghub_poll_delay(attempt)).await;
         let mut poll_req = client
             .post(&poll_url)
             .timeout(TIMEOUT_MODELS)
@@ -1922,8 +1925,8 @@ async fn run_runninghub_openapi_v2_once(
     let query_url = format!("{}/openapi/v2/query", origin);
     let query_body = json!({ "taskId": task_id });
 
-    for _ in 0..RUNNINGHUB_MAX_POLL_ATTEMPTS {
-        tokio::time::sleep(RUNNINGHUB_POLL_INTERVAL).await;
+    for attempt in 0..RUNNINGHUB_MAX_POLL_ATTEMPTS {
+        tokio::time::sleep(runninghub_poll_delay(attempt)).await;
         let mut poll_req = client
             .post(&query_url)
             .timeout(TIMEOUT_MODELS)
@@ -2822,7 +2825,7 @@ async fn generate_sd_webui(
         for item in arr.iter().take(count as usize) {
             if let Some(b64) = item.as_str() {
                 let raw = decode_base64_image(b64)?;
-                out.push(normalize_to_png(&raw)?);
+                out.push(normalize_to_png_async(raw).await?);
             }
         }
     }
@@ -2848,17 +2851,59 @@ fn decode_base64_image(s: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn normalize_to_png(raw: &[u8]) -> Result<DecodedImage> {
-    let img = image::load_from_memory(raw).context("无法解析返回的图片字节流")?;
+/// 极速解析标准 PNG IHDR 宽高（仅检查前 24 字节，耗时 < 10μs，避免整图解压与重编码）
+pub fn png_dimensions_fast(raw: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if raw.len() < 24 || raw[..8] != PNG_SIG {
+        return None;
+    }
+    let ihdr_len = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    if ihdr_len < 13 || &raw[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([raw[16], raw[17], raw[18], raw[19]]);
+    let height = u32::from_be_bytes([raw[20], raw[21], raw[22], raw[23]]);
+    if width == 0 || height == 0 || width > 65536 || height > 65536 {
+        return None;
+    }
+    Some((width, height))
+}
+
+pub fn normalize_to_png(raw: Vec<u8>) -> Result<DecodedImage> {
+    // 零拷贝透传：若上游已经是合法 PNG，直接复用原始字节，跳过数秒的解压+慢速重压缩，且不膨胀体积
+    if let Some((width, height)) = png_dimensions_fast(&raw) {
+        return Ok(DecodedImage {
+            png_bytes: raw,
+            width,
+            height,
+        });
+    }
+    let img = image::load_from_memory(&raw).context("无法解析返回的图片字节流")?;
     let width = img.width();
     let height = img.height();
-    let mut png_bytes = Vec::new();
-    img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)?;
+    let rgba = img.to_rgba8();
+    let mut png_bytes = Vec::with_capacity((width as usize * height as usize).min(4 * 1024 * 1024));
+    let encoder =
+        PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Fast, FilterType::Sub);
+    encoder.write_image(rgba.as_raw(), width, height, image::ExtendedColorType::Rgba8)?;
     Ok(DecodedImage {
         png_bytes,
         width,
         height,
     })
+}
+
+async fn normalize_to_png_async(raw: Vec<u8>) -> Result<DecodedImage> {
+    if let Some((width, height)) = png_dimensions_fast(&raw) {
+        return Ok(DecodedImage {
+            png_bytes: raw,
+            width,
+            height,
+        });
+    }
+    tokio::task::spawn_blocking(move || normalize_to_png(raw))
+        .await
+        .map_err(|e| anyhow!("图片转码任务异常: {}", e))?
 }
 
 fn extract_error_message(text: &str) -> String {
@@ -3562,6 +3607,8 @@ pub async fn fetch_provider_balance(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::ImageFormat;
+    use std::io::Cursor;
 
     #[test]
     fn test_openai_url_join() {

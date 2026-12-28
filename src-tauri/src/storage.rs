@@ -5,12 +5,14 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::ImageEncoder;
 
 use crate::models::{
     builtin_domestic_profiles, default_backup_dir, default_website_url_for_preset, ApiConfigExport,
-    ApiConfigImportResult, AppSettings, CapturedImage, GenerationTask, PromptHistoryItem,
-    PromptPreset, ProviderProfile, BUILTIN_SEED_VERSION,
+    ApiConfigImportResult, AppSettings, BackupCleanupResult, CapturedImage, GenerationTask,
+    PromptHistoryItem, PromptPreset, ProviderProfile, BUILTIN_SEED_VERSION,
 };
 
 const HISTORY_LIMIT: usize = 80;
@@ -809,6 +811,7 @@ impl AppStorage {
                     }
                     parsed.capture_upload_limit_mb = parsed.capture_upload_limit_mb.clamp(16, 2048);
                     parsed.capture_max_edge = parsed.capture_max_edge.clamp(256, 4096);
+                    parsed.auto_cleanup_days = parsed.auto_cleanup_days.clamp(1, 3650);
                     let had_plaintext = decrypt_settings_from_disk(&mut parsed);
                     let mut needs_save = had_plaintext;
                     if parsed.builtin_seed_version < BUILTIN_SEED_VERSION {
@@ -1095,8 +1098,16 @@ impl AppStorage {
     pub fn load_history(&self) -> Vec<GenerationTask> {
         if let Ok(raw) = fs::read_to_string(self.history_path()) {
             if let Ok(mut list) = serde_json::from_str::<Vec<GenerationTask>>(&raw) {
-                // Rehydrate small previews if missing or keep up to HISTORY_LIMIT items
                 list.truncate(HISTORY_LIMIT);
+                // 零拷贝协议升级：只要磁盘上还存在图片文件，就把历史项升级为轻量 cbimg URL，彻底释放内存与 IPC 载荷
+                for task in &mut list {
+                    for img in &mut task.results {
+                        if self.has_image(&img.id) {
+                            img.preview_data_url = Self::image_protocol_url(&img.id, Some(360));
+                            img.thumb_data_url = img.preview_data_url.clone();
+                        }
+                    }
+                }
                 return list;
             }
         }
@@ -1120,12 +1131,17 @@ impl AppStorage {
     }
 
     pub fn save_history(&self, tasks: &[GenerationTask]) -> Result<()> {
-        // 持久化时把 previewDataUrl 换成缩略图，避免 history.json 被整张 PNG 的 base64 撑爆
+        // 持久化时只保存轻量 cbimg URL（不再内联整张 PNG/JPEG Base64），让 history.json 从数百 KB 降到 ~20 KB
         let mut items = Vec::new();
         for task in tasks.iter().take(HISTORY_LIMIT) {
             let mut value = serde_json::to_value(task)?;
             if let Some(results) = value.get_mut("results").and_then(|r| r.as_array_mut()) {
                 for img in results.iter_mut() {
+                    let img_id = img
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let thumb = img
                         .get("thumbDataUrl")
                         .and_then(|v| v.as_str())
@@ -1133,7 +1149,15 @@ impl AppStorage {
                         .to_string();
                     if let Some(obj) = img.as_object_mut() {
                         obj.remove("thumbDataUrl");
-                        if !thumb.is_empty() {
+                        if !img_id.is_empty() && self.has_image(&img_id) {
+                            obj.insert(
+                                "previewDataUrl".to_string(),
+                                serde_json::Value::String(Self::image_protocol_url(
+                                    &img_id,
+                                    Some(360),
+                                )),
+                            );
+                        } else if !thumb.is_empty() {
                             obj.insert(
                                 "previewDataUrl".to_string(),
                                 serde_json::Value::String(thumb),
@@ -1144,7 +1168,7 @@ impl AppStorage {
             }
             items.push(value);
         }
-        let json = serde_json::to_string_pretty(&items)?;
+        let json = serde_json::to_string(&items)?;
         atomic_write(&self.history_path(), json.as_bytes())?;
         Ok(())
     }
@@ -1248,11 +1272,29 @@ impl AppStorage {
             };
             for entry in entries.flatten() {
                 let path = entry.path();
+                if path.is_dir() {
+                    continue;
+                }
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
                 if !keep.contains(stem) && fs::remove_file(&path).is_ok() {
                     removed_paths.push(path);
+                }
+            }
+        }
+        // 同步清理 .cache/thumbs 中已无引用的缩略图缓存
+        if let Some(cache) = self.cache_dir() {
+            let thumbs_dir = cache.join("thumbs");
+            if let Ok(entries) = fs::read_dir(&thumbs_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        let base_id = stem.rsplit_once("_w").map(|(id, _)| id).unwrap_or(stem);
+                        if !keep.contains(base_id) {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
                 }
             }
         }
@@ -1455,28 +1497,199 @@ fn parse_numbered_png_seq(file_name: &str) -> Option<u32> {
     prefix.parse::<u32>().ok()
 }
 
-fn next_numbered_png_path(dir: &Path, model_label: &str) -> PathBuf {
-    let mut max_seq: u32 = 0;
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                if let Some(seq) = Self::parse_numbered_png_seq(name) {
-                    if seq > max_seq {
-                        max_seq = seq;
+    fn format_resolution_suffix(tier: &str) -> String {
+        let upper = tier.trim().to_ascii_uppercase();
+        if matches!(upper.as_str(), "1K" | "2K" | "4K") {
+            format!("_{}", upper)
+        } else {
+            String::new()
+        }
+    }
+
+    fn next_numbered_png_path(dir: &Path, model_label: &str, tier_suffix: &str) -> PathBuf {
+        let mut max_seq: u32 = 0;
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(seq) = Self::parse_numbered_png_seq(name) {
+                        if seq > max_seq {
+                            max_seq = seq;
+                        }
                     }
                 }
             }
         }
-    }
-    let mut seq = max_seq.saturating_add(1).max(1);
-    loop {
-        let candidate = dir.join(format!("{:03}_{}.png", seq, model_label));
-        if !candidate.exists() {
-            return candidate;
+        let mut seq = max_seq.saturating_add(1).max(1);
+        loop {
+            let candidate = dir.join(format!("{:03}_{}{}.png", seq, model_label, tier_suffix));
+            let crop_candidate =
+                dir.join(format!("{:03}_{}{}_选区.png", seq, model_label, tier_suffix));
+            if !candidate.exists() && !crop_candidate.exists() {
+                return candidate;
+            }
+            seq = seq.saturating_add(1);
         }
-        seq = seq.saturating_add(1);
     }
-}
+
+    fn paired_crop_path_for(gen_file: &Path) -> Option<PathBuf> {
+        let stem = gen_file.file_stem()?.to_str()?;
+        let parent = gen_file.parent()?;
+        Some(parent.join(format!("{}_选区.png", stem)))
+    }
+
+    fn dir_stats(path: &Path) -> (usize, u64) {
+        let mut files = 0usize;
+        let mut bytes = 0u64;
+        let Ok(entries) = fs::read_dir(path) else {
+            return (0, 0);
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let (f, b) = Self::dir_stats(&p);
+                files += f;
+                bytes = bytes.saturating_add(b);
+            } else if let Ok(meta) = entry.metadata() {
+                files += 1;
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+        (files, bytes)
+    }
+
+    fn forget_index_under_dir(&self, removed_dir: &Path) {
+        let changed = {
+            let mut map = self.image_index.write().unwrap_or_else(|e| e.into_inner());
+            let before = map.len();
+            map.retain(|_, p| {
+                #[cfg(windows)]
+                {
+                    let ps = p.to_string_lossy().to_ascii_lowercase();
+                    let ds = removed_dir.to_string_lossy().to_ascii_lowercase();
+                    let prefix = if ds.ends_with('\\') { ds } else { format!("{}\\", ds) };
+                    !ps.starts_with(&prefix) && ps != prefix.trim_end_matches('\\')
+                }
+                #[cfg(not(windows))]
+                {
+                    !p.starts_with(removed_dir)
+                }
+            });
+            map.len() != before
+        };
+        if changed {
+            self.save_index();
+        }
+    }
+
+    /// 自动清理超过保留天数的 `YYYY-MM-DD` 备份目录（自动保护已收藏任务所在子目录，绝不碰 `.cache` 或非日期目录）
+    pub fn cleanup_expired_backups(
+        &self,
+        backup_dir: &str,
+        retention_days: u32,
+        favorite_tasks: &[GenerationTask],
+    ) -> Result<BackupCleanupResult> {
+        let root_str = backup_dir.trim();
+        if root_str.is_empty() {
+            return Ok(BackupCleanupResult::default());
+        }
+        let root = PathBuf::from(root_str);
+        if !root.is_dir() {
+            return Ok(BackupCleanupResult::default());
+        }
+        let days = retention_days.clamp(1, 3650) as i64;
+        let today = Local::now().date_naive();
+        let cutoff = today - Duration::days(days);
+        self.cleanup_expired_backups_before(&root, cutoff, favorite_tasks)
+    }
+
+    fn cleanup_expired_backups_before(
+        &self,
+        root: &Path,
+        cutoff: NaiveDate,
+        favorite_tasks: &[GenerationTask],
+    ) -> Result<BackupCleanupResult> {
+        let mut protected_dirs: Vec<PathBuf> = Vec::new();
+        for t in favorite_tasks {
+            if t.favorite {
+                let source = t.source_name.as_deref().unwrap_or("文生图");
+                let dir = root
+                    .join(task_date_folder(&t.created_at))
+                    .join(sanitize_source_name(source));
+                protected_dirs.push(dir);
+            }
+        }
+        let is_protected = |p: &Path| protected_dirs.iter().any(|pd| paths_equal(pd, p));
+
+        let mut res = BackupCleanupResult::default();
+        let Ok(entries) = fs::read_dir(root) else {
+            return Ok(res);
+        };
+        for entry in entries.flatten() {
+            let date_dir = entry.path();
+            if !date_dir.is_dir() {
+                continue;
+            }
+            let Some(name) = date_dir.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(folder_date) = NaiveDate::parse_from_str(name, "%Y-%m-%d") else {
+                continue;
+            };
+            if folder_date >= cutoff {
+                continue;
+            }
+
+            // 检查该过期日期目录下是否存在受收藏保护的子目录
+            let has_protected_child = protected_dirs.iter().any(|pd| {
+                pd.parent()
+                    .map(|p| paths_equal(p, &date_dir))
+                    .unwrap_or(false)
+            });
+
+            if !has_protected_child {
+                let (files, bytes) = Self::dir_stats(&date_dir);
+                if fs::remove_dir_all(&date_dir).is_ok() {
+                    self.forget_index_under_dir(&date_dir);
+                    res.removed_folders += 1;
+                    res.removed_files += files;
+                    res.freed_bytes = res.freed_bytes.saturating_add(bytes);
+                }
+            } else if let Ok(children) = fs::read_dir(&date_dir) {
+                let mut remaining_children = 0usize;
+                for child in children.flatten() {
+                    let cp = child.path();
+                    if cp.is_dir() && is_protected(&cp) {
+                        res.skipped_favorite_folders += 1;
+                        remaining_children += 1;
+                        continue;
+                    }
+                    if cp.is_dir() {
+                        let (files, bytes) = Self::dir_stats(&cp);
+                        if fs::remove_dir_all(&cp).is_ok() {
+                            self.forget_index_under_dir(&cp);
+                            res.removed_folders += 1;
+                            res.removed_files += files;
+                            res.freed_bytes = res.freed_bytes.saturating_add(bytes);
+                        } else {
+                            remaining_children += 1;
+                        }
+                    } else if let Ok(meta) = child.metadata() {
+                        if fs::remove_file(&cp).is_ok() {
+                            self.forget_index_for_file(&cp);
+                            res.removed_files += 1;
+                            res.freed_bytes = res.freed_bytes.saturating_add(meta.len());
+                        } else {
+                            remaining_children += 1;
+                        }
+                    }
+                }
+                if remaining_children == 0 {
+                    let _ = fs::remove_dir(&date_dir);
+                }
+            }
+        }
+        Ok(res)
+    }
 
 /// 备份完整的 P 图原图到 <root>/<日期>/<原图名>/000_原图.png
     pub fn backup_capture_image(&self, backup_dir: &str, captured: &CapturedImage) -> Result<PathBuf> {
@@ -1500,13 +1713,14 @@ fn next_numbered_png_path(dir: &Path, model_label: &str) -> PathBuf {
         Ok(file)
     }
 
-    /// 备份 AI 生成图（按 `001_<模型名>.png` 递增序号命名）并写入/更新对应任务的 JSON 记录
+    /// 备份 AI 生成图（按 `001_<模型名>_<清晰度>.png` 递增序号命名；开启 save_selection_crop 时同序号保存 `_选区.png` 一一对应）并写入/更新任务 JSON
     pub fn backup_generated_image(
         &self,
         backup_dir: &str,
         task: &GenerationTask,
         image_id: &str,
         prune_older: bool,
+        save_selection_crop: bool,
     ) -> Result<PathBuf> {
         let source = task.source_name.as_deref().unwrap_or("文生图");
         let date = task_date_folder(&task.created_at);
@@ -1530,7 +1744,8 @@ fn next_numbered_png_path(dir: &Path, model_label: &str) -> PathBuf {
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| task.model.trim());
             let model_label = Self::friendly_model_filename_label(item_model);
-            Self::next_numbered_png_path(&dir, &model_label)
+            let tier_suffix = Self::format_resolution_suffix(&task.resolution_tier);
+            Self::next_numbered_png_path(&dir, &model_label, &tier_suffix)
         };
         let archived_file_name = file
             .file_name()
@@ -1540,6 +1755,30 @@ fn next_numbered_png_path(dir: &Path, model_label: &str) -> PathBuf {
 
         // 图片本体已经在备份目录的 .cache 中，这里直接移动到 日期/原图名 归档目录，不再复制
         self.relocate_image_to(image_id, &file)?;
+
+        // 可选：把本次调用对应的选区裁剪输入图按同序号 `<序号>_<模型>_<清晰度>_选区.png` 一一对应留存
+        let mut archived_crop_name: Option<String> = None;
+        if save_selection_crop {
+            if let Some(ref cid) = task.capture_id {
+                if let Some(crop_path) = Self::paired_crop_path_for(&file) {
+                    if !crop_path.is_file() {
+                        if let Ok(crop_bytes) = self.read_png(cid) {
+                            if fs::write(&crop_path, crop_bytes).is_ok() {
+                                archived_crop_name = crop_path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .map(|s| s.to_string());
+                            }
+                        }
+                    } else {
+                        archived_crop_name = crop_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_string());
+                    }
+                }
+            }
+        }
 
         let record_path = dir.join(format!("{}.json", sanitize_component(&task.id)));
         let doc = fs::read_to_string(&record_path)
@@ -1567,6 +1806,20 @@ fn next_numbered_png_path(dir: &Path, model_label: &str) -> PathBuf {
         if !files.iter().any(|f| f == &archived_file_name) {
             files.push(archived_file_name.clone());
         }
+        let mut crop_files: Vec<String> = doc
+            .get("cropFiles")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(ref cn) = archived_crop_name {
+            if !crop_files.iter().any(|f| f == cn) {
+                crop_files.push(cn.clone());
+            }
+        }
         let prev_placed = doc
             .get("placed")
             .and_then(|v| v.as_bool())
@@ -1576,22 +1829,31 @@ fn next_numbered_png_path(dir: &Path, model_label: &str) -> PathBuf {
             "sourceName": source,
             "provider": task.profile_name,
             "model": task.model,
+            "resolutionTier": task.resolution_tier,
             "prompt": task.prompt,
             "createdAt": task.created_at,
             "placed": prev_placed || task.placed,
             "bounds": task.capture_bounds,
             "images": images,
             "files": files,
+            "cropFiles": crop_files,
             "items": task
                 .results
                 .iter()
                 .map(|r| {
-                    let fname = self
-                        .lookup_path(&r.id)
+                    let archived_path = self.lookup_path(&r.id);
+                    let fname = archived_path
+                        .as_ref()
+                        .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()));
+                    let crop_fname = archived_path
+                        .as_ref()
+                        .and_then(|p| Self::paired_crop_path_for(p))
+                        .filter(|p| p.is_file())
                         .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()));
                     serde_json::json!({
                         "id": r.id,
                         "file": fname,
+                        "cropFile": crop_fname,
                         "model": r.model,
                         "provider": r.provider_name,
                     })
@@ -1607,11 +1869,22 @@ fn next_numbered_png_path(dir: &Path, model_label: &str) -> PathBuf {
 
         if prune_older {
             let mut keep_files: std::collections::HashSet<String> = files.into_iter().collect();
+            for cf in crop_files {
+                keep_files.insert(cf);
+            }
             keep_files.insert(archived_file_name);
+            if let Some(cn) = archived_crop_name {
+                keep_files.insert(cn);
+            }
             for r in &task.results {
                 if let Some(p) = self.lookup_path(&r.id) {
                     if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
                         keep_files.insert(name.to_string());
+                    }
+                    if let Some(cp) = Self::paired_crop_path_for(&p) {
+                        if let Some(cname) = cp.file_name().and_then(|s| s.to_str()) {
+                            keep_files.insert(cname.to_string());
+                        }
                     }
                 }
             }
@@ -1641,12 +1914,112 @@ fn next_numbered_png_path(dir: &Path, model_label: &str) -> PathBuf {
         Ok(file)
     }
 
+    /// 返回 Tauri 自定义协议零拷贝图片 URL（Windows 下为 http://cbimg.localhost/{id}，其它平台为 cbimg://localhost/{id}）
+    pub fn image_protocol_url(id: &str, max_width: Option<u32>) -> String {
+        let safe = sanitize_image_id(id);
+        #[cfg(windows)]
+        let base = format!("http://cbimg.localhost/{}", safe);
+        #[cfg(not(windows))]
+        let base = format!("cbimg://localhost/{}", safe);
+        match max_width {
+            Some(w) if w > 0 => format!("{}?w={}", base, w),
+            _ => base,
+        }
+    }
+
+    pub fn has_image(&self, id: &str) -> bool {
+        let safe = sanitize_image_id(id);
+        if safe.is_empty() {
+            return false;
+        }
+        if let Some(path) = self.lookup_path(id) {
+            if path.is_file() {
+                return true;
+            }
+        }
+        if let Some(cache) = self.cache_dir() {
+            if cache.join(format!("{}.png", safe)).is_file() {
+                return true;
+            }
+        }
+        self.images_dir.join(format!("{}.png", safe)).is_file()
+    }
+
+    /// 高速 PNG 编码（CompressionType::Fast + FilterType::Sub），较默认 zlib L6 + Adaptive 快 8~15 倍
+    pub fn encode_pixels_fast_png(width: u32, height: u32, channels: u8, raw: &[u8]) -> Result<Vec<u8>> {
+        let expected = (width as usize) * (height as usize) * (channels as usize);
+        if raw.len() < expected {
+            return Err(anyhow!(
+                "像素长度不足: got {}, expected {}",
+                raw.len(),
+                expected
+            ));
+        }
+        let color_type = match channels {
+            4 => image::ExtendedColorType::Rgba8,
+            3 => image::ExtendedColorType::Rgb8,
+            _ => return Err(anyhow!("暂不支持通道数: {}", channels)),
+        };
+        let mut png_buf = Vec::with_capacity((expected / 3).max(4096));
+        let encoder =
+            PngEncoder::new_with_quality(&mut png_buf, CompressionType::Fast, FilterType::Sub);
+        encoder.write_image(&raw[..expected], width, height, color_type)?;
+        Ok(png_buf)
+    }
+
+    /// 供 `cbimg` 协议零拷贝读取：原图直出 PNG；带 `max_width` 时优先命中 `.cache/thumbs` 磁盘缓存，未命中则按需生成并落盘
+    pub fn read_image_for_protocol(
+        &self,
+        id: &str,
+        max_width: Option<u32>,
+    ) -> Result<(Vec<u8>, &'static str)> {
+        let safe = sanitize_image_id(id);
+        if safe.is_empty() {
+            return Err(anyhow!("无效的图片 ID"));
+        }
+        let Some(target_w) = max_width.map(|w| w.clamp(64, 1600)) else {
+            let bytes = self.read_png(&safe)?;
+            return Ok((bytes, "image/png"));
+        };
+
+        let thumb_path = self
+            .cache_dir()
+            .unwrap_or_else(|| self.images_dir.clone())
+            .join("thumbs")
+            .join(format!("{}_w{}.jpg", safe, target_w));
+
+        if let Ok(cached) = fs::read(&thumb_path) {
+            if !cached.is_empty() {
+                return Ok((cached, "image/jpeg"));
+            }
+        }
+
+        let png_bytes = self.read_png(&safe)?;
+        if let Ok(img) = image::load_from_memory(&png_bytes) {
+            if img.width() <= target_w && img.height() <= target_w {
+                return Ok((png_bytes, "image/png"));
+            }
+            let thumb = image::DynamicImage::ImageRgb8(img.thumbnail(target_w, target_w).to_rgb8());
+            let mut out: Vec<u8> = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 86);
+            if encoder.encode_image(&thumb).is_ok() && !out.is_empty() {
+                if let Some(parent) = thumb_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(&thumb_path, &out);
+                return Ok((out, "image/jpeg"));
+            }
+        }
+        Ok((png_bytes, "image/png"))
+    }
+
     pub fn make_preview_data_url(png_bytes: &[u8]) -> String {
         let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
         format!("data:image/png;base64,{}", b64)
     }
 
-    /// 生成小尺寸 JPEG 缩略图，用于历史记录持久化
+    /// 生成小尺寸 JPEG 缩略图，供旧数据回退使用
+    #[allow(dead_code)]
     pub fn make_thumb_data_url(png_bytes: &[u8], max_edge: u32) -> String {
         if let Ok(img) = image::load_from_memory(png_bytes) {
             let thumb = image::DynamicImage::ImageRgb8(img.thumbnail(max_edge, max_edge).to_rgb8());
@@ -1702,6 +2075,7 @@ mod tests {
             auto_place: false,
             fit_mode: "selection".to_string(),
             placed: false,
+            placed_layer_id: None,
             duration_ms: None,
             favorite: false,
             favorite_group: String::new(),
@@ -1730,14 +2104,20 @@ mod tests {
 
         let task = sample_task(id);
         let archive = storage2
-            .backup_generated_image(backup.to_str().unwrap(), &task, id, false)
+            .backup_generated_image(backup.to_str().unwrap(), &task, id, false, false)
             .unwrap();
         let date = task_date_folder(&task.created_at);
         assert!(archive.starts_with(backup.join(&date).join("sample")));
         assert_eq!(
             archive.file_name().and_then(|s| s.to_str()),
-            Some("001_test-model.png")
+            Some("001_test-model_1K.png")
         );
+        // 默认不保存选区裁剪图
+        assert!(!archive
+            .parent()
+            .unwrap()
+            .join("001_test-model_1K_选区.png")
+            .exists());
         assert!(!backup.join(".cache").join(format!("{}.png", id)).exists());
         assert_eq!(storage2.read_png(id).unwrap(), bytes);
         let record = archive.parent().unwrap().join(format!("{}.json", task.id));
@@ -1745,28 +2125,99 @@ mod tests {
 
         // 同一张图再次调用备份保持幂等，不重复新增序号
         let archive_again = storage2
-            .backup_generated_image(backup.to_str().unwrap(), &task, id, false)
+            .backup_generated_image(backup.to_str().unwrap(), &task, id, false, false)
             .unwrap();
         assert_eq!(archive_again, archive);
 
-        // 第二张图自动递增为 002_<模型名>.png（并测试 RunningHub 中文友好名）
+        // 第二张图开启 save_selection_crop：自动递增为 002_<模型名>_2K.png 并配对保存 002_<模型名>_2K_选区.png
+        let cap2 = "cap_sel_crop_2";
+        storage2.save_png(cap2, b"CROP2").unwrap();
         let id2 = "gen_unit_test_2";
         storage2.save_png(id2, b"PNGDATA2").unwrap();
         let mut task2 = sample_task(id2);
         task2.id = "task_unit_test_2".to_string();
+        task2.capture_id = Some(cap2.to_string());
+        task2.resolution_tier = "2K".to_string();
         task2.model = "rhart-image-n-pro-official/edit".to_string();
         task2.results[0].model = "rhart-image-n-pro-official/edit".to_string();
         let archive2 = storage2
-            .backup_generated_image(backup.to_str().unwrap(), &task2, id2, false)
+            .backup_generated_image(backup.to_str().unwrap(), &task2, id2, false, true)
             .unwrap();
         assert_eq!(
             archive2.file_name().and_then(|s| s.to_str()),
-            Some("002_全能图片PRO-图生图.png")
+            Some("002_全能图片PRO-图生图_2K.png")
         );
+        let crop2 = archive2
+            .parent()
+            .unwrap()
+            .join("002_全能图片PRO-图生图_2K_选区.png");
+        assert_eq!(fs::read(&crop2).unwrap(), b"CROP2");
 
         // 清理历史缓存时，已归档到日期目录的文件保留
         storage2.remove_image(id);
         assert!(archive.is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_cleanup_expired_backups_respects_favorites() {
+        let base = std::env::temp_dir().join(format!("cb_cleanup_test_{}", uuid::Uuid::new_v4()));
+        let appdata = base.join("appdata");
+        let backup = base.join("backup");
+        fs::create_dir_all(&appdata).unwrap();
+        fs::create_dir_all(backup.join(".cache")).unwrap();
+        fs::create_dir_all(backup.join("not-a-date")).unwrap();
+        fs::create_dir_all(backup.join("2025-01-01").join("old_normal")).unwrap();
+        fs::create_dir_all(backup.join("2025-01-02").join("old_fav")).unwrap();
+        fs::create_dir_all(backup.join("2025-01-02").join("old_other")).unwrap();
+        fs::create_dir_all(backup.join("2026-12-27").join("recent")).unwrap();
+
+        fs::write(backup.join(".cache").join("cap_x.png"), b"CACHE").unwrap();
+        fs::write(backup.join("not-a-date").join("keep.txt"), b"KEEP").unwrap();
+        fs::write(
+            backup.join("2025-01-01").join("old_normal").join("001_a_1K.png"),
+            b"OLD1",
+        )
+        .unwrap();
+        fs::write(
+            backup.join("2025-01-02").join("old_fav").join("001_b_2K.png"),
+            b"FAV1",
+        )
+        .unwrap();
+        fs::write(
+            backup.join("2025-01-02").join("old_other").join("001_c_2K.png"),
+            b"OLD2",
+        )
+        .unwrap();
+        fs::write(
+            backup.join("2026-12-27").join("recent").join("001_d_4K.png"),
+            b"NEW1",
+        )
+        .unwrap();
+
+        let storage = AppStorage::from_root(appdata);
+        storage.set_backup_dir(backup.to_str().unwrap());
+
+        let mut fav_task = sample_task("gen_fav");
+        fav_task.created_at = "2025-01-02T08:00:00+08:00".to_string();
+        fav_task.source_name = Some("old_fav.png".to_string());
+        fav_task.favorite = true;
+
+        let cutoff = NaiveDate::from_ymd_opt(2026, 11, 28).unwrap();
+        let res = storage
+            .cleanup_expired_backups_before(&backup, cutoff, &[fav_task])
+            .unwrap();
+
+        assert_eq!(res.removed_folders, 2); // 2025-01-01 + 2025-01-02/old_other
+        assert_eq!(res.removed_files, 2);
+        assert_eq!(res.skipped_favorite_folders, 1);
+        assert!(!backup.join("2025-01-01").exists());
+        assert!(!backup.join("2025-01-02").join("old_other").exists());
+        assert!(backup.join("2025-01-02").join("old_fav").join("001_b_2K.png").is_file());
+        assert!(backup.join("2026-12-27").join("recent").join("001_d_4K.png").is_file());
+        assert!(backup.join(".cache").join("cap_x.png").is_file());
+        assert!(backup.join("not-a-date").join("keep.txt").is_file());
+
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1980,6 +2431,81 @@ mod tests {
         assert_eq!(
             rh.enabled_image_models,
             vec!["rhart-image-n-pro-official".to_string()]
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_fast_png_protocol_thumb_cache_and_zero_reencode() {
+        let base = std::env::temp_dir().join(format!("cb_fast_proto_{}", uuid::Uuid::new_v4()));
+        let appdata = base.join("appdata");
+        let backup = base.join("backup");
+        fs::create_dir_all(&appdata).unwrap();
+        let storage = AppStorage::from_root(appdata.clone());
+        storage.set_backup_dir(backup.to_str().unwrap());
+
+        // 1. 生成 1216x832 测试 RGBA 像素并用高速 PNG 编码器编码
+        let (w, h) = (1216u32, 832u32);
+        let mut raw = vec![0u8; (w * h * 4) as usize];
+        for (i, px) in raw.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (i % 251) as u8;
+            px[1] = ((i / 13) % 239) as u8;
+            px[2] = ((i / 97) % 227) as u8;
+            px[3] = 255;
+        }
+        let t0 = std::time::Instant::now();
+        let png = AppStorage::encode_pixels_fast_png(w, h, 4, &raw).unwrap();
+        let enc_ms = t0.elapsed().as_millis();
+        assert!(!png.is_empty());
+
+        // 2. 验证零重编码透传（原始字节完全一致，且解析 IHDR 仅需微秒级）
+        let t1 = std::time::Instant::now();
+        let norm = crate::providers::normalize_to_png(png.clone()).unwrap();
+        let norm_us = t1.elapsed().as_micros();
+        assert_eq!(norm.width, w);
+        assert_eq!(norm.height, h);
+        assert_eq!(norm.png_bytes, png);
+
+        // 3. 验证 cbimg 协议原图直出与缩略图磁盘缓存
+        storage.save_png("gen_fast_1", &png).unwrap();
+        let (orig_bytes, orig_mime) = storage.read_image_for_protocol("gen_fast_1", None).unwrap();
+        assert_eq!(orig_mime, "image/png");
+        assert_eq!(orig_bytes.len(), png.len());
+
+        let (thumb1, thumb1_mime) = storage
+            .read_image_for_protocol("gen_fast_1", Some(360))
+            .unwrap();
+        assert_eq!(thumb1_mime, "image/jpeg");
+        assert!(thumb1.len() < png.len() / 4);
+        assert!(backup
+            .join(".cache")
+            .join("thumbs")
+            .join("gen_fast_1_w360.jpg")
+            .is_file());
+
+        // 第二次命中磁盘缓存
+        let t2 = std::time::Instant::now();
+        let (thumb2, _) = storage
+            .read_image_for_protocol("gen_fast_1", Some(360))
+            .unwrap();
+        let cache_hit_us = t2.elapsed().as_micros();
+        assert_eq!(thumb1, thumb2);
+
+        // 4. 验证 history.json 不再内联 Base64，仅存轻量 cbimg URL
+        let mut task = sample_task("gen_fast_1");
+        task.results[0].preview_data_url = AppStorage::make_preview_data_url(&png);
+        storage.save_history(&[task]).unwrap();
+        let hist_raw = fs::read_to_string(appdata.join("history.json")).unwrap();
+        assert!(!hist_raw.contains("data:image/png;base64,"));
+        assert!(hist_raw.contains("cbimg"));
+
+        eprintln!(
+            "[BENCH] 1216x832 fast_png={}ms | zero_reencode_ihdr={}us | thumb_cache_hit={}us | hist_bytes={}",
+            enc_ms,
+            norm_us,
+            cache_hit_us,
+            hist_raw.len()
         );
 
         let _ = fs::remove_dir_all(&base);

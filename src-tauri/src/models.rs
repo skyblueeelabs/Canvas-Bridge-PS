@@ -8,6 +8,10 @@ fn default_capture_upload_limit_mb() -> u32 {
     128
 }
 
+fn default_auto_cleanup_days() -> u32 {
+    30
+}
+
 pub const DEFAULT_FAVORITE_GROUP: &str = "默认收藏";
 
 fn default_favorite_groups() -> Vec<String> {
@@ -433,6 +437,18 @@ pub struct AppSettings {
     /// 仅保留最近一轮生成的备份图片（清理同原图的旧轮次）
     #[serde(default)]
     pub keep_latest_only: bool,
+    /// 可选：保存选区裁剪输入图并与每张 AI 生成图同序号一一对应（默认关闭）
+    #[serde(default)]
+    pub save_selection_crop: bool,
+    /// 可选：Photoshop 选区变化停顿后自动在后台静默预捕获（默认关闭）
+    #[serde(default)]
+    pub auto_capture_on_selection: bool,
+    /// 是否自动清理超过保留天数的旧备份目录（默认开启）
+    #[serde(default = "default_true")]
+    pub auto_cleanup_enabled: bool,
+    /// 自动清理保留天数（默认 30 天，范围 1~3650）
+    #[serde(default = "default_auto_cleanup_days")]
+    pub auto_cleanup_days: u32,
     /// 已内置预设的版本，用于老配置一次性补充新增内建供应商
     #[serde(default)]
     pub builtin_seed_version: u32,
@@ -561,6 +577,10 @@ impl Default for AppSettings {
             save_ai_images: true,
             keep_placed_only: false,
             keep_latest_only: false,
+            save_selection_crop: false,
+            auto_capture_on_selection: false,
+            auto_cleanup_enabled: true,
+            auto_cleanup_days: default_auto_cleanup_days(),
             builtin_seed_version: BUILTIN_SEED_VERSION,
             auto_check_update: true,
             update_source: default_update_source(),
@@ -574,7 +594,7 @@ impl Default for AppSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectionBounds {
     pub left: i32,
@@ -585,7 +605,7 @@ pub struct SelectionBounds {
     pub height: i32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PsDocSnapshot {
     pub has_document: bool,
@@ -804,6 +824,8 @@ pub struct GenerationTask {
     pub auto_place: bool,
     pub fit_mode: String,
     pub placed: bool,
+    #[serde(default)]
+    pub placed_layer_id: Option<i64>,
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub favorite: bool,
@@ -860,6 +882,15 @@ pub struct FetchModelsResult {
     pub total: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupCleanupResult {
+    pub removed_folders: usize,
+    pub removed_files: usize,
+    pub freed_bytes: u64,
+    pub skipped_favorite_folders: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
