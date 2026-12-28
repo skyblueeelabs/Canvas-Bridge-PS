@@ -1,5 +1,14 @@
 # 更新日志
 
+## 0.1.3
+
+- **修复 Windows 系统代理实时跟随**：补全 `reqwest` 的 `system-proxy` / `socks` / `http2` 特性并新增实时读取 Windows 注册表系统代理的动态连接池，解决部分电脑开启 Clash / v2rayN「系统代理」后桌面端未走代理的问题；支持不重启软件热切换代理，并在「设置 → 网络与更新」新增「跟随系统代理 / 直连 / 自定义代理」切换与实时通道检测。
+- **修复 Tokeness Banana 模型报错与余额显示**：OpenAI 兼容渠道调用 `gemini*` / `*banana*` 模型时自动走 Gemini `/v1beta/models/{model}:generateContent` 原生透传（彻底解决 `image edits are not supported on gemini channels` 报错，并解锁 2K/4K 档位与选区比例匹配）；Tokeness 及同类 NewAPI / OneAPI 中转余额自动读取 `/api/status` 汇率折算为人民币（明细保留原美元与汇率）；同时新增 RunningHub 域名自动纠偏与 Tokeness 国内 IP 合规过滤提示。
+- **全渠道 1K / 2K / 4K 清晰度真正生效与真实像素展示**：补齐 OpenAI 兼容渠道在默认 `auto` 比例下选 `2K / 4K` 自动按选区实际比例计算高分辨率 `size`（含不支持大尺寸自动降级重试），为官方 `gpt-image-1` 映射合法尺寸表与原生 `quality`（`medium` / `high`）；同时每张生成图左下角与日志直接展示实际返回像素尺寸。
+- **本地 SD WebUI / Forge 专业参数与多 LoRA 支持**：新增一键同步本机 SD 资源（LoRA / 采样器 / 调度器 / VAE / 放大算法），支持多 LoRA 叠加与独立权重滑块自动注入提示词，新增重绘幅度快捷档、采样器、常用负向词一键填充，以及「高级」折叠区（调度器、CLIP 跳过层、随机种子、VAE、图生图缩放模式与文生图高清修复 Hires.fix）。
+- **回贴图层自动置于当前选中图层正上方**：修复 Photoshop UXP 桥接插件 `bridge.js`，回贴图片在保持 0 px 位置、大小、透明度与混合模式完全不变的前提下，自动归位到当前选中图层正上方（含同图层组内），不影响其他图层。
+- **图片备份按序号 + 模型名直观归档**：备份文件夹内原图固定命名为 `000_原图.png`，AI 生成图按 `001_<模型名>.png`、`002_<模型名>.png` 递增序号保存（RunningHub 自动映射中文名，本地 SD 自动去除冗余后缀）。
+
 ## 0.1.2
 
 - **新增 RunningHub 与本地 SD WebUI / Forge 支持**：内置 RunningHub（支持 OpenAPI v2 官方生图端点、中文模型名 + 英文路径展示、以及可选 `webappId` AI 应用模式）与本地 Stable Diffusion WebUI / Forge（`--api` 免 Key 直连、自动绕过系统代理、内置重绘幅度 / 步数 / CFG / 反向提示词调节面板）。
