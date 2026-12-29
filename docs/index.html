@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Canvas Bridge PS — 给 PS 修图师和同好做的 AI 局部修图小伴侣</title>
+  <title>Canvas Bridge PS — 纯本地开源 Photoshop AI 桥接工具（不卖 API · 提供手脚）</title>
   <meta
     name="description"
-    content="面向 Cosplay 后期修图师、人像摄影、插画与日常 P 图玩家的 Photoshop AI 伴侣：框选局部改色去杂物、0 像素误差回贴图层、锁形保边不换脸、收藏分组随手复用，自带 Key 免费用。"
+    content="纯本地开源（AGPL-3.0）的 Photoshop AI 桥接工具：不卖 API、不抽水，只为 PS 装上精准的手脚（选区捕获、0px 回贴、帧级跟随、144Hz 对比），大脑由你自带云端 API 或本地 SD 自由接入。"
   />
   <link rel="icon" type="image/png" href="./assets/icon.png" />
   <script>
@@ -31,7 +31,7 @@
         <img src="./assets/icon.png" alt="Canvas Bridge PS" class="brand-icon" />
         <span class="brand-text">
           <strong>Canvas Bridge PS</strong>
-          <span class="ver-badge" id="navVersion">v0.1.1</span>
+          <span class="ver-badge" id="navVersion">v0.1.3</span>
         </span>
       </a>
       <nav class="nav-links" aria-label="主导航">
@@ -53,7 +53,7 @@
         </button>
         <a
           id="navDownloadBtn"
-          href="https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases/download/v0.1.1/Canvas-Bridge-PS_0.1.1_x64-setup.exe"
+          href="https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases/download/v0.1.3/Canvas-Bridge-PS_0.1.3_x64-setup.exe"
           class="btn btn-primary btn-sm"
         >
           免费下载
@@ -68,7 +68,7 @@
       <div class="container hero-inner">
         <div class="eyebrow">
           <span class="dot-live"></span>
-          <span>给 Coser 后期 / 人像摄影 / 插画 P 图党做的轻量 PS 小伴侣 · 自带 Key 无抽成</span>
+          <span>AGPL-3.0 纯本地开源工具 · 不卖 API 不抽成 · 只给 PS 装「手脚」，大脑自由接云端或本地 SD</span>
         </div>
 
         <h1 class="hero-title">
@@ -76,32 +76,32 @@
         </h1>
 
         <p class="hero-subtitle">
-          不用来回导图、不用自己对齐缩放、也不必担心挡住图层面板。不管是清 Coser 假发碎毛与漫展穿帮、给美甲/饰品局部换色，还是修人像杂物和光影细节——在 PS 里框一下，AI 改完直接严丝合缝贴成新图层。
+          Canvas Bridge PS 不做云端中转、不卖积分，只做把 Photoshop 画布与 AI 算力无缝连起来的本地「手脚」——选区捕获、0px 闭环回贴到当前图层上方、帧级跟随与 144Hz 眨眼对比全部本地完成；「大脑」由你自带云端 API（OpenAI / Gemini / 国产大模型 / RunningHub / 兼容中转）或本地 SD WebUI 自由决定。
         </p>
 
         <div class="hero-actions">
           <a
             id="btnGiteeDownload"
-            href="https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases/download/v0.1.1/Canvas-Bridge-PS_0.1.1_x64-setup.exe"
+            href="https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases/download/v0.1.3/Canvas-Bridge-PS_0.1.3_x64-setup.exe"
             class="btn btn-primary btn-lg"
           >
             <span>⚡ 国内直连下载（Gitee）</span>
-            <span class="btn-sub" id="giteeVerLabel">v0.1.1 · ~4.5 MB</span>
+            <span class="btn-sub" id="giteeVerLabel">v0.1.3 · ~4.5 MB</span>
           </a>
           <a
             id="btnGithubDownload"
-            href="https://github.com/skyblueeelabs/Canvas-Bridge-PS/releases/latest/download/Canvas-Bridge-PS_0.1.1_x64-setup.exe"
+            href="https://github.com/skyblueeelabs/Canvas-Bridge-PS/releases/latest/download/Canvas-Bridge-PS_0.1.3_x64-setup.exe"
             class="btn btn-secondary btn-lg"
           >
-            <span>↓ GitHub 下载</span>
-            <span class="btn-sub" id="githubSizeLabel">Windows x64</span>
+            <span>↓ GitHub 开源下载</span>
+            <span class="btn-sub" id="githubSizeLabel">AGPL-3.0 · Windows x64</span>
           </a>
         </div>
 
         <div class="hero-meta">
-          <span>✓ 支持 Photoshop 2025 / 26.0+（不挑正版，有 UXP 就能用）</span>
-          <span>✓ 无需管理员权限，默认装在 D 盘不塞爆 C 盘</span>
-          <span>✓ 软件内自动更新，换电脑也能一键导出 API</span>
+          <span>✓ 纯工具不卖 API：支持云端自带 Key / RunningHub / 本地 SD WebUI（实验性）</span>
+          <span>✓ 支持 Windows Photoshop 2025 / 26.0+（保留 UXP 即可）</span>
+          <span>✓ 部分内置厂商与本地 SD 仍在持续实测完善，欢迎提 Issue 共建</span>
         </div>
 
         <!-- Real App Screenshot Hero -->
@@ -338,7 +338,7 @@
 
         <!-- Compact Provider Logos Bar -->
         <div class="providers-inline">
-          <span class="providers-inline-label">支持的官方品牌与常见中转：</span>
+          <span class="providers-inline-label">可自由接入的「大脑」算力（部分内置厂商与本地 SD 尚未逐一真机实测，欢迎实测提 Issue 完善）：</span>
           <div class="providers-grid">
             <div class="prov-chip"><span class="prov-badge"><img src="./assets/providers/openai.svg" alt="OpenAI" /></span><span>OpenAI</span></div>
             <div class="prov-chip"><span class="prov-badge"><img src="./assets/providers/gemini.svg" alt="Gemini" /></span><span>Gemini</span></div>
@@ -397,37 +397,37 @@
           <article class="release-card latest">
             <div class="release-head">
               <div class="release-title">
-                <strong id="latestReleaseTag">v0.1.1</strong>
+                <strong id="latestReleaseTag">v0.1.3</strong>
                 <span class="tag-latest">当前最新版</span>
               </div>
-              <span class="release-date" id="latestReleaseDate">2026-12-26</span>
+              <span class="release-date" id="latestReleaseDate">2026-12-28</span>
             </div>
             <ul>
-              <li><strong>局部选区 0px 精准闭环回贴</strong>：彻底解决非 72 DPI 文档与选区偏移，自动暂存/恢复蚂蚁线，日志实时显示像素误差。</li>
-              <li><strong>结果图星标收藏与历史分组</strong>：好用的提示词和模型随手收藏分类，清空历史也不误删。</li>
-              <li><strong>局部修图防变形优化</strong>：新增默认「锁形保边」开关、局部修图专用 AI 润饰，内置预设扩充到 8 套。</li>
-              <li><strong>供应商体验与下载容错</strong>：12 家官方 SVG 图标、外置刷新模型按钮、底部模型下拉自适应向上弹出；结果图下载支持 3 次重试 + 直连兜底 + Windows 系统根证书。</li>
-              <li><strong>防手滑细节</strong>：提示词清空与历史提示词清空均加确认弹窗，历史提示词支持单条删除。</li>
+              <li><strong>零拷贝媒体协议与极速 I/O</strong>：新增原生 <code>cbimg</code> 协议与磁盘缩略图缓存，消除大图 Base64 卡顿；PNG 捕获提速数十倍、上游 PNG 零重编码透传。</li>
+              <li><strong>Win32 帧级跟随 &amp; UXP 实时选区推送</strong>：升级 <code>SetWinEventHook</code> 60–144Hz 跟随与 WebSocket 实时选区推送；回贴自动置于当前选中图层正上方。</li>
+              <li><strong>144Hz 对比与零摩擦闭环</strong>：GPU 直驱对比滑块、按住空格眨眼看原图、<code>Alt+1~4</code> 快捷回贴、「替换上次图层」、多图流式出图与可选选区自动预捕获。</li>
+              <li><strong>清晰度归档与自动清理</strong>：支持 <code>001_模型_2K.png</code> 命名、可选配对留存选区裁剪图、默认 30 天过期备份自动清理（保护收藏）；新增 Windows 系统代理实时跟随与本地 SD 多 LoRA 高级面板（实验性）。</li>
             </ul>
           </article>
 
           <article class="release-card">
             <div class="release-head">
               <div class="release-title">
-                <strong>v0.1.0</strong>
+                <strong>v0.1.1 / v0.1.2</strong>
               </div>
-              <span class="release-date">2026-12-25</span>
+              <span class="release-date">2026-12-26</span>
             </div>
             <ul>
-              <li>首个正式版本发布：支持 Photoshop 2025 (26.0+) UXP 桥接、相对位置锁定跟随、宽屏双栏工作台、500% 缩放分割对比、DPAPI 加密迁移与 Gitee / GitHub 双源自动更新。</li>
+              <li><strong>局部选区 0px 精准闭环回贴 &amp; 收藏分组</strong>：彻底解决非 72 DPI 文档偏移，新增收藏分组、锁形保边与 8 套修图预设。</li>
+              <li><strong>RunningHub、本地 SD 与实时余额</strong>：支持多平台余额双胶囊显示、CC-Switch 模型勾选与自定义官网入口。</li>
             </ul>
           </article>
         </div>
 
         <div class="cta-box">
           <div>
-            <h3>顺手的话，现在就装上试试看</h3>
-            <p>免费小工具，自带 API Key 直连厂商，修图少点重复劳动，多留点时间做画面。</p>
+            <h3>纯开源本地工具，不卖 API，欢迎一起共建适配</h3>
+            <p>我们只提供顺手精准的 Photoshop「手脚」，大脑任你接云端 API 或本地 SD；遇到未实测厂商的兼容问题欢迎随时提 Issue 反馈。</p>
           </div>
           <div class="cta-actions">
             <a
@@ -468,9 +468,10 @@
         <span>Canvas Bridge PS · Rust + Tauri 2 + Photoshop UXP</span>
       </div>
       <div class="footer-links">
+        <a href="https://github.com/skyblueeelabs/Canvas-Bridge-PS/issues" target="_blank" rel="noopener">适配反馈 / Issue</a>
         <a href="https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases" target="_blank" rel="noopener">Gitee 国内镜像</a>
         <a href="https://github.com/skyblueeelabs/Canvas-Bridge-PS/releases" target="_blank" rel="noopener">GitHub Releases</a>
-        <a href="https://github.com/skyblueeelabs/Canvas-Bridge-PS" target="_blank" rel="noopener">项目发布页</a>
+        <a href="https://github.com/skyblueeelabs/Canvas-Bridge-PS" target="_blank" rel="noopener">开源仓库 (AGPL-3.0)</a>
       </div>
     </div>
   </footer>

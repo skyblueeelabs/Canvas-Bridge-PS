@@ -4,8 +4,9 @@
 
 # Canvas-Bridge-PS
 
-**面向 Windows Photoshop（2025 / 26.0+）的 0 像素误差 AI 局部修图与图层回贴伴侣**
-（Rust + Tauri 2 + Photoshop UXP 本机桥接）
+**纯本地开源的 Photoshop AI 桥接工具（AGPL-3.0）——不卖 API、不抽水、不设中转服务器**
+**我们只为 Photoshop 装上精准的「手脚」，「大脑」由你自带云端 API 或本地 SD 自由接管**
+（Windows Photoshop 2025 / 26.0+ · Rust + Tauri 2 + UXP 本机桥接）
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL--3.0-f59e0b?style=for-the-badge)](./LICENSE)
 [![国内镜像站](https://img.shields.io/badge/国内镜像站-免代理直连-10b981?style=for-the-badge)](https://1j8rgqux2ygtj.space.mcode.cn)
@@ -18,6 +19,29 @@
 </div>
 
 ---
+
+## 项目定位：只提供「手脚」，不卖 API
+
+Canvas Bridge PS 是一个**纯本地效率工具**，没有任何官方云端中转服务器、不卖积分、不绑账号、不对 API 抽成：
+
+- **我们负责「手脚」（纯本地执行）**：PS 选区毫秒捕获、0px 误差闭环回贴到当前选中图层正上方、Win32 `SetWinEventHook` 帧级跟随不挡图层、144Hz 缩放与按住 `Space` 眨眼对比、清晰度序号归档与到期自动清理、API Key 本机 DPAPI 加密。
+- **你来决定「大脑」（算力与模型自由接入）**：所有请求由本机直连你自己配置的云端 API（OpenAI / Gemini / 国内主流厂商 / RunningHub / 兼容中转站），或者**零成本直连本机运行的 Stable Diffusion WebUI / Forge**。
+
+> [!IMPORTANT]
+> **关于多平台适配性与实测状态的坦诚说明**
+> 本项目虽然已按标准接口协议接入了 12+ 家内置供应商预设、RunningHub 与本地 SD WebUI / Forge，但受限于个人账号、额度与本机硬件环境，**尚未对所有平台和模型逐一做完真机全量实测**，部分渠道可能仍存在参数差异、接口变动或边缘报错，不一定开箱即完美可用。详细状态见下方适配矩阵——**非常欢迎各位同好实测后提交 [Issue](https://github.com/skyblueeelabs/Canvas-Bridge-PS/issues)（附上「日志」页复制的报错信息）或 PR 一起完善！**
+
+### 平台与环境适配状态
+
+| 类别 | 目标平台 / 协议 | 当前实测状态 | 说明 |
+| :--- | :--- | :---: | :--- |
+| **宿主环境** | Windows x64 + Photoshop 2025 (26.0+) | ✅ **已充分实测** | 日常主力环境，0px 闭环回贴、图层归位、Win32 帧级跟随均已反复实测 |
+| **云端中转 / 兼容** | OpenAI 兼容中转（如 Tokeness / NewAPI / OneAPI） | ✅ **已高频实测** | 已实测 Banana / Gemini 透传、GPT-Image 1K/2K/4K、人民币汇率余额查询 |
+| **工作流平台** | RunningHub（OpenAPI v2 官方生图端点） | ✅ **已实测** | 已实测官方生图端点、中文名映射与 RH 币/钱包余额查询 |
+| **对话润饰** | 兼容 `/v1/chat/completions`（如 LongCat 等） | ✅ **已实测** | 润饰与生图渠道解耦，可独立选平台与模型 |
+| **官方直连预设** | OpenAI / Gemini / 百炼 / 火山方舟 / 智谱 / 硅基流动 / 混元 / DeepSeek / Kimi / MiniMax / 小米 MiMo | 🧪 **已按文档接入，待逐一实测** | 均按公开 API 协议实现，但尚未逐家全量真机跑通；遇报错欢迎提 Issue 秒修 |
+| **本地算力** | Stable Diffusion WebUI / Forge (`--api`) | 🧪 **实验性（仅 Mock 单测）** | 已接入文生图/图生图、多 LoRA、采样器/调度器/VAE/Hires.fix，暂未在真 GPU 环境完整实测，欢迎 SD 玩家实测反馈 |
+| **其他系统** | macOS / 精简版无 UXP 的 Photoshop | 🚧 **暂未支持** | 当前仅面向 Windows x64 与保留 UXP 运行时的 PS 2025+ |
 
 ## 界面与效果示例
 
