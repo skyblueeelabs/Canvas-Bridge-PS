@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   release:
@@ -72,7 +72,7 @@ jobs:
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           TAG: ${{ steps.meta.outputs.tag }}
-          RELEASE_REPO: ${{ vars.RELEASE_REPO || 'skyblueeelabs/Canvas-Bridge-PS-Releases' }}
+          RELEASE_REPO: ${{ vars.RELEASE_REPO || github.repository }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
@@ -93,10 +93,10 @@ jobs:
           (cd release-assets && sha256sum *.exe *.sig latest.json > SHA256SUMS.txt)
           echo "release_repo=${RELEASE_REPO}" >> "$GITHUB_OUTPUT"
 
-      - name: Publish draft release to Public GitHub Releases repo (no source code)
+      - name: Publish draft release to GitHub Releases
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_REPO: ${{ steps.stage.outputs.release_repo }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
@@ -152,7 +152,7 @@ jobs:
       - name: Publish GitHub Release
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_REPO: ${{ steps.stage.outputs.release_repo }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |

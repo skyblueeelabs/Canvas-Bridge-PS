@@ -7,12 +7,13 @@
 **面向 Windows Photoshop（2025 / 26.0+）的 0 像素误差 AI 局部修图与图层回贴伴侣**
 （Rust + Tauri 2 + Photoshop UXP 本机桥接）
 
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL--3.0-f59e0b?style=for-the-badge)](./LICENSE)
 [![国内镜像站](https://img.shields.io/badge/国内镜像站-免代理直连-10b981?style=for-the-badge)](https://1j8rgqux2ygtj.space.mcode.cn)
-[![官网](https://img.shields.io/badge/官网-GitHub%20Pages-6366f1?style=for-the-badge)](https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/)
-[![GitHub Releases](https://img.shields.io/github/v/release/skyblueeelabs/Canvas-Bridge-PS-Releases?style=for-the-badge&color=06b6d4&label=Releases)](https://github.com/skyblueeelabs/Canvas-Bridge-PS-Releases/releases/latest)
+[![官网](https://img.shields.io/badge/官网-GitHub%20Pages-6366f1?style=for-the-badge)](https://skyblueeelabs.github.io/Canvas-Bridge-PS/)
+[![GitHub Releases](https://img.shields.io/github/v/release/skyblueeelabs/Canvas-Bridge-PS?style=for-the-badge&color=06b6d4&label=Releases)](https://github.com/skyblueeelabs/Canvas-Bridge-PS/releases/latest)
 [![Gitee 国内镜像](https://img.shields.io/badge/国内下载-Gitee%20Releases-c71d23?style=for-the-badge)](https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases)
 
-> **双官网入口**：国内用户推荐直接访问 **国内镜像站**（[https://1j8rgqux2ygtj.space.mcode.cn](https://1j8rgqux2ygtj.space.mcode.cn)，国内免代理直连，自动拉取 Gitee 最新直链安装包）；海外或开启代理环境可访问 **官网**（[https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/](https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/)）。（MiniMax Space 部署标识：`node_id: 478129896026889`，原地更新保持原域名不变）
+> **双官网入口**：国内用户推荐直接访问 **国内镜像站**（[https://1j8rgqux2ygtj.space.mcode.cn](https://1j8rgqux2ygtj.space.mcode.cn)，国内免代理直连，自动拉取 Gitee 最新直链安装包）；海外或开启代理环境可访问 **官网**（[https://skyblueeelabs.github.io/Canvas-Bridge-PS/](https://skyblueeelabs.github.io/Canvas-Bridge-PS/)）。（MiniMax Space 部署标识：`node_id: 478129896026889`，原地更新保持原域名不变）
 
 </div>
 
@@ -61,7 +62,7 @@
 
 ### 终端用户（当前用户安装）
 
-1. 前往 [国内镜像站（国内免代理直连）](https://1j8rgqux2ygtj.space.mcode.cn)、[官网](https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/)、[Gitee 国内镜像](https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases) 或 [GitHub Releases](https://github.com/skyblueeelabs/Canvas-Bridge-PS-Releases/releases/latest) 下载最新 `Canvas-Bridge-PS_<版本>_x64-setup.exe`（当前用户安装，无需管理员权限）；
+1. 前往 [国内镜像站（国内免代理直连）](https://1j8rgqux2ygtj.space.mcode.cn)、[官网](https://skyblueeelabs.github.io/Canvas-Bridge-PS/)、[Gitee 国内镜像](https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases) 或 [GitHub Releases](https://github.com/skyblueeelabs/Canvas-Bridge-PS/releases/latest) 下载最新 `Canvas-Bridge-PS_<版本>_x64-setup.exe`（当前用户安装，无需管理员权限）；
 2. 启动软件，按工作台顶部引导点击「一键安装桥接插件」（自动探测不到时可「手动选择目录」）；
 3. 重启 Photoshop，在菜单 **增效工具 → Canvas Bridge 桥接器** 打开面板；
 4. 在「供应商」中填写接口地址与 API Key，点「刷新模型」选好模型即可使用。
@@ -94,23 +95,24 @@ npm run tauri build -- --bundles nsis
 - 旧版位于 C 盘 `%APPDATA%\CanvasBridgePS` 与 `Pictures\CanvasBridgePS` 的历史数据会在启动时自动迁移到新的 `AppData` 与 `Images` 目录。
 - 删除 / 清空历史记录只会清理未收藏任务的 `.cache` 临时文件，**已收藏记录与已归档到日期目录的图片均永久保留**。
 
-## 自动更新与双源发版规范（Private 源码仓 + Public 发版仓）
+## 开源协议与双源发版规范
 
-本项目采用 **「私有源码仓 + 公开空壳发版仓（Releases-only + GitHub Pages 官网）」** 架构，既保证源代码 100% 私有不外泄，又让终端用户无需任何 Token 即可访问官网并在国内外顺畅自动更新。
+本项目采用 **GNU AGPL-3.0** 协议正式开源，完整条款见 [LICENSE](./LICENSE)：
+- 欢迎个人免费使用、学习、二次开发与提交 PR；
+- **任何基于本项目修改后的再分发、换皮打包或对外提供服务，均须严格遵守 AGPL-3.0 协议并同步公开完整源代码，禁止闭源换皮商业倒卖**。
 
-### 1. 三仓库分工与更新直链
+### 1. 仓库分工与更新直链
 
-| 仓库 | 可见性 | 用途与内容 |
+| 仓库 | 平台 / 可见性 | 用途与内容 |
 | :--- | :---: | :--- |
-| `skyblueeelabs/Canvas-Bridge-PS`（GitHub） | **Private（私有）** | 唯一源代码仓，存放全部源码、CI 工作流与 Actions Secrets |
-| `skyblueeelabs/Canvas-Bridge-PS-Releases`（GitHub） | **Public（公开）** | **零源码**，仅放官网静态页（`docs/` → GitHub Pages）、README 与 GitHub Releases（NSIS 安装包、`.sig`、便携版、`latest.json`、`SHA256SUMS.txt`） |
-| `skyblueee_1024/Canvas-Bridge-PS-Releases`（Gitee） | **Public（公开）** | **零源码**，仅放 README、Gitee Releases（NSIS 安装包、`.sig`、`SHA256SUMS.txt`）与 `update` 分支下的 `latest-cn.json` |
+| `skyblueeelabs/Canvas-Bridge-PS` | **GitHub · Public（AGPL-3.0）** | 唯一开源主仓：全部源码、CI 工作流、GitHub Pages 官网（`docs/`）与 GitHub Releases（NSIS 安装包、`.sig`、便携版、`latest.json`、`SHA256SUMS.txt`） |
+| `skyblueee_1024/Canvas-Bridge-PS-Releases` | **Gitee · Public** | 国内高速下载镜像：Gitee Releases（NSIS 安装包、`.sig`、`SHA256SUMS.txt`）与 `update` 分支 `latest-cn.json` |
 
 客户端与推广双官网 / 双更新源地址（可在「设置 → 软件更新」切换更新源，默认 `auto` 按顺序回退）：
 - 国内镜像站（免代理直连，优先对接 Gitee 下载）：`https://1j8rgqux2ygtj.space.mcode.cn`
-- 官网（GitHub Pages）：`https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/`
+- 官网（GitHub Pages）：`https://skyblueeelabs.github.io/Canvas-Bridge-PS/`
 - 国内更新源（优先）：`https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/raw/update/latest-cn.json`
-- GitHub 更新源（兜底）：`https://github.com/skyblueeelabs/Canvas-Bridge-PS-Releases/releases/latest/download/latest.json`
+- GitHub 更新源（兜底）：`https://github.com/skyblueeelabs/Canvas-Bridge-PS/releases/latest/download/latest.json`
 
 ### 2. 标准发版流程（每次发新版按顺序执行）
 
@@ -133,14 +135,13 @@ git push origin main --tags
 
 GitHub Actions 收到 `v*` Tag 后会自动执行：校验 Tag 与 `package.json` 版本一致 → 提取 `CHANGELOG.md` → 运行 Rust 单测 → 编译并签名 NSIS 安装包 → 生成同签名的 `latest.json` 与 `latest-cn.json` → 上传草稿到 GitHub 公开 Releases 仓 → 同步附件与 `update/latest-cn.json` 到 Gitee 公开 Releases 仓 → **Gitee 同步成功后**自动把 GitHub Release 转为正式公开。
 
-### 3. Secrets 配置清单（仅配置在私有源码仓 `skyblueeelabs/Canvas-Bridge-PS`）
+### 3. Secrets 配置清单（配置在主仓 `skyblueeelabs/Canvas-Bridge-PS`）
 
 | Secret 名称 | 来源与权限要求 | 安全红线 |
 | :--- | :--- | :--- |
-| `TAURI_SIGNING_PRIVATE_KEY` | 本机 `C:\Users\admin\.tauri\canvas-bridge-ps.key` 完整内容 | **严禁提交进任何仓库**；务必离线妥善备份，丢失后存量用户无法在线升级 |
+| `TAURI_SIGNING_PRIVATE_KEY` | 本机 `<用户目录>\.tauri\canvas-bridge-ps.key` 完整内容 | **严禁提交进任何仓库**；务必离线妥善备份，丢失后存量用户无法在线升级 |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 私钥密码（无密码可不配） | 同上 |
-| `RELEASE_REPO_TOKEN` | GitHub Fine-grained PAT，仅授权 `Canvas-Bridge-PS-Releases` 的 `Contents: Read and write` | 最小权限原则，不要给其他私有仓库写权限 |
-| `GITEE_TOKEN` | Gitee 私人令牌，勾选 `projects` 权限 | 建议专项目专用，独立令牌互不影响其他项目（如 `CheckinBox-Tools`） |
+| `GITEE_TOKEN` | Gitee 私人令牌，勾选 `projects` 权限 | 建议专项目专用，独立令牌互不影响其他项目 |
 
 ### 4. 发版规范与避坑提醒（务必遵守，防止走错路）
 

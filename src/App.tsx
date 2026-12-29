@@ -49,7 +49,7 @@ type TabId = "workspace" | "history" | "suppliers" | "settings" | "logs";
 const ASPECT_OPTIONS = ["auto", "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"];
 const TIER_OPTIONS = ["1K", "2K", "4K"];
 const SITE_URL_CN = "https://1j8rgqux2ygtj.space.mcode.cn";
-const SITE_URL_GLOBAL = "https://skyblueeelabs.github.io/Canvas-Bridge-PS-Releases/";
+const SITE_URL_GLOBAL = "https://skyblueeelabs.github.io/Canvas-Bridge-PS/";
 
 function dockLabel(mode: DockMode): string {
   if (mode === "smart-ps-top") return "智能置顶PS";
