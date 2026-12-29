@@ -38,8 +38,8 @@ Canvas Bridge PS 是一个**纯本地效率工具**，没有任何官方云端�
 | **宿主环境** | Windows x64 + Photoshop 2025 (26.0+) | ✅ **已充分实测** | 日常主力环境，0px 闭环回贴、图层归位、Win32 帧级跟随均已反复实测 |
 | **云端中转 / 兼容** | OpenAI 兼容中转（如 Tokeness / NewAPI / OneAPI） | ✅ **已高频实测** | 已实测 Banana / Gemini 透传、GPT-Image 1K/2K/4K、人民币汇率余额查询 |
 | **工作流平台** | RunningHub（OpenAPI v2 官方生图端点） | ✅ **已实测** | 已实测官方生图端点、中文名映射与 RH 币/钱包余额查询 |
-| **对话润饰** | 兼容 `/v1/chat/completions`（如 LongCat 等） | ✅ **已实测** | 润饰与生图渠道解耦，可独立选平台与模型 |
-| **官方直连预设** | OpenAI / Gemini / 百炼 / 火山方舟 / 智谱 / 硅基流动 / 混元 / DeepSeek / Kimi / MiniMax / 小米 MiMo | 🧪 **已按文档接入，待逐一实测** | 均按公开 API 协议实现，但尚未逐家全量真机跑通；遇报错欢迎提 Issue 秒修 |
+| **对话润饰（官方直连）** | DeepSeek / 小米 MiMo / 美团 LongCat 等 | ✅ **已实测全通** | DeepSeek（`deepseek-flash` / `deepseek-v4-pro` + `/user/balance` 余额）与小米 MiMo（`mimo-v2.6-flash` / `mimo-v2.6-pro-ultraspeed` + `/v1/platform/balance` 余额 + 自动过滤语音模型）均已真机实测通过 |
+| **其他官方直连预设** | OpenAI / Gemini / 百炼 / 火山方舟 / 智谱 / 硅基流动 / 混元 / Kimi / MiniMax | 🧪 **已按文档接入，待逐一实测** | 均按公开 API 协议实现，但尚未逐家全量真机跑通；遇报错欢迎提 Issue 秒修 |
 | **本地算力** | Stable Diffusion WebUI / Forge (`--api`) | 🧪 **实验性（仅 Mock 单测）** | 已接入文生图/图生图、多 LoRA、采样器/调度器/VAE/Hires.fix，暂未在真 GPU 环境完整实测，欢迎 SD 玩家实测反馈 |
 | **其他系统** | macOS / 精简版无 UXP 的 Photoshop | 🚧 **暂未支持** | 当前仅面向 Windows x64 与保留 UXP 运行时的 PS 2025+ |
 
