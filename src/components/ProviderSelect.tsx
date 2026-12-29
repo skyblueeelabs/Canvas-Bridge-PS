@@ -36,10 +36,11 @@ const PRESET_META: Record<string, { short: string; icon?: string }> = {
   mimo: { short: "MiMo", icon: mimoIcon },
   runninghub: { short: "RunningHub" },
   tokeness: { short: "Tokeness" },
+  antdigital: { short: "蚂蚁数科" },
   sdwebui: { short: "本地 SD" }
 };
 
-function resolveBrandTag(profile?: ProviderProfile | null): string {
+export function resolveBrandTag(profile?: ProviderProfile | null): string {
   if (!profile) return "custom";
   if (profile.presetTag && PRESET_META[profile.presetTag]) {
     return profile.presetTag;
@@ -50,6 +51,9 @@ function resolveBrandTag(profile?: ProviderProfile | null): string {
   if (url.includes(":7860") || url.includes("sdapi")) return "sdwebui";
   if (url.includes("runninghub.cn") || url.includes("runninghub.ai")) return "runninghub";
   if (url.includes("tokeness")) return "tokeness";
+  if (url.includes("antdigital.com") || url.includes("antfin.com") || url.includes("maas-api.ant")) {
+    return "antdigital";
+  }
   if (url.includes("openai.com")) return "openai";
   if (url.includes("googleapis.com") || profile.protocol === "gemini") return "gemini";
   if (url.includes("dashscope.aliyuncs.com")) return "dashscope";
@@ -131,6 +135,31 @@ export const ProviderIcon: React.FC<{ profile?: ProviderProfile | null; size?: n
     );
   }
 
+  if (tag === "antdigital") {
+    const gradId = `ant-grad-${uid}`;
+    return (
+      <span
+        className="prov-badge"
+        style={{ width: size, height: size }}
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#1677FF" />
+              <stop offset="100%" stopColor="#06B6D4" />
+            </linearGradient>
+          </defs>
+          <rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill={`url(#${gradId})`} />
+          <path
+            d="M12 5.6L17.4 17.4h-2.5l-1.1-2.6h-3.6l-1.1 2.6H6.6L12 5.6zm0 4.2l-1.1 2.9h2.2L12 9.8z"
+            fill="#FFFFFF"
+          />
+        </svg>
+      </span>
+    );
+  }
+
   if (tag === "sdwebui") {
     const gradId = `sd-grad-${uid}`;
     return (
@@ -186,6 +215,183 @@ export const ProviderIcon: React.FC<{ profile?: ProviderProfile | null; size?: n
   );
 };
 
+export type SupplierCapKind = "both" | "image" | "text" | "none";
+export type SupplierOriginKind = "official" | "relay" | "local";
+
+const OFFICIAL_HOSTS: Record<string, string[]> = {
+  openai: ["api.openai.com"],
+  gemini: ["generativelanguage.googleapis.com"],
+  dashscope: ["dashscope.aliyuncs.com"],
+  ark: ["volces.com"],
+  bigmodel: ["bigmodel.cn"],
+  siliconflow: ["siliconflow.cn", "siliconflow.com"],
+  hunyuan: ["hunyuan.cloud.tencent.com"],
+  deepseek: ["deepseek.com"],
+  moonshot: ["moonshot.cn", "moonshot.ai"],
+  minimax: ["minimaxi.com", "minimax.chat", "minimax.io"],
+  longcat: ["longcat.chat"],
+  mimo: ["xiaomimimo.com"],
+  antdigital: ["maas-api.antdigital.com", "antdigital.com", "antfin.com"]
+};
+
+export function supplierCapKind(p: ProviderProfile): SupplierCapKind {
+  if (p.supportsImage && p.supportsText) return "both";
+  if (p.supportsImage) return "image";
+  if (p.supportsText) return "text";
+  return "none";
+}
+
+export function supplierOriginKind(p: ProviderProfile): SupplierOriginKind {
+  const url = (p.baseUrl || "").toLowerCase();
+  if (
+    p.protocol === "sd-web-ui" ||
+    p.presetTag === "sdwebui" ||
+    url.includes("127.0.0.1") ||
+    url.includes("localhost") ||
+    url.includes(":7860")
+  ) {
+    return "local";
+  }
+  if (p.protocol === "running-hub" || url.includes("runninghub.cn") || url.includes("runninghub.ai")) {
+    return "relay";
+  }
+  if (p.presetTag === "tokeness" || url.includes("tokeness")) {
+    return "relay";
+  }
+  const presetHosts = OFFICIAL_HOSTS[p.presetTag];
+  if (presetHosts) {
+    if (!url.trim() || presetHosts.some((h) => url.includes(h))) return "official";
+    return "relay";
+  }
+  if (Object.values(OFFICIAL_HOSTS).some((hosts) => hosts.some((h) => url.includes(h)))) {
+    return "official";
+  }
+  return "relay";
+}
+
+export function isPrimarySupplierTier(p: ProviderProfile): boolean {
+  const tag = resolveBrandTag(p);
+  return (
+    p.presetTag === "custom" ||
+    tag === "runninghub" ||
+    tag === "tokeness" ||
+    tag === "deepseek" ||
+    tag === "mimo" ||
+    tag === "longcat"
+  );
+}
+
+export function isSupplierConfigured(
+  p: ProviderProfile,
+  activeIds?: { imageId?: string; polishId?: string }
+): boolean {
+  if (p.protocol === "sd-web-ui") {
+    const cleanUrl = (p.baseUrl || "").trim().replace(/\/+$/, "");
+    return Boolean(
+      (activeIds?.imageId && p.id === activeIds.imageId) ||
+        p.allModels.length > 0 ||
+        p.apiKey.trim() !== "" ||
+        (cleanUrl !== "" && cleanUrl !== "http://127.0.0.1:7860")
+    );
+  }
+  return p.apiKey.trim() !== "";
+}
+
+export function supplierPillName(p: ProviderProfile, _narrow = false): string {
+  const customTrim = p.name.trim();
+  // 若用户对实例自定义了区分名称（例如 Tokeness-amu、DeepSeek-备用、Maas蚂蚁数科），优先展示实例名以便区分同平台多账号
+  const isCustomNamed =
+    p.presetTag === "custom" ||
+    (customTrim !== "" &&
+      PRESET_META[p.presetTag] &&
+      !["OpenAI 官方", "Google Gemini 官方", "阿里云百炼（通义）", "火山方舟（豆包）", "智谱 BigModel", "硅基流动 SiliconFlow", "腾讯混元", "DeepSeek", "月之暗面 Kimi", "MiniMax", "美团 LongCat", "小米 MiMo", "RunningHub", "本地 SD WebUI / Forge", "Maas蚂蚁数科"].includes(customTrim));
+  if (isCustomNamed && customTrim) {
+    const cleaned = customTrim
+      .replace(/^(新)?自定义(中转|供应商)?\s*/u, "")
+      .replace(/\s*[（(][^）)]*[）)]\s*$/u, "")
+      .trim();
+    if (cleaned) return cleaned;
+  }
+  return profileShortName(p);
+}
+
+export function supplierSortScore(
+  p: ProviderProfile,
+  activeIds?: { imageId?: string; polishId?: string }
+): number {
+  let score = 0;
+  if (activeIds && (p.id === activeIds.imageId || p.id === activeIds.polishId)) {
+    score -= 100;
+  }
+  if (isSupplierConfigured(p, activeIds)) {
+    score -= 40;
+  }
+  const tag = resolveBrandTag(p);
+  if (tag === "tokeness" || tag === "runninghub" || tag === "antdigital") score -= 15;
+  else if (tag === "deepseek" || tag === "mimo" || tag === "longcat") score -= 10;
+  return score;
+}
+
+export function supplierAdaptationNote(p: ProviderProfile): {
+  text: string;
+  tone: "neutral" | "warn";
+} {
+  const tag = resolveBrandTag(p);
+  const origin = supplierOriginKind(p);
+  if (tag === "tokeness") {
+    return {
+      text: "第三方中转：支持多厂商模型、Banana 透传、1K/2K/4K 与人民币余额查询",
+      tone: "neutral"
+    };
+  }
+  if (tag === "runninghub") {
+    return {
+      text: "第三方聚合 / 中转：已适配 OpenAPI v2 生图端点、中文模型名映射与 RH币 / 钱包余额查询",
+      tone: "neutral"
+    };
+  }
+  if (tag === "antdigital") {
+    return {
+      text: "官方直连：蚂蚁数科 MaaS 平台 OpenAI 兼容接口",
+      tone: "neutral"
+    };
+  }
+  if (tag === "deepseek") {
+    return {
+      text: "官方直连：已实测提示词润饰与账户余额查询",
+      tone: "neutral"
+    };
+  }
+  if (tag === "mimo") {
+    return {
+      text: "官方直连：已实测小米 MiMo 提示词润饰与账户余额查询",
+      tone: "neutral"
+    };
+  }
+  if (tag === "longcat") {
+    return {
+      text: "官方直连：已适配美团 LongCat 提示词润饰",
+      tone: "neutral"
+    };
+  }
+  if (origin === "local") {
+    return {
+      text: "本地部署（实验性）：直连本机 SD WebUI / Forge（--api），免 Key，支持多 LoRA 与高级参数",
+      tone: "warn"
+    };
+  }
+  if (p.presetTag === "custom" || origin === "relay") {
+    return {
+      text: "中转 / 自定义接口：可自由填写任意 OpenAI 或 Gemini 兼容中转站地址，并支持自定义名称",
+      tone: "neutral"
+    };
+  }
+  return {
+    text: "官方直连预设：已按标准协议内置，暂未全量真机实测，欢迎实际使用反馈",
+    tone: "warn"
+  };
+}
+
 export function profileShortName(p: ProviderProfile): string {
   const meta = PRESET_META[p.presetTag];
   if (meta) return meta.short;
@@ -222,11 +428,10 @@ export const ProviderSelect: React.FC<ProviderSelectProps> = ({
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const active = profiles.find((p) => p.id === activeId) || profiles[0] || null;
-  const isConfigured = (p: ProviderProfile) =>
-    p.protocol === "sd-web-ui" ? p.baseUrl.trim() !== "" : p.apiKey.trim() !== "";
+  const activeIds = { imageId: active?.id, polishId: active?.id };
   const groups = [
-    { label: "已配置 API", items: profiles.filter(isConfigured) },
-    { label: "未配置 API", items: profiles.filter((p) => !isConfigured(p)) }
+    { label: "已配置", items: profiles.filter((p) => isSupplierConfigured(p, activeIds)) },
+    { label: "未填 Key", items: profiles.filter((p) => !isSupplierConfigured(p, activeIds)) }
   ].filter((g) => g.items.length > 0);
 
   useEffect(() => {
@@ -261,7 +466,7 @@ export const ProviderSelect: React.FC<ProviderSelectProps> = ({
       {open && (
         <div className="dropdown-menu provider-menu">
           {profiles.length === 0 && (
-            <div className="menu-empty">暂无渠道，请先新建一个 AI 渠道。</div>
+            <div className="menu-empty">尚未添加供应商，请先从模板添加。</div>
           )}
           {groups.map((group, idx) => (
             <React.Fragment key={group.label}>
@@ -299,9 +504,9 @@ export const ProviderSelect: React.FC<ProviderSelectProps> = ({
               onManage();
             }}
           >
-            <span className="manage-glyph">⚙</span>
+            <span className="manage-glyph">＋</span>
             <span className="item-main">
-              <span className="item-title">管理渠道…</span>
+              <span className="item-title">添加 / 管理供应商…</span>
             </span>
           </button>
         </div>

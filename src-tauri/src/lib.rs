@@ -1979,14 +1979,18 @@ fn get_app_version() -> String {
 async fn check_update(
     webview: tauri::Webview,
     source: Option<String>,
+    silent: Option<bool>,
     state: State<'_, Arc<SharedState>>,
 ) -> Result<Option<updater::UpdateMetadata>, String> {
     let raw_source = match source {
         Some(s) if !s.trim().is_empty() => s,
         _ => state.settings.read().await.update_source.clone(),
     };
+    let is_silent = silent.unwrap_or(false);
     let parsed = updater::UpdateSource::parse(&raw_source);
-    logger::info("开始检查软件更新", Some(parsed.label()));
+    if !is_silent {
+        logger::info("开始检查软件更新", Some(parsed.label()));
+    }
     let res = updater::check(webview, parsed).await;
     // 记录上次检查时间
     {
@@ -2002,7 +2006,9 @@ async fn check_update(
             );
         }
         Ok(None) => {
-            logger::info("当前已是最新版本", Some(parsed.label()));
+            if !is_silent {
+                logger::info("当前已是最新版本", Some(parsed.label()));
+            }
         }
         Err(e) => {
             logger::warn("检查软件更新失败", Some(&format!("{} · {}", parsed.label(), e)));

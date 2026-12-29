@@ -10,9 +10,10 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::ImageEncoder;
 
 use crate::models::{
-    builtin_domestic_profiles, default_backup_dir, default_website_url_for_preset, ApiConfigExport,
-    ApiConfigImportResult, AppSettings, BackupCleanupResult, CapturedImage, GenerationTask,
-    PromptHistoryItem, PromptPreset, ProviderProfile, BUILTIN_SEED_VERSION,
+    builtin_domestic_profiles, default_backup_dir, default_website_url_for_preset,
+    is_legacy_unconfigured_seed, ApiConfigExport, ApiConfigImportResult, AppSettings,
+    BackupCleanupResult, CapturedImage, GenerationTask, PromptHistoryItem, PromptPreset,
+    ProviderProfile, BUILTIN_SEED_VERSION,
 };
 
 const HISTORY_LIMIT: usize = 80;
@@ -795,83 +796,85 @@ impl AppStorage {
         let path = self.settings_path();
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw) {
-                if !parsed.profiles.is_empty() {
+                if parsed.backup_dir.trim().is_empty() {
+                    parsed.backup_dir = default_backup_dir();
+                }
+                parsed.capture_upload_limit_mb = parsed.capture_upload_limit_mb.clamp(16, 2048);
+                parsed.capture_max_edge = parsed.capture_max_edge.clamp(256, 4096);
+                parsed.auto_cleanup_days = parsed.auto_cleanup_days.clamp(1, 3650);
+                let had_plaintext = decrypt_settings_from_disk(&mut parsed);
+                let mut needs_save = had_plaintext;
+                if parsed.builtin_seed_version < BUILTIN_SEED_VERSION {
+                    let presets = builtin_domestic_profiles();
+                    for existing in &mut parsed.profiles {
+                        if existing.preset_tag == "runninghub" && !existing.api_key.trim().is_empty()
+                        {
+                            if let Some(preset) =
+                                presets.iter().find(|p| p.preset_tag == "runninghub")
+                            {
+                                // RunningHub 升级时同步为最新官方真实端点列表，同时完整保留用户 Key 与手动添加模型
+                                let mut next_models = preset.image_models.clone();
+                                for c in &existing.custom_models {
+                                    if !next_models.iter().any(|x| x == c) {
+                                        next_models.push(c.clone());
+                                    }
+                                }
+                                existing.image_models = next_models.clone();
+                                existing.all_models = next_models;
+                                if existing.default_model.trim().is_empty()
+                                    || existing.default_model == "nano-banana-pro"
+                                    || existing.default_model == "rhart-image-n-pro-official"
+                                {
+                                    existing.default_model = preset.default_model.clone();
+                                }
+                            }
+                        }
+                        if existing.website_url.trim().is_empty() {
+                            if let Some(url) = default_website_url_for_preset(
+                                &existing.preset_tag,
+                                &existing.base_url,
+                            ) {
+                                existing.website_url = url.to_string();
+                            }
+                        }
+                    }
+                    // v8 模板化迁移：清理旧版自动塞入且用户从未配置过的空内置种子，完整保留全部已配置实例
+                    let active_id_snapshot = parsed.active_profile_id.clone();
+                    let polish_id_snapshot = parsed.active_polish_profile_id.clone();
+                    parsed.profiles.retain(|p| {
+                        !is_legacy_unconfigured_seed(p, &active_id_snapshot, &polish_id_snapshot)
+                    });
+                    parsed.builtin_seed_version = BUILTIN_SEED_VERSION;
+                    needs_save = true;
+                }
+                if parsed.profiles.is_empty() {
+                    parsed.active_profile_id.clear();
+                    parsed.active_polish_profile_id.clear();
+                } else {
                     let ids: Vec<String> = parsed.profiles.iter().map(|p| p.id.clone()).collect();
                     if !ids.contains(&parsed.active_profile_id) {
-                        parsed.active_profile_id = ids[0].clone();
+                        parsed.active_profile_id = parsed
+                            .profiles
+                            .iter()
+                            .find(|p| p.supports_image)
+                            .map(|p| p.id.clone())
+                            .unwrap_or_else(|| ids[0].clone());
                     }
-                    // 兼容旧配置：未指定润饰供应商时回退到当前生图供应商
                     if parsed.active_polish_profile_id.is_empty()
                         || !ids.contains(&parsed.active_polish_profile_id)
                     {
-                        parsed.active_polish_profile_id = parsed.active_profile_id.clone();
+                        parsed.active_polish_profile_id = parsed
+                            .profiles
+                            .iter()
+                            .find(|p| p.supports_text)
+                            .map(|p| p.id.clone())
+                            .unwrap_or_else(|| parsed.active_profile_id.clone());
                     }
-                    if parsed.backup_dir.trim().is_empty() {
-                        parsed.backup_dir = default_backup_dir();
-                    }
-                    parsed.capture_upload_limit_mb = parsed.capture_upload_limit_mb.clamp(16, 2048);
-                    parsed.capture_max_edge = parsed.capture_max_edge.clamp(256, 4096);
-                    parsed.auto_cleanup_days = parsed.auto_cleanup_days.clamp(1, 3650);
-                    let had_plaintext = decrypt_settings_from_disk(&mut parsed);
-                    let mut needs_save = had_plaintext;
-                    if parsed.builtin_seed_version < BUILTIN_SEED_VERSION {
-                        for preset in builtin_domestic_profiles() {
-                            if let Some(existing) = parsed.profiles.iter_mut().find(|p| p.id == preset.id) {
-                                // 未配置 Key 的内置预设随版本更新示例模型；已配置的不动用户数据
-                                if existing.api_key.trim().is_empty() {
-                                    existing.base_url = preset.base_url;
-                                    existing.protocol = preset.protocol;
-                                    existing.preset_tag = preset.preset_tag;
-                                    existing.default_model = preset.default_model;
-                                    existing.image_models = preset.image_models;
-                                    existing.all_models = preset.all_models;
-                                    existing.polish_model = preset.polish_model;
-                                    existing.supports_image = preset.supports_image;
-                                    existing.supports_text = preset.supports_text;
-                                } else if existing.preset_tag == "runninghub" {
-                                    // RunningHub 升级时同步为最新官方真实端点列表，同时完整保留用户 Key 与手动添加模型
-                                    let mut next_models = preset.image_models;
-                                    for c in &existing.custom_models {
-                                        if !next_models.iter().any(|x| x == c) {
-                                            next_models.push(c.clone());
-                                        }
-                                    }
-                                    existing.image_models = next_models.clone();
-                                    existing.all_models = next_models;
-                                    if existing.default_model.trim().is_empty()
-                                        || existing.default_model == "nano-banana-pro"
-                                        || existing.default_model == "rhart-image-n-pro-official"
-                                    {
-                                        existing.default_model = preset.default_model;
-                                    }
-                                }
-                                if existing.website_url.trim().is_empty()
-                                    && !preset.website_url.trim().is_empty()
-                                {
-                                    existing.website_url = preset.website_url;
-                                }
-                            } else {
-                                parsed.profiles.push(preset);
-                            }
-                        }
-                        // 为既有预设与 Tokeness 等中转补充空白官网链接，不覆盖用户已填写的链接
-                        for p in &mut parsed.profiles {
-                            if p.website_url.trim().is_empty() {
-                                if let Some(url) =
-                                    default_website_url_for_preset(&p.preset_tag, &p.base_url)
-                                {
-                                    p.website_url = url.to_string();
-                                }
-                            }
-                        }
-                        parsed.builtin_seed_version = BUILTIN_SEED_VERSION;
-                        needs_save = true;
-                    }
-                    if needs_save {
-                        let _ = self.save_settings(&parsed);
-                    }
-                    return parsed;
                 }
+                if needs_save {
+                    let _ = self.save_settings(&parsed);
+                }
+                return parsed;
             }
         }
         let defaults = AppSettings::default();
@@ -1003,6 +1006,10 @@ impl AppStorage {
                 }
                 updated_count += 1;
             } else {
+                // 跳过旧版导出文件中未配置的空内置种子，避免重新污染已配置列表
+                if is_legacy_unconfigured_seed(&incoming, "", "") {
+                    continue;
+                }
                 if incoming.website_url.trim().is_empty() {
                     if let Some(url) =
                         default_website_url_for_preset(&incoming.preset_tag, &incoming.base_url)
@@ -2271,8 +2278,27 @@ mod tests {
         let storage = AppStorage::from_root(appdata.clone());
 
         let mut settings = AppSettings::default();
-        settings.profiles[0].api_key = "sk-secret-demo-123456".to_string();
-        settings.profiles[0].name = "我的中转".to_string();
+        settings.profiles.push(ProviderProfile {
+            id: "profile-my-relay".to_string(),
+            name: "我的中转".to_string(),
+            protocol: crate::models::ProviderProtocol::OpenAiCompat,
+            preset_tag: "custom".to_string(),
+            base_url: "https://tokeness.ai/v1".to_string(),
+            website_url: "https://tokeness.ai".to_string(),
+            api_key: "sk-secret-demo-123456".to_string(),
+            default_model: "gemini-nano-banana-pro".to_string(),
+            image_models: vec!["gemini-nano-banana-pro".to_string()],
+            all_models: vec!["gemini-nano-banana-pro".to_string()],
+            custom_models: vec![],
+            enabled_image_models: vec![],
+            enabled_text_models: vec![],
+            auth_code: String::new(),
+            polish_model: String::new(),
+            supports_image: true,
+            supports_text: true,
+        });
+        settings.active_profile_id = "profile-my-relay".to_string();
+        settings.active_polish_profile_id = "profile-my-relay".to_string();
         storage.save_settings(&settings).unwrap();
 
         let disk_raw = fs::read_to_string(appdata.join("settings.json")).unwrap();
@@ -2283,6 +2309,7 @@ mod tests {
         }
 
         let loaded = storage.load_settings();
+        assert_eq!(loaded.profiles.len(), 1);
         assert_eq!(loaded.profiles[0].api_key, "sk-secret-demo-123456");
 
         // 导出便携 API 配置文件
@@ -2302,7 +2329,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.settings.profiles[0].api_key, "sk-secret-demo-123456");
         assert_eq!(res.settings.profiles[0].name, "我的中转");
-        assert!(res.updated_count >= 1);
+        assert_eq!(res.added_count, 1);
 
         // 导入后新电脑本地 settings.json 自动 DPAPI 加密
         let disk_raw2 = fs::read_to_string(fresh_dir.join("settings.json")).unwrap();
@@ -2349,40 +2376,91 @@ mod tests {
         fs::create_dir_all(&appdata).unwrap();
         let storage = AppStorage::from_root(appdata.clone());
 
-        // 模拟旧版本配置：无 RunningHub、无 websiteUrl、且有一个 Tokeness 自定义中转
-        let mut old = AppSettings {
-            builtin_seed_version: 2,
-            ..Default::default()
-        };
-        old.profiles.retain(|p| p.id != "profile-runninghub");
-        for p in &mut old.profiles {
+        // 模拟旧版本配置：包含多个未配置空内置种子 + 已配置的 Tokeness / 蚂蚁数科 / 方舟 / RunningHub
+        let mut legacy_profiles = builtin_domestic_profiles();
+        legacy_profiles.insert(
+            0,
+            ProviderProfile {
+                id: "profile-custom-openai".to_string(),
+                name: "Maas蚂蚁数科".to_string(),
+                protocol: crate::models::ProviderProtocol::OpenAiCompat,
+                preset_tag: "custom".to_string(),
+                base_url: "https://maas-api.antdigital.com/v1".to_string(),
+                website_url: String::new(),
+                api_key: "sk-ant-keep".to_string(),
+                default_model: String::new(),
+                image_models: vec![],
+                all_models: vec![],
+                custom_models: vec![],
+                enabled_image_models: vec![],
+                enabled_text_models: vec![],
+                auth_code: String::new(),
+                polish_model: String::new(),
+                supports_image: true,
+                supports_text: true,
+            },
+        );
+        legacy_profiles.push(ProviderProfile {
+            id: "profile-tokeness".to_string(),
+            name: "Tokeness".to_string(),
+            protocol: crate::models::ProviderProtocol::OpenAiCompat,
+            preset_tag: "custom".to_string(),
+            base_url: "https://n.tokeness.dev/v1".to_string(),
+            website_url: String::new(),
+            api_key: "sk-tk-keep".to_string(),
+            default_model: String::new(),
+            image_models: vec![],
+            all_models: vec![],
+            custom_models: vec![],
+            enabled_image_models: vec![],
+            enabled_text_models: vec![],
+            auth_code: String::new(),
+            polish_model: String::new(),
+            supports_image: true,
+            supports_text: true,
+        });
+        for p in &mut legacy_profiles {
             p.website_url.clear();
         }
-        old.profiles[0].base_url = "https://n.tokeness.dev/v1".to_string();
         // 用户自定义过的官网链接不应被覆盖
-        if let Some(ark) = old.profiles.iter_mut().find(|p| p.preset_tag == "ark") {
+        if let Some(ark) = legacy_profiles.iter_mut().find(|p| p.preset_tag == "ark") {
             ark.website_url = "https://custom.ark.local".to_string();
             ark.api_key = "sk-ark-keep".to_string();
         }
+        if let Some(rh) = legacy_profiles
+            .iter_mut()
+            .find(|p| p.id == "profile-runninghub")
+        {
+            rh.api_key = "rh-key-keep".to_string();
+        }
+
+        let old = AppSettings {
+            builtin_seed_version: 2,
+            profiles: legacy_profiles,
+            active_profile_id: "profile-tokeness".to_string(),
+            active_polish_profile_id: "profile-custom-openai".to_string(),
+            ..Default::default()
+        };
         storage.save_settings(&old).unwrap();
 
         let upgraded = storage.load_settings();
         assert_eq!(upgraded.builtin_seed_version, BUILTIN_SEED_VERSION);
+        // 仅保留 4 个已配置实例，未配置空内置种子已自动清理迁入模板库
+        assert_eq!(upgraded.profiles.len(), 4);
         assert!(upgraded
             .profiles
             .iter()
             .any(|p| p.id == "profile-runninghub"
                 && p.website_url == "https://www.runninghub.cn/console"));
-        assert_eq!(upgraded.profiles[0].website_url, "https://tokeness.ai");
-        let openai = upgraded
+        assert!(upgraded
             .profiles
             .iter()
-            .find(|p| p.preset_tag == "openai")
-            .unwrap();
-        assert_eq!(
-            openai.website_url,
-            "https://platform.openai.com/settings/organization/billing/overview"
-        );
+            .any(|p| p.id == "profile-tokeness" && p.website_url == "https://tokeness.ai"));
+        assert!(upgraded
+            .profiles
+            .iter()
+            .any(|p| p.id == "profile-custom-openai"
+                && p.website_url == "https://maas.antdigital.com/"));
         let ark = upgraded
             .profiles
             .iter()

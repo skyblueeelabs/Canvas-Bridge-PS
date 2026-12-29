@@ -77,8 +77,60 @@ pub struct ProviderProfile {
     pub supports_text: bool,
 }
 
-/// 内置供应商预设版本：老配置升级时自动补充新增内建供应商、官网链接与 RunningHub/本地 SD 预设
-pub const BUILTIN_SEED_VERSION: u32 = 7;
+/// 内置供应商预设版本：v8 起切换为 CC-Switch 模板化模式（仅保留用户实际配置/添加的实例，未配置空预设迁入模板库）
+pub const BUILTIN_SEED_VERSION: u32 = 8;
+
+const LEGACY_BUILTIN_SEED_IDS: &[&str] = &[
+    "profile-custom-openai",
+    "profile-openai-official",
+    "profile-gemini-official",
+    "profile-dashscope",
+    "profile-ark",
+    "profile-bigmodel",
+    "profile-siliconflow",
+    "profile-hunyuan",
+    "profile-deepseek",
+    "profile-moonshot",
+    "profile-minimax",
+    "profile-longcat",
+    "profile-mimo",
+    "profile-runninghub",
+    "profile-sd-webui",
+];
+
+/// 判断某条目是否为旧版本自动塞入、且用户从未配置/改动过的空内置种子（用于 v8 模板化平滑清理）
+pub fn is_legacy_unconfigured_seed(
+    p: &ProviderProfile,
+    active_profile_id: &str,
+    active_polish_profile_id: &str,
+) -> bool {
+    if !LEGACY_BUILTIN_SEED_IDS.contains(&p.id.as_str()) {
+        return false;
+    }
+    if !p.api_key.trim().is_empty() {
+        return false;
+    }
+    if !p.custom_models.is_empty()
+        || !p.enabled_image_models.is_empty()
+        || !p.enabled_text_models.is_empty()
+    {
+        return false;
+    }
+    if p.id == "profile-custom-openai" {
+        let base = p.base_url.trim().trim_end_matches('/');
+        let name = p.name.trim();
+        return (base.is_empty() || base == "https://api.example.com/v1")
+            && (name.is_empty() || name == "自定义供应商");
+    }
+    if p.id == "profile-sd-webui" {
+        let base = p.base_url.trim().trim_end_matches('/');
+        return p.id != active_profile_id
+            && p.id != active_polish_profile_id
+            && p.all_models.is_empty()
+            && (base.is_empty() || base == "http://127.0.0.1:7860");
+    }
+    true
+}
 
 /// RunningHub OpenAPI v2 真实官方端点列表（前端按此 ID 同步展示中文模型名 + 真实接口路径）
 pub const RUNNINGHUB_DEFAULT_MODELS: &[&str] = &[
@@ -112,10 +164,14 @@ pub fn default_website_url_for_preset(preset_tag: &str, base_url: &str) -> Optio
         "longcat" => Some("https://longcat.chat/platform/api_keys"),
         "mimo" => Some("https://platform.xiaomimimo.com/"),
         "runninghub" => Some("https://www.runninghub.cn/console"),
+        "antdigital" => Some("https://maas.antdigital.com/"),
         "sdwebui" => Some("http://127.0.0.1:7860"),
         _ => {
-            if base_url.to_ascii_lowercase().contains("tokeness") {
+            let lower = base_url.to_ascii_lowercase();
+            if lower.contains("tokeness") {
                 Some("https://tokeness.ai")
+            } else if lower.contains("antdigital") || lower.contains("antfin") {
+                Some("https://maas.antdigital.com/")
             } else {
                 None
             }
@@ -480,87 +536,10 @@ pub struct AppSettings {
 
 impl Default for AppSettings {
     fn default() -> Self {
-        let custom_id = "profile-custom-openai".to_string();
-        let mut profiles = vec![
-                ProviderProfile {
-                    id: custom_id.clone(),
-                    name: "自定义供应商".to_string(),
-                    protocol: ProviderProtocol::OpenAiCompat,
-                    preset_tag: "custom".to_string(),
-                    base_url: "https://api.example.com/v1".to_string(),
-                    website_url: String::new(),
-                    api_key: String::new(),
-                    default_model: String::new(),
-                    image_models: vec![],
-                    all_models: vec![],
-                    custom_models: vec![],
-                    enabled_image_models: vec![],
-                    enabled_text_models: vec![],
-                    auth_code: String::new(),
-                    polish_model: String::new(),
-                    supports_image: true,
-                    supports_text: true,
-                },
-                ProviderProfile {
-                    id: "profile-openai-official".to_string(),
-                    name: "OpenAI 官方".to_string(),
-                    protocol: ProviderProtocol::OpenAiCompat,
-                    preset_tag: "openai".to_string(),
-                    base_url: "https://api.openai.com/v1".to_string(),
-                    website_url: "https://platform.openai.com/settings/organization/billing/overview".to_string(),
-                    api_key: String::new(),
-                    default_model: "gpt-image-1".to_string(),
-                    image_models: vec![
-                        "gpt-image-1".to_string(),
-                        "gpt-image-1-mini".to_string(),
-                        "dall-e-3".to_string(),
-                    ],
-                    all_models: vec![
-                        "gpt-image-1".to_string(),
-                        "gpt-image-1-mini".to_string(),
-                        "dall-e-3".to_string(),
-                    ],
-                    custom_models: vec![],
-                    enabled_image_models: vec![],
-                    enabled_text_models: vec![],
-                    auth_code: String::new(),
-                    polish_model: "gpt-4o-mini".to_string(),
-                    supports_image: true,
-                    supports_text: true,
-                },
-                ProviderProfile {
-                    id: "profile-gemini-official".to_string(),
-                    name: "Google Gemini 官方".to_string(),
-                    protocol: ProviderProtocol::Gemini,
-                    preset_tag: "gemini".to_string(),
-                    base_url: "https://generativelanguage.googleapis.com".to_string(),
-                    website_url: "https://aistudio.google.com/apikey".to_string(),
-                    api_key: String::new(),
-                    default_model: "gemini-2.5-flash-image-preview".to_string(),
-                    image_models: vec![
-                        "gemini-2.5-flash-image-preview".to_string(),
-                        "gemini-2.0-flash-exp-image-generation".to_string(),
-                        "imagen-3.0-generate-002".to_string(),
-                    ],
-                    all_models: vec![
-                        "gemini-2.5-flash-image-preview".to_string(),
-                        "gemini-2.0-flash-exp-image-generation".to_string(),
-                        "imagen-3.0-generate-002".to_string(),
-                    ],
-                    custom_models: vec![],
-                    enabled_image_models: vec![],
-                    enabled_text_models: vec![],
-                    auth_code: String::new(),
-                    polish_model: "gemini-2.0-flash".to_string(),
-                    supports_image: true,
-                    supports_text: true,
-                },
-        ];
-        profiles.extend(builtin_domestic_profiles());
         Self {
-            profiles,
-            active_profile_id: custom_id.clone(),
-            active_polish_profile_id: custom_id,
+            profiles: Vec::new(),
+            active_profile_id: String::new(),
+            active_polish_profile_id: String::new(),
             dock_mode: DockMode::SmartPsTop,
             auto_snap_ps: false,
             follow_ps_anchor: false,

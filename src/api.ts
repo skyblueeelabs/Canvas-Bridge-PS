@@ -105,6 +105,6 @@ export const api = {
   unlockPsPosition: () => invoke<AppSettings>("unlock_ps_position"),
   focusPhotoshop: () => invoke<boolean>("focus_photoshop"),
   getAppVersion: () => invoke<string>("get_app_version"),
-  checkUpdate: (source?: UpdateSource) =>
-    invoke<UpdateMetadata | null>("check_update", { source: source ?? null })
+  checkUpdate: (source?: UpdateSource, silent = false) =>
+    invoke<UpdateMetadata | null>("check_update", { source: source ?? null, silent })
 };

@@ -2,12 +2,15 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { api } from "./api";
-import { normalizeManualModelId } from "./constants/runninghubModels";
 import { ModelPicker } from "./components/ModelPicker";
-import { ModelManagerModal } from "./components/ModelManagerModal";
+import { SuppliersTab } from "./components/SuppliersTab";
 import { CompareModal } from "./components/CompareModal";
 import { MultiCompareModal } from "./components/MultiCompareModal";
-import { ProviderSelect, ProviderIcon, capabilityText, hostOf, profileShortName } from "./components/ProviderSelect";
+import {
+  ProviderSelect,
+  ProviderIcon,
+  hostOf
+} from "./components/ProviderSelect";
 import { LogPanel } from "./components/LogPanel";
 import { OutputWorkbench } from "./components/OutputWorkbench";
 import { UpdateModal } from "./components/UpdateModal";
@@ -34,7 +37,6 @@ import type {
   PromptPreset,
   ProviderBalance,
   ProviderProfile,
-  ProviderProtocol,
   ProxyMode,
   ProxyStatus,
   ReferenceImageItem,
@@ -225,11 +227,7 @@ export const App: React.FC = () => {
     }
   });
   const [toast, setToast] = useState<{ text: string; tone: "info" | "ok" | "err" } | null>(null);
-  const [showKey, setShowKey] = useState(false);
   const [editingProfileId, setEditingProfileId] = useState<string>("");
-  const [modelManagerOpen, setModelManagerOpen] = useState(false);
-  const [manualModelDraft, setManualModelDraft] = useState("");
-  const [manualModelKind, setManualModelKind] = useState<"image" | "chat">("image");
   const [presetTitleInput, setPresetTitleInput] = useState("");
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetsCollapsed, setPresetsCollapsed] = useState<boolean>(() => {
@@ -452,22 +450,57 @@ export const App: React.FC = () => {
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
-  // 启动 45 秒后静默检查一次更新（仅开启自动检查时执行，失败不打扰用户）
+  const settingsRef = useRef<AppSettings | null>(null);
+  settingsRef.current = settings;
+  const availableUpdateRef = useRef<UpdateMetadata | null>(null);
+  availableUpdateRef.current = availableUpdate;
+
+  // 自动更新检查：启动 45 秒后（距上次 ≥ 1 小时）静默检查，之后常驻每 1 小时复查一次；
+  // 1 小时内重启或热重载跳过本次，避免重复请求与日志刷屏（手动点「检查更新」不受冷却限制）
   useEffect(() => {
     if (!settings || settings.autoCheckUpdate === false) return;
-    const timer = window.setTimeout(async () => {
-      try {
-        const meta = await api.checkUpdate((settings.updateSource as UpdateSource) || "auto");
-        if (meta && meta.version !== settings.skippedUpdateVersion) {
-          setAvailableUpdate(meta);
-          setUpdateStatusHint(`发现新版本 v${meta.version}`);
-          setUpdateModalOpen(true);
+    const HOUR_MS = 60 * 60 * 1000;
+    const STARTUP_DELAY_MS = 45_000;
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const runSilentCheck = async () => {
+      if (cancelled) return;
+      const cur = settingsRef.current;
+      if (!cur || cur.autoCheckUpdate === false) return;
+      if (!availableUpdateRef.current) {
+        try {
+          const meta = await api.checkUpdate(
+            (cur.updateSource as UpdateSource) || "auto",
+            true
+          );
+          if (cancelled) return;
+          const nowIso = new Date().toISOString();
+          setSettings((prev) => (prev ? { ...prev, lastUpdateCheckAt: nowIso } : prev));
+          if (meta && meta.version !== cur.skippedUpdateVersion) {
+            setAvailableUpdate(meta);
+            setUpdateStatusHint(`发现新版本 v${meta.version}`);
+            setUpdateModalOpen(true);
+          }
+        } catch {
+          // 静默检查失败不弹报错
         }
-      } catch {
-        // 静默检查失败不弹报错
       }
-    }, 45_000);
-    return () => window.clearTimeout(timer);
+      if (!cancelled) {
+        timer = window.setTimeout(runSilentCheck, HOUR_MS);
+      }
+    };
+
+    const lastTs = settings.lastUpdateCheckAt ? Date.parse(settings.lastUpdateCheckAt) : NaN;
+    const elapsed = Number.isFinite(lastTs) ? Math.max(0, Date.now() - lastTs) : Infinity;
+    const initialDelay =
+      elapsed >= HOUR_MS ? STARTUP_DELAY_MS : Math.max(STARTUP_DELAY_MS, HOUR_MS - elapsed);
+
+    timer = window.setTimeout(runSilentCheck, initialDelay);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
   }, [settings?.autoCheckUpdate]);
 
   useEffect(() => {
@@ -580,16 +613,6 @@ export const App: React.FC = () => {
     () => (settings?.profiles || []).filter((p) => p.supportsText),
     [settings]
   );
-  const supplierGroups = useMemo(() => {
-    const all = settings?.profiles || [];
-    const isConfigured = (p: ProviderProfile) =>
-      p.protocol === "sd-web-ui" ? p.baseUrl.trim() !== "" : p.apiKey.trim() !== "";
-    return [
-      { label: "已配置 API", items: all.filter(isConfigured) },
-      { label: "未配置 API", items: all.filter((p) => !isConfigured(p)) }
-    ].filter((g) => g.items.length > 0);
-  }, [settings]);
-
   const activeProfile = useMemo(() => {
     if (!settings) return null;
     const found = settings.profiles.find((p) => p.id === settings.activeProfileId);
@@ -601,11 +624,6 @@ export const App: React.FC = () => {
       null
     );
   }, [settings]);
-
-  const editingProfile = useMemo(() => {
-    if (!settings) return null;
-    return settings.profiles.find((p) => p.id === editingProfileId) || activeProfile;
-  }, [settings, editingProfileId, activeProfile]);
 
   const polishProfile = useMemo(() => {
     if (!settings) return null;
@@ -622,8 +640,6 @@ export const App: React.FC = () => {
 
   const imageBusy = !!activeProfile && busyModelIds.includes(activeProfile.id);
   const polishBusy = !!polishProfile && busyModelIds.includes(polishProfile.id);
-  const editingBusy = !!editingProfile && busyModelIds.includes(editingProfile.id);
-  const editingBalanceBusy = !!editingProfile && busyBalanceIds.includes(editingProfile.id);
 
   useEffect(() => {
     activeProfileRef.current = activeProfile;
@@ -753,12 +769,6 @@ export const App: React.FC = () => {
     polishProfile?.baseUrl,
     polishProfile?.apiKey
   ]);
-
-  useEffect(() => {
-    if (!editingProfile) return;
-    setManualModelDraft("");
-    setManualModelKind(!editingProfile.supportsImage && editingProfile.supportsText ? "chat" : "image");
-  }, [editingProfile?.id]);
 
   const persistSettings = async (next: AppSettings, quiet = false): Promise<boolean> => {
     setSettings(next);
@@ -915,24 +925,6 @@ export const App: React.FC = () => {
     } finally {
       setBusyModelIds((prev) => prev.filter((id) => id !== prof.id));
     }
-  };
-
-  const handlePersistProfilePatch = async (
-    profileId: string,
-    patch: Partial<ProviderProfile>
-  ) => {
-    if (!settings) return;
-    const profiles = settings.profiles.map((p) =>
-      p.id === profileId ? { ...p, ...patch } : p
-    );
-    if (
-      patch.defaultModel !== undefined &&
-      activeProfile &&
-      profileId === activeProfile.id
-    ) {
-      setSelectedModel(patch.defaultModel);
-    }
-    await persistSettings({ ...settings, profiles }, true);
   };
 
   const handleAddManualModel = async (
@@ -1096,7 +1088,7 @@ export const App: React.FC = () => {
         }
       } else {
         if (!activeProfile.apiKey.trim()) {
-          showToast("生图供应商尚未填写 API Key，请先在「供应商」中填写", "err");
+          showToast("生图供应商尚未填写 API Key，请先在「供应商」中填写并保存", "err");
           setEditingProfileId(activeProfile.id);
           setTab("suppliers");
           return;
@@ -1705,12 +1697,12 @@ export const App: React.FC = () => {
 
   const handlePolish = async () => {
     if (!polishProfile) {
-      showToast("请先配置 AI 润饰供应商", "err");
+      showToast("请先添加支持 AI 润饰的供应商", "err");
       setTab("suppliers");
       return;
     }
     if (!polishProfile.apiKey.trim()) {
-      showToast("润饰供应商尚未填写 API Key，请先在「供应商」中填写", "err");
+      showToast("润饰供应商尚未填写 API Key，请先在「供应商」中填写并保存", "err");
       setEditingProfileId(polishProfile.id);
       setTab("suppliers");
       return;
@@ -1912,95 +1904,78 @@ export const App: React.FC = () => {
     }
   };
 
-  const updateEditingProfile = (patch: Partial<ProviderProfile>) => {
-    if (!settings || !editingProfile) return;
-    const profiles = settings.profiles.map((p) =>
-      p.id === editingProfile.id ? { ...p, ...patch } : p
-    );
-    setSettings({ ...settings, profiles });
-  };
+  const handleSaveProfile = async (savedProfile: ProviderProfile) => {
+    if (!settings) return;
+    const exists = settings.profiles.some((p) => p.id === savedProfile.id);
+    const profiles = exists
+      ? settings.profiles.map((p) => (p.id === savedProfile.id ? savedProfile : p))
+      : [...settings.profiles, savedProfile];
 
-  const toggleEditingCapability = (field: "supportsImage" | "supportsText", value: boolean) => {
-    if (!settings || !editingProfile) return;
-    if (!value) {
-      const stillCapable = settings.profiles.some(
-        (p) => p.id !== editingProfile.id && p[field]
-      );
-      if (!stillCapable) {
-        showToast(
-          field === "supportsImage"
-            ? "至少保留一个支持图像的供应商"
-            : "至少保留一个支持文本的供应商",
-          "err"
-        );
-        return;
-      }
-    }
-    const profiles = settings.profiles.map((p) =>
-      p.id === editingProfile.id ? { ...p, [field]: value } : p
-    );
     let activeProfileId = settings.activeProfileId;
     let activePolishProfileId = settings.activePolishProfileId;
-    if (field === "supportsImage" && !value && activeProfileId === editingProfile.id) {
-      const next = profiles.find((p) => p.supportsImage);
-      if (next) {
-        activeProfileId = next.id;
-        setSelectedModel(pickDefaultImageModel(next));
+
+    if (!exists) {
+      if (!activeProfileId && savedProfile.supportsImage) {
+        activeProfileId = savedProfile.id;
+      }
+      if (!activePolishProfileId && savedProfile.supportsText) {
+        activePolishProfileId = savedProfile.id;
+      }
+    } else {
+      if (activeProfileId === savedProfile.id && !savedProfile.supportsImage) {
+        const nextImg = profiles.find((p) => p.supportsImage);
+        if (nextImg) activeProfileId = nextImg.id;
+      }
+      if (activePolishProfileId === savedProfile.id && !savedProfile.supportsText) {
+        const nextTxt = profiles.find((p) => p.supportsText);
+        if (nextTxt) activePolishProfileId = nextTxt.id;
       }
     }
-    if (field === "supportsText" && !value && activePolishProfileId === editingProfile.id) {
-      const next = profiles.find((p) => p.supportsText);
-      if (next) activePolishProfileId = next.id;
+
+    setEditingProfileId(savedProfile.id);
+    if (activeProfileId === savedProfile.id) {
+      setSelectedModel(pickDefaultImageModel(savedProfile));
     }
-    setSettings({ ...settings, profiles, activeProfileId, activePolishProfileId });
+    await persistSettings(
+      { ...settings, profiles, activeProfileId, activePolishProfileId },
+      true
+    );
+    showToast(exists ? `已保存供应商：${savedProfile.name}` : `已添加供应商：${savedProfile.name}`, "ok");
+    pushLog(
+      "info",
+      exists ? `已更新供应商：${savedProfile.name}` : `已添加供应商：${savedProfile.name}`,
+      hostOf(savedProfile.baseUrl)
+    );
   };
 
-  const addNewProfile = async () => {
+  const handleReorderProfiles = async (nextProfiles: ProviderProfile[]) => {
     if (!settings) return;
-    const id = `profile_${Date.now()}`;
-    const nextProfile: ProviderProfile = {
-      id,
-      name: "自定义供应商",
-      protocol: "open-ai-compat",
-      presetTag: "custom",
-      baseUrl: "https://",
-      apiKey: "",
-      defaultModel: "",
-      imageModels: [],
-      allModels: [],
-      polishModel: "",
-      supportsImage: true,
-      supportsText: true,
-      websiteUrl: "",
-      customModels: [],
-      enabledImageModels: [],
-      enabledTextModels: [],
-      authCode: ""
-    };
-    const nextSettings = { ...settings, profiles: [...settings.profiles, nextProfile] };
-    setEditingProfileId(id);
-    await persistSettings(nextSettings, true);
-    pushLog("info", "已新建供应商", "填写接口地址与 API Key 后点击保存");
+    await persistSettings({ ...settings, profiles: nextProfiles }, true);
   };
 
-  const deleteEditingProfile = async () => {
-    if (!settings || !editingProfile || settings.profiles.length <= 1) return;
-    const removedName = editingProfile.name;
-    const remaining = settings.profiles.filter((p) => p.id !== editingProfile.id);
-    const wasActive = settings.activeProfileId === editingProfile.id;
-    const wasPolish = settings.activePolishProfileId === editingProfile.id;
-    const activeProfileId = wasActive ? remaining[0].id : settings.activeProfileId;
-    const activePolishProfileId = wasPolish ? remaining[0].id : settings.activePolishProfileId;
-    setEditingProfileId(remaining[0].id);
+  const handleDeleteProfile = async (target: ProviderProfile) => {
+    if (!settings) return;
+    const remaining = settings.profiles.filter((p) => p.id !== target.id);
+    const wasActive = settings.activeProfileId === target.id;
+    const wasPolish = settings.activePolishProfileId === target.id;
+    const nextImage = remaining.find((p) => p.supportsImage) || remaining[0] || null;
+    const nextText = remaining.find((p) => p.supportsText) || nextImage;
+    const activeProfileId = wasActive ? nextImage?.id || "" : settings.activeProfileId;
+    const activePolishProfileId = wasPolish
+      ? nextText?.id || ""
+      : settings.activePolishProfileId;
+    if (editingProfileId === target.id) {
+      setEditingProfileId(remaining[0]?.id || "");
+    }
     if (wasActive) {
-      const next = remaining[0];
-      setSelectedModel(pickDefaultImageModel(next));
+      setSelectedModel(nextImage ? pickDefaultImageModel(nextImage) : "");
     }
     await persistSettings(
       { ...settings, profiles: remaining, activeProfileId, activePolishProfileId },
       true
     );
-    pushLog("warn", `删除供应商：${removedName}`);
+    showToast(`已删除供应商：${target.name}`, "info");
+    pushLog("warn", `删除供应商：${target.name}`);
   };
 
   const handleSavePreset = async () => {
@@ -3911,460 +3886,29 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {tab === "suppliers" && settings && editingProfile && (
-          <div className="suppliers-layout">
-            {/* 供应商列表：内置 OpenAI / Gemini 与可改名的自定义供应商 */}
-            <section className="card">
-              <div className="row between wrap gap-6 mb-6">
-                <span className="label">AI 供应商 · 内置与自定义</span>
-                <div className="row gap-4">
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    title="导出便携 API 配置文件（JSON），可用于迁移到其他电脑"
-                    onClick={handleExportApiConfig}
-                  >
-                    导出 API
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    title="从导出的 API 配置文件导入并合并供应商与 Key（导入后本机自动加密）"
-                    onClick={handleImportApiConfig}
-                  >
-                    导入 API
-                  </button>
-                  <button type="button" className="btn btn-xs btn-tint" onClick={() => addNewProfile()}>
-                    ＋ 自定义
-                  </button>
-                </div>
-              </div>
-              <div className="backup-hint mb-6">
-                本机 API Key 已使用 Windows DPAPI 自动加密存储，无法直接拷贝到其他电脑解密；换机或备份请使用上方「导出 API / 导入 API」。
-              </div>
-              <div className="stack gap-6">
-                {supplierGroups.map((group) => (
-                  <div key={group.label} className="supplier-group">
-                    <div className="supplier-group-label">
-                      {group.label} · {group.items.length}
-                    </div>
-                    <div className="supplier-pills">
-                      {group.items.map((p) => (
-                        <button
-                          key={p.id}
-                          type="button"
-                          className={`supplier-pill ${p.id === editingProfile.id ? "active" : ""}`}
-                          title={`${p.name}\n${hostOf(p.baseUrl)} · ${capabilityText(p)}${p.presetTag !== "custom" ? " · 内置" : ""}${p.apiKey.trim() ? "" : " · 未填 Key"}${p.id === activeProfile?.id ? "\n当前生图供应商" : ""}${p.id === polishProfile?.id ? "\n当前润饰供应商" : ""}`}
-                          onClick={() => setEditingProfileId(p.id)}
-                        >
-                          <ProviderIcon profile={p} size={16} />
-                          <span className="supplier-pill-name">{profileShortName(p)}</span>
-                          {p.id === activeProfile?.id && (
-                            <span className="dot-mini accent" title="生图使用中" />
-                          )}
-                          {p.id === polishProfile?.id && (
-                            <span className="dot-mini sky" title="润饰使用中" />
-                          )}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
-
-            {/* 编辑供应商 */}
-            <section className="card">
-              <div className="row between wrap gap-6 mb-6">
-                <span className="label">编辑供应商</span>
-                <span className="row wrap gap-4">
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-tint"
-                    disabled={
-                      editingBalanceBusy ||
-                      !maySupportBalance(editingProfile) ||
-                      (editingProfile.protocol !== "sd-web-ui" && !editingProfile.apiKey.trim())
-                    }
-                    title={
-                      !maySupportBalance(editingProfile)
-                        ? "该平台暂不支持 API 余额查询"
-                        : "查询当前供应商账户余额"
-                    }
-                    onClick={() => handleQueryBalance(editingProfile, false)}
-                  >
-                    {editingBalanceBusy ? "查询中…" : "查余额"}
-                  </button>
-                  {(editingProfile.websiteUrl || "").trim() && (
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-sky"
-                      title={`打开官网：${editingProfile.websiteUrl}`}
-                      onClick={() => handleOpenWebsite(editingProfile.websiteUrl)}
-                    >
-                      官网 ↗
-                    </button>
-                  )}
-                  {editingProfile.presetTag === "custom" && (
-                    <span className="tag tag-cancelled">自定义 · 可改名</span>
-                  )}
-                  {editingProfile.id === activeProfile?.id && (
-                    <span className="tag tag-accent">生图使用中</span>
-                  )}
-                  {editingProfile.id === polishProfile?.id && (
-                    <span className="tag tag-running">润饰使用中</span>
-                  )}
-                </span>
-              </div>
-              {(balances[editingProfile.id] || balanceErrors[editingProfile.id]) && (
-                <div className="supplier-balance-bar mb-6">
-                  {balanceErrors[editingProfile.id] ? (
-                    <span className="balance-err">{balanceErrors[editingProfile.id]}</span>
-                  ) : (
-                    <>
-                      <span
-                        className={
-                          balances[editingProfile.id].supported ? "balance-value" : "balance-muted"
-                        }
-                      >
-                        余额：{balances[editingProfile.id].summary}
-                      </span>
-                      {balances[editingProfile.id].detail && (
-                        <span className="balance-detail">{balances[editingProfile.id].detail}</span>
-                      )}
-                    </>
-                  )}
-                </div>
-              )}
-              <div className="stack gap-8">
-                <label className="field">
-                  <span>名称</span>
-                  <input
-                    className="input"
-                    value={editingProfile.name}
-                    onChange={(e) => updateEditingProfile({ name: e.target.value })}
-                  />
-                </label>
-
-                <div className="field">
-                  <span>协议</span>
-                  <div className="segmented compact">
-                    {(["open-ai-compat", "gemini", "running-hub", "sd-web-ui"] as ProviderProtocol[]).map((proto) => (
-                      <button
-                        key={proto}
-                        type="button"
-                        className={`seg-btn ${editingProfile.protocol === proto ? "active" : ""}`}
-                        onClick={() => updateEditingProfile({ protocol: proto })}
-                      >
-                        {proto === "open-ai-compat"
-                          ? "OpenAI 兼容"
-                          : proto === "gemini"
-                            ? "Gemini 原生"
-                            : proto === "running-hub"
-                              ? "RunningHub"
-                              : "本地 SD"}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="field">
-                  <span>支持能力（决定出现在生图还是润饰供应商下拉中）</span>
-                  <div className="cap-row">
-                    <label className="check-label">
-                      <input
-                        type="checkbox"
-                        checked={editingProfile.supportsImage}
-                        onChange={(e) => toggleEditingCapability("supportsImage", e.target.checked)}
-                      />
-                      <span>支持图像（生图）</span>
-                    </label>
-                    <label className="check-label">
-                      <input
-                        type="checkbox"
-                        checked={editingProfile.supportsText}
-                        onChange={(e) => toggleEditingCapability("supportsText", e.target.checked)}
-                      />
-                      <span>支持文本（AI 润饰）</span>
-                    </label>
-                  </div>
-                </div>
-
-                <label className="field">
-                  <span>接口地址</span>
-                  <input
-                    className="input"
-                    value={editingProfile.baseUrl}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      const lower = val.toLowerCase();
-                      if (
-                        editingProfile.protocol === "open-ai-compat" &&
-                        (lower.includes("runninghub.cn") || lower.includes("runninghub.ai"))
-                      ) {
-                        updateEditingProfile({ baseUrl: val, protocol: "running-hub" });
-                        showToast("已自动切换协议为 RunningHub", "info", undefined, false);
-                      } else {
-                        updateEditingProfile({ baseUrl: val });
-                      }
-                    }}
-                    placeholder={
-                      editingProfile.protocol === "running-hub"
-                        ? "https://www.runninghub.cn"
-                        : editingProfile.protocol === "sd-web-ui"
-                          ? "http://127.0.0.1:7860"
-                          : "https://relay.example.com/v1"
-                    }
-                  />
-                </label>
-
-                {editingProfile.protocol === "sd-web-ui" && (
-                  <div className="backup-hint">
-                    本地 SD WebUI / Forge 启动参数请加上 <code>--api</code>（默认端口 <code>http://127.0.0.1:7860</code>）。请求自动直连绕过系统代理，模型可留空默认使用 SD 当前加载的 Checkpoint。
-                  </div>
-                )}
-
-                <label className="field">
-                  <span>官网 / 充值网址（可选）</span>
-                  <div className="row gap-6">
-                    <input
-                      className="input flex-1"
-                      value={editingProfile.websiteUrl || ""}
-                      onChange={(e) => updateEditingProfile({ websiteUrl: e.target.value })}
-                      placeholder="https://tokeness.ai"
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={!(editingProfile.websiteUrl || "").trim()}
-                      title="在系统默认浏览器中打开该供应商官网或充值页"
-                      onClick={() => handleOpenWebsite(editingProfile.websiteUrl)}
-                    >
-                      🌐 打开官网 ↗
-                    </button>
-                  </div>
-                </label>
-
-                <label className="field">
-                  <span>
-                    {editingProfile.protocol === "sd-web-ui"
-                      ? "API Key（本地 SD 可留空；若开了 --api-auth 可填 用户名:密码）"
-                      : "API Key（本机 DPAPI 加密保存）"}
-                  </span>
-                  <div className="row gap-6">
-                    <input
-                      className="input flex-1"
-                      type={showKey ? "text" : "password"}
-                      value={editingProfile.apiKey}
-                      onChange={(e) => updateEditingProfile({ apiKey: e.target.value })}
-                      placeholder={
-                        editingProfile.protocol === "sd-web-ui"
-                          ? "可留空（或填 user:pass）"
-                          : "sk-..."
-                      }
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => setShowKey((v) => !v)}
-                    >
-                      {showKey ? "隐藏" : "显示"}
-                    </button>
-                  </div>
-                </label>
-
-                {editingProfile.protocol === "running-hub" && (
-                  <label className="field">
-                    <span>AI 应用 ID / 附加授权码（选填）</span>
-                    <input
-                      className="input"
-                      value={editingProfile.authCode || ""}
-                      onChange={(e) => updateEditingProfile({ authCode: e.target.value })}
-                      placeholder="留空走标准模型 OpenAPI v2；填 webappId 走 AI 应用（支持 webappId:提示词节点:图片节点）"
-                    />
-                  </label>
-                )}
-
-                {(() => {
-                  const customSet = new Set(uniqueStrings(editingProfile.customModels || []));
-                  const enabledImg = uniqueStrings(editingProfile.enabledImageModels || []);
-                  const enabledTxt = uniqueStrings(editingProfile.enabledTextModels || []);
-                  const enabledTotal = uniqueStrings([...enabledImg, ...enabledTxt]).length;
-                  const remoteTotal = editingProfile.allModels.length;
-
-                  const submitQuickManual = () => {
-                    const clean = normalizeManualModelId(
-                      manualModelDraft,
-                      editingProfile.protocol === "running-hub"
-                    );
-                    if (!clean) return;
-                    handleAddManualModel(editingProfile.id, clean, manualModelKind, false);
-                    setManualModelDraft("");
-                  };
-
-                  return (
-                    <div className="supplier-model-box">
-                      <div className="supplier-model-head">
-                        <div className="supplier-refresh-info">
-                          <strong>模型管理</strong>
-                          <span className="muted-xs">
-                            已启用 {enabledTotal} 个 · 远端 {remoteTotal} 个
-                            {customSet.size > 0 ? `（含 ${customSet.size} 手动）` : ""}
-                          </span>
-                        </div>
-                        <div className="row gap-4">
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-tint"
-                            disabled={
-                              editingBusy ||
-                              (editingProfile.protocol === "sd-web-ui"
-                                ? !editingProfile.baseUrl.trim()
-                                : editingProfile.protocol === "running-hub"
-                                  ? !editingProfile.apiKey.trim()
-                                  : !editingProfile.baseUrl.trim() || !editingProfile.apiKey.trim())
-                            }
-                            title={
-                              editingProfile.protocol === "sd-web-ui"
-                                ? "从本地 SD WebUI / Forge 拉取已安装的模型（Checkpoint）列表"
-                                : "拉取远端可用模型列表（自动保留手动与已启用模型）"
-                            }
-                            onClick={() => handleRefreshModels(editingProfile)}
-                          >
-                            {editingBusy ? "拉取中…" : "↻ 刷新远端"}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-sky"
-                            title="打开模型挑选面板，按类别勾选常用模型并管理手动模型"
-                            onClick={() => setModelManagerOpen(true)}
-                          >
-                            ⚙ 挑选模型
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="model-manual-add-row">
-                        <input
-                          className="input input-sm flex-1"
-                          type="text"
-                          value={manualModelDraft}
-                          onChange={(e) => setManualModelDraft(e.target.value)}
-                          placeholder={
-                            editingProfile.protocol === "running-hub"
-                              ? "粘贴 RunningHub 接口 URL，或「中文名 | 接口路径」"
-                              : "手动输入模型 ID（刷新不会删除）"
-                          }
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              submitQuickManual();
-                            }
-                          }}
-                        />
-                        <div className="segmented compact manual-kind-seg">
-                          <button
-                            type="button"
-                            className={`seg-btn ${manualModelKind === "image" ? "active" : ""}`}
-                            onClick={() => setManualModelKind("image")}
-                          >
-                            生图
-                          </button>
-                          <button
-                            type="button"
-                            className={`seg-btn ${manualModelKind === "chat" ? "active" : ""}`}
-                            onClick={() => setManualModelKind("chat")}
-                          >
-                            对话
-                          </button>
-                        </div>
-                        <button
-                          type="button"
-                          className="btn btn-xs btn-primary"
-                          disabled={!manualModelDraft.trim()}
-                          onClick={submitQuickManual}
-                        >
-                          ＋ 添加
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })()}
-
-                {editingProfile.supportsImage && (
-                  <div className="field">
-                    <span>
-                      默认生图模型（已启用 {(editingProfile.enabledImageModels || []).length} / 远端 {editingProfile.allModels.length}）
-                    </span>
-                    <ModelPicker
-                      selectedModel={editingProfile.defaultModel}
-                      enabledModels={editingProfile.enabledImageModels}
-                      customModels={editingProfile.customModels}
-                      imageModels={editingProfile.imageModels}
-                      allModels={editingProfile.allModels}
-                      loading={editingBusy}
-                      placeholder="选择或搜索生图模型..."
-                      onSelect={(m) => handleSelectModel(m, editingProfile.id)}
-                      onManualAdd={(m) =>
-                        handleAddManualModel(editingProfile.id, m, "image", true)
-                      }
-                      onRefresh={() => handleRefreshModels(editingProfile)}
-                    />
-                  </div>
-                )}
-
-                {editingProfile.supportsText && (
-                  <div className="field">
-                    <span>
-                      默认 AI 润饰模型（已启用 {(editingProfile.enabledTextModels || []).length} / 对话模型）
-                    </span>
-                    <ModelPicker
-                      kind="chat"
-                      selectedModel={editingProfile.polishModel}
-                      enabledModels={editingProfile.enabledTextModels}
-                      customModels={editingProfile.customModels}
-                      imageModels={[]}
-                      allModels={editingProfile.allModels}
-                      loading={editingBusy}
-                      placeholder="获取并选择润饰用的对话模型..."
-                      onSelect={(m) => handleSelectPolishModel(m, editingProfile.id)}
-                      onManualAdd={(m) =>
-                        handleAddManualModel(editingProfile.id, m, "chat", true)
-                      }
-                      onRefresh={() => handleRefreshModels(editingProfile)}
-                    />
-                  </div>
-                )}
-
-                {!editingProfile.supportsImage && !editingProfile.supportsText && (
-                  <div className="backup-hint">已关闭全部能力，该供应商不会出现在工作台的下拉选择中。</div>
-                )}
-
-                <div className="row between gap-6 pt-4">
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-danger"
-                    disabled={settings.profiles.length <= 1}
-                    onClick={deleteEditingProfile}
-                  >
-                    删除
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    onClick={() => {
-                      if (activeProfile && editingProfile.id === activeProfile.id) {
-                        setSelectedModel(editingProfile.defaultModel);
-                      }
-                      persistSettings(settings, false);
-                    }}
-                  >
-                    保存
-                  </button>
-                </div>
-              </div>
-            </section>
-          </div>
+        {tab === "suppliers" && settings && (
+          <SuppliersTab
+            profiles={settings.profiles}
+            activeProfile={activeProfile}
+            polishProfile={polishProfile}
+            selectedProfileId={editingProfileId}
+            narrow={!isWideWorkbench}
+            balances={balances}
+            balanceErrors={balanceErrors}
+            busyBalanceIds={busyBalanceIds}
+            maySupportBalance={maySupportBalance}
+            onSelectEditId={setEditingProfileId}
+            onSelectImage={(pid) => handleSelectProfile(pid)}
+            onSelectPolish={(pid) => handleSelectPolishProfile(pid)}
+            onSaveProfile={handleSaveProfile}
+            onDeleteProfile={handleDeleteProfile}
+            onReorderProfiles={handleReorderProfiles}
+            onQueryBalance={(p) => handleQueryBalance(p, false)}
+            onOpenWebsite={(url) => handleOpenWebsite(url)}
+            onExport={handleExportApiConfig}
+            onImport={handleImportApiConfig}
+            onToast={(text, tone) => showToast(text, tone)}
+          />
         )}
 
         {tab === "settings" && settings && (
@@ -5509,19 +5053,6 @@ export const App: React.FC = () => {
         metadata={availableUpdate}
         onSkip={handleSkipUpdateVersion}
         onClose={() => setUpdateModalOpen(false)}
-      />
-      <ModelManagerModal
-        open={modelManagerOpen}
-        profile={editingProfile}
-        loading={editingBusy}
-        onRefresh={() => editingProfile && handleRefreshModels(editingProfile)}
-        onUpdateProfile={(patch) =>
-          editingProfile && handlePersistProfilePatch(editingProfile.id, patch)
-        }
-        onAddManualModel={(modelId, kind) =>
-          editingProfile && handleAddManualModel(editingProfile.id, modelId, kind, false)
-        }
-        onClose={() => setModelManagerOpen(false)}
       />
     </div>
   );
