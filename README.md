@@ -49,7 +49,7 @@ Canvas Bridge PS 是一个**纯本地效率工具**，没有任何官方云端�
   <img src="./docs/images/real-workbench.png" alt="Canvas Bridge PS 宽屏双栏工作台真实截图" width="100%" />
 </p>
 
-| 窄窗伴侣模式（贴身不挡 PS 图层） | 历史收藏分组（Coser 后期 / 人像精修等） | 12 家官方图标与外置刷新模型 |
+| 窄窗伴侣模式（贴身不挡 PS 图层） | 历史工作台（左侧收藏分组 + 多列画廊） | 供应商 v2 工作台（17 家预设 + 双列表单） |
 | :---: | :---: | :---: |
 | <img src="./docs/images/real-companion.png" alt="窄窗伴侣模式真实截图" width="100%" /> | <img src="./docs/images/real-history.png" alt="历史收藏分组真实截图" width="100%" /> | <img src="./docs/images/real-suppliers.png" alt="供应商管理真实截图" width="100%" /> |
 
