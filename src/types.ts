@@ -81,6 +81,23 @@ export interface AppSettings {
   lockShapeOnEdit?: boolean;
   proxyMode?: ProxyMode;
   proxyUrl?: string;
+  preferredPsPath?: string;
+  customPsPaths?: string[];
+  autoLaunchPs?: boolean;
+}
+
+export interface PhotoshopInstallation {
+  path: string;
+  label: string;
+  source: string;
+  isPortable: boolean;
+  isRunning: boolean;
+}
+
+export interface LaunchPsResult {
+  status: "launched" | "focused";
+  path: string;
+  label: string;
 }
 
 export interface SelectionBounds {

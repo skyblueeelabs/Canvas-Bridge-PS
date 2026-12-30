@@ -1198,3 +1198,150 @@ code {
     display: none;
   }
 }
+
+/* Open Source Declaration & Support Section */
+.support-site-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 18px;
+  align-items: stretch;
+}
+
+.support-site-card {
+  padding: 22px 24px;
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--card-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.support-site-decl {
+  border-color: rgba(16, 185, 129, 0.34);
+}
+
+.support-site-card h3 {
+  margin: 0;
+  font-size: 17px;
+  color: var(--text-strong);
+}
+
+.support-site-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.s-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.s-badge.is-free {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+  border: 1px solid rgba(16, 185, 129, 0.32);
+}
+
+.s-badge.is-license {
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+  border: 1px solid rgba(245, 158, 11, 0.32);
+}
+
+.s-badge.is-local {
+  background: rgba(2, 132, 199, 0.12);
+  color: #0369a1;
+  border: 1px solid rgba(2, 132, 199, 0.3);
+}
+
+:root[data-theme="dark"] .s-badge.is-free { color: #6ee7b7; }
+:root[data-theme="dark"] .s-badge.is-license { color: #fcd34d; }
+:root[data-theme="dark"] .s-badge.is-local { color: #7dd3fc; }
+
+.support-site-links {
+  margin-top: auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.support-site-sub {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+
+.support-site-qrs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.support-site-qr-item {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px;
+  background: var(--prov-chip-bg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.qr-label {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.qr-label.is-wechat { color: #059669; }
+.qr-label.is-alipay { color: #0284c7; }
+:root[data-theme="dark"] .qr-label.is-wechat { color: #6ee7b7; }
+:root[data-theme="dark"] .qr-label.is-alipay { color: #7dd3fc; }
+
+.qr-box {
+  width: 100%;
+  max-width: 152px;
+  aspect-ratio: 1 / 1;
+  padding: 6px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+}
+
+.qr-box img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  cursor: zoom-in;
+}
+
+.support-site-footnote {
+  margin: auto 0 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.trademark-note {
+  margin: 16px 0 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+@media (max-width: 920px) {
+  .support-site-grid {
+    grid-template-columns: 1fr;
+  }
+}

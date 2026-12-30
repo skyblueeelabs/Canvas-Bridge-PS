@@ -416,7 +416,7 @@ fn save_ps_json(path: &Path, doc: &Value) -> Result<()> {
     Ok(())
 }
 
-fn installed_for_root(root: &Path, info: &ManifestInfo) -> Option<(String, String)> {
+fn installed_for_root(root: &Path, info: &ManifestInfo) -> Option<(String, String, bool)> {
     let ps_json_path = root.join("PluginsInfo").join("v1").join("PS.json");
     let doc = load_ps_json(&ps_json_path).ok()?;
     let arr = doc.get("plugins").and_then(|v| v.as_array())?;
@@ -444,7 +444,10 @@ fn installed_for_root(root: &Path, info: &ManifestInfo) -> Option<(String, Strin
     if !dir.join("manifest.json").is_file() {
         return None;
     }
-    Some((version, dir.to_string_lossy().to_string()))
+    let script_outdated = fs::read(dir.join("bridge.js"))
+        .map(|bytes| bytes != BRIDGE_JS.as_bytes())
+        .unwrap_or(true);
+    Some((version, dir.to_string_lossy().to_string(), script_outdated))
 }
 
 fn status_for_roots(info: &ManifestInfo, roots: &[PathBuf]) -> BridgePluginStatus {
@@ -452,11 +455,11 @@ fn status_for_roots(info: &ManifestInfo, roots: &[PathBuf]) -> BridgePluginStatu
     let mut installed_version = String::new();
     let mut needs_update = false;
     for root in roots {
-        if let Some((ver, path)) = installed_for_root(root, info) {
+        if let Some((ver, path, script_outdated)) = installed_for_root(root, info) {
             if installed_version.is_empty() {
                 installed_version = ver.clone();
             }
-            if ver != info.version {
+            if ver != info.version || script_outdated {
                 needs_update = true;
             }
             installed_paths.push(path);
@@ -510,6 +513,19 @@ pub fn install_bridge_plugin(manual: Option<&str>) -> Result<BridgePluginStatus>
     let roots = target_uxp_roots(manual);
     install_into_roots(&info, &roots)?;
     Ok(status_for_roots(&info, &roots))
+}
+
+/// 若用户已安装插件但 bridge.js 脚本落后于内置最新版且 PS 未运行，静默同步脚本文件以便下次启动 PS 直接生效
+pub fn sync_installed_plugin_if_idle(manual: Option<&str>) -> bool {
+    let Ok(info) = manifest_info() else {
+        return false;
+    };
+    let roots = target_uxp_roots(manual);
+    let status = status_for_roots(&info, &roots);
+    if status.installed && status.needs_update && !status.ps_running {
+        return install_into_roots(&info, &roots).is_ok();
+    }
+    false
 }
 
 #[cfg(test)]

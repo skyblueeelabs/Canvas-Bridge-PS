@@ -4,6 +4,7 @@ mod models;
 mod net_proxy;
 mod plugin_install;
 mod providers;
+mod ps_launcher;
 mod storage;
 mod updater;
 mod win32_dock;
@@ -23,8 +24,8 @@ use crate::bridge::PsBridgeHub;
 use crate::models::{
     ApiConfigImportResult, AppSettings, BackupCleanupResult, BridgeStatus, CapturedImage, DockMode,
     FetchModelsResult, GenerateRequest, GeneratedImage, GenerationSlot, GenerationTask,
-    PromptHistoryItem, PromptPreset, ProviderBalance, ProviderProfile, ProviderProtocol,
-    SdWebUiResources, SelectionBounds, TaskStatus,
+    LaunchPsResult, PhotoshopInstallation, PromptHistoryItem, PromptPreset, ProviderBalance,
+    ProviderProfile, ProviderProtocol, SdWebUiResources, SelectionBounds, TaskStatus,
 };
 use crate::storage::AppStorage;
 
@@ -1971,6 +1972,70 @@ async fn focus_photoshop() -> Result<bool, String> {
 }
 
 #[tauri::command]
+async fn list_photoshop_installations(
+    state: State<'_, Arc<SharedState>>,
+) -> Result<Vec<PhotoshopInstallation>, String> {
+    let mut settings = state.settings.read().await.clone();
+    let (list, migrated) = tokio::task::spawn_blocking(move || {
+        let migrated = ps_launcher::resolve_migrated_preferred_path(&settings);
+        if let Some(ref next_pref) = migrated {
+            settings.preferred_ps_path = next_pref.clone();
+        }
+        (ps_launcher::list_installations(&settings), migrated)
+    })
+    .await
+    .map_err(|e| format!("扫描 Photoshop 失败：{}", e))?;
+
+    if let Some(next_pref) = migrated {
+        let mut guard = state.settings.write().await;
+        guard.preferred_ps_path = next_pref;
+        let _ = state.storage.save_settings(&guard);
+    }
+    Ok(list)
+}
+
+#[tauri::command]
+async fn launch_photoshop(
+    state: State<'_, Arc<SharedState>>,
+    path: Option<String>,
+    force_new: Option<bool>,
+) -> Result<LaunchPsResult, String> {
+    let settings = state.settings.read().await.clone();
+    let explicit = path.unwrap_or_default();
+    let force = force_new.unwrap_or(false);
+    let res = match tokio::task::spawn_blocking(move || -> Result<LaunchPsResult, String> {
+        let target = if !explicit.trim().is_empty() {
+            explicit
+        } else if !settings.preferred_ps_path.trim().is_empty() {
+            settings.preferred_ps_path.clone()
+        } else {
+            let list = ps_launcher::list_installations(&settings);
+            list.into_iter()
+                .next()
+                .map(|x| x.path)
+                .ok_or_else(|| "未自动检测到 Photoshop，请手动选择启动程序（.exe / .lnk / .bat）".to_string())?
+        };
+        ps_launcher::launch_photoshop(&target, force).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("启动任务执行失败：{}", e))?
+    {
+        Ok(r) => r,
+        Err(err) => {
+            logger::error("启动 Photoshop 失败", Some(&err));
+            return Err(err);
+        }
+    };
+
+    if res.status == "focused" {
+        logger::info("Photoshop 已在运行，已唤起窗口", Some(&res.label));
+    } else {
+        logger::ok(&format!("已启动 {}", res.label), Some(&res.path));
+    }
+    Ok(res)
+}
+
+#[tauri::command]
 fn get_app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
@@ -2175,8 +2240,22 @@ pub fn run() {
                 bridge.spawn_server().await.ok();
             });
 
-            // 窗口首帧渲染完成后再异步执行旧图迁移、孤儿缓存清理与过期目录清理，实现秒开启动
+            // 窗口首帧渲染完成后再异步执行旧图迁移、孤儿缓存清理、过期目录清理与静默同步桥接脚本
+            let custom_uxp_for_sync = shared_for_setup.clone();
             tauri::async_runtime::spawn(async move {
+                let manual_uxp = {
+                    let s = custom_uxp_for_sync.settings.read().await;
+                    let trimmed = s.custom_uxp_dir.trim().to_string();
+                    if trimmed.is_empty() { None } else { Some(trimmed) }
+                };
+                let synced = tokio::task::spawn_blocking(move || {
+                    plugin_install::sync_installed_plugin_if_idle(manual_uxp.as_deref())
+                })
+                .await
+                .unwrap_or(false);
+                if synced {
+                    logger::info("已静默更新内置桥接插件脚本", Some("下次启动 Photoshop 自动生效"));
+                }
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let _ = tokio::task::spawn_blocking(move || {
                     storage_for_bg_maint
@@ -2234,6 +2313,9 @@ pub fn run() {
                 loop {
                     let wait_dur = if pending_anchor_save.is_some() {
                         Duration::from_millis(500)
+                    } else if last_emitted.as_ref().map(|x| !x.0).unwrap_or(true) {
+                        // 未连上桥接前缩短状态兜底间隔，避免 PS 刚启动时窗口探测迟滞
+                        Duration::from_millis(1000)
                     } else {
                         Duration::from_millis(2500)
                     };
@@ -2245,8 +2327,9 @@ pub fn run() {
                     if woke_by_timeout {
                         fallback_ticks += 1;
                     }
-                    // PS 未打开时仅用 FindWindowW 快速探测；每 3 个慢周期（~7.5s）才兜底 EnumWindows 一次
-                    let allow_full_enum = woke_by_timeout && (fallback_ticks % 3 == 1);
+                    // PS 未连接或每 2 个周期兜底 EnumWindows 一次，确保便携版/启动期 PS 窗口快速被感知
+                    let not_connected = last_emitted.as_ref().map(|x| !x.0).unwrap_or(true);
+                    let allow_full_enum = !woke_by_timeout || not_connected || (fallback_ticks % 2 == 1);
 
                     let (mode, auto_snap, follow_enabled, anchor) = {
                         let s = state_clone.settings.read().await;
@@ -2257,7 +2340,7 @@ pub fn run() {
                             s.follow_anchor.clone(),
                         )
                     };
-                    let mut ps_found = win32_dock::find_photoshop_window().is_some();
+                    let mut ps_found = false;
                     let mut dragged_anchor = None;
                     #[cfg(windows)]
                     if let Some(win) = app_handle.get_webview_window("main") {
@@ -2274,6 +2357,8 @@ pub fn run() {
                             ps_found = found;
                             dragged_anchor = updated;
                         }
+                    } else {
+                        ps_found = win32_dock::find_photoshop_window().is_some();
                     }
                     if let Some(new_anc) = dragged_anchor {
                         let mut s = state_clone.settings.write().await;
@@ -2356,6 +2441,8 @@ pub fn run() {
             lock_ps_position,
             unlock_ps_position,
             focus_photoshop,
+            list_photoshop_installations,
+            launch_photoshop,
             get_app_version,
             check_update,
         ])

@@ -13,62 +13,9 @@ import { ModelPicker } from "./ModelPicker";
 import {
   ProviderIcon,
   hostOf,
-  isSupplierConfigured,
-  supplierAdaptationNote,
-  supplierCapKind,
-  supplierOriginKind,
-  supplierPillName,
-  type SupplierCapKind
+  resolveBrandTag,
+  supplierAdaptationNote
 } from "./ProviderSelect";
-
-const TEMPLATE_ORDER_KEY = "cb_supplier_template_order";
-const MORE_TEMPLATE_ORDER_KEY = "cb_supplier_more_template_order";
-
-function loadSavedOrder(key: string): string[] {
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveOrder(key: string, ids: string[]) {
-  try {
-    if (ids.length === 0) {
-      localStorage.removeItem(key);
-    } else {
-      localStorage.setItem(key, JSON.stringify(ids));
-    }
-  } catch {
-    // ignore
-  }
-}
-
-function sortTemplatesByIds(
-  templates: ProviderTemplate[],
-  savedIds: string[]
-): ProviderTemplate[] {
-  if (savedIds.length === 0) return templates;
-  const byId = new Map(templates.map((t) => [t.templateId, t]));
-  const out: ProviderTemplate[] = [];
-  const used = new Set<string>();
-  for (const id of savedIds) {
-    const tpl = byId.get(id);
-    if (tpl && !used.has(id)) {
-      out.push(tpl);
-      used.add(id);
-    }
-  }
-  for (const tpl of templates) {
-    if (!used.has(tpl.templateId)) {
-      out.push(tpl);
-    }
-  }
-  return out;
-}
 
 function uniqueStrings(list: string[]): string[] {
   const seen = new Set<string>();
@@ -93,11 +40,30 @@ function cloneProfile(p: ProviderProfile): ProviderProfile {
   };
 }
 
+function isProfileKeyReady(p: ProviderProfile): boolean {
+  return p.protocol === "sd-web-ui" ? !!p.baseUrl.trim() : !!p.apiKey.trim();
+}
+
+function templateShortName(tpl: ProviderTemplate): string {
+  if (tpl.presetTag === "custom") return "自定义";
+  if (tpl.presetTag === "sdwebui") return "本地 SD";
+  if (tpl.presetTag === "antdigital") return "蚂蚁数科";
+  if (tpl.presetTag === "dashscope") return "百炼";
+  if (tpl.presetTag === "ark") return "火山方舟";
+  if (tpl.presetTag === "bigmodel") return "智谱";
+  if (tpl.presetTag === "siliconflow") return "硅基流动";
+  if (tpl.presetTag === "hunyuan") return "腾讯混元";
+  if (tpl.presetTag === "moonshot") return "Kimi";
+  if (tpl.presetTag === "longcat") return "LongCat";
+  if (tpl.presetTag === "mimo") return "小米 MiMo";
+  return tpl.name.replace(/\s*[（(][^）)]*[）)]/g, "").replace(/\s*官方$/, "");
+}
+
 function buildDraftFromTemplate(
   tpl: ProviderTemplate,
   existingProfiles: ProviderProfile[]
 ): ProviderProfile {
-  const baseName = tpl.presetTag === "custom" ? "自定义中转" : tpl.name;
+  const baseName = tpl.presetTag === "custom" ? "自定义" : templateShortName(tpl);
   return {
     id: `profile_${Date.now()}`,
     name: suggestInstanceName(baseName, existingProfiles),
@@ -119,21 +85,6 @@ function buildDraftFromTemplate(
   };
 }
 
-function templateShortName(tpl: ProviderTemplate): string {
-  if (tpl.presetTag === "custom") return "自定义";
-  if (tpl.presetTag === "sdwebui") return "本地 SD";
-  if (tpl.presetTag === "antdigital") return "蚂蚁数科";
-  if (tpl.presetTag === "dashscope") return "百炼";
-  if (tpl.presetTag === "ark") return "方舟";
-  if (tpl.presetTag === "bigmodel") return "智谱";
-  if (tpl.presetTag === "siliconflow") return "硅基";
-  if (tpl.presetTag === "hunyuan") return "混元";
-  if (tpl.presetTag === "moonshot") return "Kimi";
-  if (tpl.presetTag === "longcat") return "LongCat";
-  if (tpl.presetTag === "mimo") return "MiMo";
-  return tpl.name.replace(/\s*[（(][^）)]*[）)]/g, "").replace(/\s*官方$/, "");
-}
-
 function profileSignature(p: ProviderProfile): string {
   return JSON.stringify({
     name: p.name,
@@ -152,6 +103,20 @@ function profileSignature(p: ProviderProfile): string {
     enabledImageModels: p.enabledImageModels || [],
     enabledTextModels: p.enabledTextModels || []
   });
+}
+
+function protocolLabel(proto: ProviderProtocol): string {
+  if (proto === "open-ai-compat") return "OpenAI 兼容";
+  if (proto === "gemini") return "Gemini 原生";
+  if (proto === "running-hub") return "RunningHub";
+  return "本地 SD WebUI";
+}
+
+interface ValidationErrors {
+  name?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  cap?: string;
 }
 
 interface SuppliersTabProps {
@@ -175,6 +140,7 @@ interface SuppliersTabProps {
   onExport: () => void;
   onImport: () => void;
   onToast: (text: string, tone?: "info" | "ok" | "err") => void;
+  registerLeaveGuard?: (guard: ((proceed: () => void) => boolean) | null) => void;
 }
 
 export const SuppliersTab: React.FC<SuppliersTabProps> = ({
@@ -197,43 +163,51 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
   onOpenWebsite,
   onExport,
   onImport,
-  onToast
+  onToast,
+  registerLeaveGuard
 }) => {
-  const [capFilter, setCapFilter] = useState<"all" | Exclude<SupplierCapKind, "none">>("all");
-  const [moreCollapsed, setMoreCollapsed] = useState(() => profiles.length > 0);
+  const [capFilter, setCapFilter] = useState<"all" | "img" | "txt">("all");
+  const [hideAdd, setHideAdd] = useState(() => profiles.length > 0);
+  const [showMoreAdd, setShowMoreAdd] = useState(false);
   const [editorMode, setEditorMode] = useState<"edit" | "create">(() =>
     profiles.length > 0 ? "edit" : "create"
   );
-  const [selectedTemplateId, setSelectedTemplateId] = useState<string>("tpl-custom");
   const [draft, setDraft] = useState<ProviderProfile | null>(() => {
     const initial =
       profiles.find((p) => p.id === selectedProfileId) || activeProfile || profiles[0] || null;
-    return initial ? cloneProfile(initial) : buildDraftFromTemplate(PROVIDER_TEMPLATES[0], profiles);
+    return initial ? cloneProfile(initial) : null;
   });
+  const [initialCreateSig, setInitialCreateSig] = useState<string>("");
   const [showKey, setShowKey] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [manualModelDraft, setManualModelDraft] = useState("");
-  const [manualModelKind, setManualModelKind] = useState<"image" | "chat">("image");
+  const [testState, setTestState] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
+  const [errors, setErrors] = useState<ValidationErrors>({});
+  const [apiOpenForId, setApiOpenForId] = useState<string>("");
+  const [justSavedId, setJustSavedId] = useState<string>("");
+
   const [modelManagerOpen, setModelManagerOpen] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [templateSheetOpen, setTemplateSheetOpen] = useState(false);
+  const [tplKw, setTplKw] = useState("");
+  const [tplFilter, setTplFilter] = useState<"all" | "image" | "text" | "verified">("all");
+  const [moreModalOpen, setMoreModalOpen] = useState(false);
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [dirtyGuard, setDirtyGuard] = useState<{ msg: string; action: () => void } | null>(null);
+
   const [reorderMode, setReorderMode] = useState(false);
-  const [tplReorderMode, setTplReorderMode] = useState(false);
-  const [moreReorderMode, setMoreReorderMode] = useState(false);
-  const [templateOrder, setTemplateOrder] = useState<string[]>(() => loadSavedOrder(TEMPLATE_ORDER_KEY));
-  const [moreTemplateOrder, setMoreTemplateOrder] = useState<string[]>(() =>
-    loadSavedOrder(MORE_TEMPLATE_ORDER_KEY)
-  );
   const [workingOrder, setWorkingOrder] = useState<ProviderProfile[] | null>(null);
-  const [workingTplOrder, setWorkingTplOrder] = useState<string[] | null>(null);
-  const [workingMoreTplOrder, setWorkingMoreTplOrder] = useState<string[] | null>(null);
-  const [dragGhost, setDragGhost] = useState<
-    | { kind: "profile"; profile: ProviderProfile; x: number; y: number }
-    | { kind: "template"; group: "recommended" | "more"; template: ProviderTemplate; x: number; y: number }
-    | null
-  >(null);
+  const [dragGhost, setDragGhost] = useState<{
+    profile: ProviderProfile;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const editorScrollRef = useRef<HTMLDivElement | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const keyInputRef = useRef<HTMLInputElement | null>(null);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const lastPillClickRef = useRef<{ id: string; t: number } | null>(null);
 
   const dragRef = useRef<{
-    kind: "profile" | "template" | "more-template";
     id: string;
     offsetX: number;
     offsetY: number;
@@ -242,159 +216,10 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
     moved: boolean;
   } | null>(null);
   const workingOrderRef = useRef<ProviderProfile[] | null>(null);
-  const workingTplOrderRef = useRef<string[] | null>(null);
-  const workingMoreTplOrderRef = useRef<string[] | null>(null);
   const profilesRef = useRef(profiles);
   const onReorderRef = useRef(onReorderProfiles);
   profilesRef.current = profiles;
   onReorderRef.current = onReorderProfiles;
-
-  useEffect(() => {
-    if (profiles.length <= 1 && reorderMode) {
-      setReorderMode(false);
-    }
-  }, [profiles.length, reorderMode]);
-
-  useEffect(() => {
-    if (!reorderMode && !tplReorderMode && !moreReorderMode) {
-      dragRef.current = null;
-      workingOrderRef.current = null;
-      workingTplOrderRef.current = null;
-      workingMoreTplOrderRef.current = null;
-      setWorkingOrder(null);
-      setWorkingTplOrder(null);
-      setWorkingMoreTplOrder(null);
-      setDragGhost(null);
-      return;
-    }
-
-    const onPointerMove = (ev: PointerEvent) => {
-      const st = dragRef.current;
-      if (!st) return;
-
-      if (st.kind === "profile") {
-        const list = workingOrderRef.current || profilesRef.current;
-        const draggedProfile = list.find((p) => p.id === st.id);
-        if (draggedProfile) {
-          setDragGhost({
-            kind: "profile",
-            profile: draggedProfile,
-            x: ev.clientX - st.offsetX,
-            y: ev.clientY - st.offsetY
-          });
-        }
-        const el = document
-          .elementFromPoint(ev.clientX, ev.clientY)
-          ?.closest("[data-sup-drag-id]") as HTMLElement | null;
-        const targetId = el?.getAttribute("data-sup-drag-id") || null;
-        if (!targetId || targetId === st.id) {
-          if (!targetId) st.lastSwapTarget = null;
-          return;
-        }
-        const now = performance.now();
-        if (st.lastSwapTarget === targetId && now - st.lastSwapAt < 180) return;
-
-        const fromIdx = list.findIndex((p) => p.id === st.id);
-        const toIdx = list.findIndex((p) => p.id === targetId);
-        if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
-
-        const next = [...list];
-        const [movedItem] = next.splice(fromIdx, 1);
-        next.splice(toIdx, 0, movedItem);
-        st.moved = true;
-        st.lastSwapTarget = targetId;
-        st.lastSwapAt = now;
-        workingOrderRef.current = next;
-        setWorkingOrder(next);
-      } else {
-        const isMore = st.kind === "more-template";
-        const ids = (isMore ? workingMoreTplOrderRef.current : workingTplOrderRef.current) || [];
-        const draggedTpl = PROVIDER_TEMPLATES.find((t) => t.templateId === st.id);
-        if (draggedTpl) {
-          setDragGhost({
-            kind: "template",
-            group: isMore ? "more" : "recommended",
-            template: draggedTpl,
-            x: ev.clientX - st.offsetX,
-            y: ev.clientY - st.offsetY
-          });
-        }
-        const attr = isMore ? "data-more-tpl-drag-id" : "data-tpl-drag-id";
-        const el = document
-          .elementFromPoint(ev.clientX, ev.clientY)
-          ?.closest(`[${attr}]`) as HTMLElement | null;
-        const targetId = el?.getAttribute(attr) || null;
-        if (!targetId || targetId === st.id) {
-          if (!targetId) st.lastSwapTarget = null;
-          return;
-        }
-        const now = performance.now();
-        if (st.lastSwapTarget === targetId && now - st.lastSwapAt < 180) return;
-
-        const fromIdx = ids.indexOf(st.id);
-        const toIdx = ids.indexOf(targetId);
-        if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
-
-        const next = [...ids];
-        const [movedId] = next.splice(fromIdx, 1);
-        next.splice(toIdx, 0, movedId);
-        st.moved = true;
-        st.lastSwapTarget = targetId;
-        st.lastSwapAt = now;
-        if (isMore) {
-          workingMoreTplOrderRef.current = next;
-          setWorkingMoreTplOrder(next);
-        } else {
-          workingTplOrderRef.current = next;
-          setWorkingTplOrder(next);
-        }
-      }
-    };
-
-    const onPointerUp = () => {
-      const st = dragRef.current;
-      if (!st) return;
-      const didMove = st.moved;
-      const kind = st.kind;
-      dragRef.current = null;
-      setDragGhost(null);
-      if (kind === "profile") {
-        const finalOrder = workingOrderRef.current;
-        if (didMove && finalOrder) {
-          onReorderRef.current(finalOrder);
-        }
-        workingOrderRef.current = null;
-        setWorkingOrder(null);
-      } else if (kind === "more-template") {
-        const finalIds = workingMoreTplOrderRef.current;
-        if (didMove && finalIds) {
-          setMoreTemplateOrder(finalIds);
-          saveOrder(MORE_TEMPLATE_ORDER_KEY, finalIds);
-        }
-        workingMoreTplOrderRef.current = null;
-        setWorkingMoreTplOrder(null);
-      } else {
-        const finalIds = workingTplOrderRef.current;
-        if (didMove && finalIds) {
-          setTemplateOrder(finalIds);
-          saveOrder(TEMPLATE_ORDER_KEY, finalIds);
-        }
-        workingTplOrderRef.current = null;
-        setWorkingTplOrder(null);
-      }
-    };
-
-    window.addEventListener("pointermove", onPointerMove);
-    window.addEventListener("pointerup", onPointerUp);
-    window.addEventListener("pointercancel", onPointerUp);
-    return () => {
-      window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerup", onPointerUp);
-      window.removeEventListener("pointercancel", onPointerUp);
-    };
-  }, [reorderMode, tplReorderMode, moreReorderMode]);
-
-  const editorCardRef = useRef<HTMLElement | null>(null);
 
   const savedEditingProfile = useMemo(() => {
     if (editorMode !== "edit") return null;
@@ -406,86 +231,6 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
     );
   }, [editorMode, profiles, selectedProfileId, activeProfile]);
 
-  // 外部切换 selectedProfileId（例如工作台提示未填 Key 跳转）或保存/删除后同步内联编辑卡
-  useEffect(() => {
-    if (profiles.length === 0) {
-      if (editorMode !== "create" || !draft) {
-        setEditorMode("create");
-        setSelectedTemplateId("tpl-custom");
-        setDraft(buildDraftFromTemplate(PROVIDER_TEMPLATES[0], []));
-        setMoreCollapsed(false);
-      }
-      return;
-    }
-    if (editorMode === "edit" && savedEditingProfile) {
-      setDraft(cloneProfile(savedEditingProfile));
-      setManualModelDraft("");
-      setManualModelKind(
-        !savedEditingProfile.supportsImage && savedEditingProfile.supportsText ? "chat" : "image"
-      );
-      setConfirmDelete(false);
-    }
-  }, [savedEditingProfile?.id, savedEditingProfile?.allModels.length, profiles.length, editorMode]);
-
-  useEffect(() => {
-    if (!confirmDelete) return;
-    const t = window.setTimeout(() => setConfirmDelete(false), 3200);
-    return () => window.clearTimeout(t);
-  }, [confirmDelete]);
-
-  const counts = useMemo(
-    () => ({
-      all: profiles.length,
-      both: profiles.filter((p) => supplierCapKind(p) === "both").length,
-      image: profiles.filter((p) => supplierCapKind(p) === "image").length,
-      text: profiles.filter((p) => supplierCapKind(p) === "text").length
-    }),
-    [profiles]
-  );
-
-  const visibleConfigured = useMemo(() => {
-    const source = workingOrder || profiles;
-    return source.filter((p) => capFilter === "all" || supplierCapKind(p) === capFilter);
-  }, [workingOrder, profiles, capFilter]);
-
-  const filterTemplateByCap = (tpl: ProviderTemplate) => {
-    if (capFilter === "all") return true;
-    const k =
-      tpl.supportsImage && tpl.supportsText
-        ? "both"
-        : tpl.supportsImage
-          ? "image"
-          : "text";
-    return k === capFilter;
-  };
-
-  const allRecommendedTemplates = useMemo(
-    () =>
-      sortTemplatesByIds(
-        PROVIDER_TEMPLATES.filter((t) => t.group === "recommended"),
-        workingTplOrder || templateOrder
-      ),
-    [workingTplOrder, templateOrder]
-  );
-
-  const allMoreTemplates = useMemo(
-    () =>
-      sortTemplatesByIds(
-        PROVIDER_TEMPLATES.filter((t) => t.group === "more"),
-        workingMoreTplOrder || moreTemplateOrder
-      ),
-    [workingMoreTplOrder, moreTemplateOrder]
-  );
-
-  const primaryTemplates = useMemo(
-    () => allRecommendedTemplates.filter(filterTemplateByCap),
-    [allRecommendedTemplates, capFilter]
-  );
-  const moreTemplates = useMemo(
-    () => allMoreTemplates.filter(filterTemplateByCap),
-    [allMoreTemplates, capFilter]
-  );
-
   const isDirty = useMemo(() => {
     if (!draft) return false;
     if (editorMode === "create") return true;
@@ -493,60 +238,329 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
     return profileSignature(draft) !== profileSignature(savedEditingProfile);
   }, [draft, editorMode, savedEditingProfile]);
 
-  const scrollToEditorOnNarrow = () => {
-    if (narrow && editorCardRef.current) {
-      editorCardRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  const isMeaningfullyDirty = useMemo(() => {
+    if (!draft) return false;
+    if (editorMode === "create") {
+      return initialCreateSig ? profileSignature(draft) !== initialCreateSig : true;
     }
-  };
+    if (!savedEditingProfile) return false;
+    return profileSignature(draft) !== profileSignature(savedEditingProfile);
+  }, [draft, editorMode, initialCreateSig, savedEditingProfile]);
 
-  const selectSavedProfile = (p: ProviderProfile) => {
-    setEditorMode("edit");
-    setSelectedTemplateId("");
-    setConfirmDelete(false);
-    setShowKey(false);
-    onSelectEditId(p.id);
-    setDraft(cloneProfile(p));
-    setManualModelDraft("");
-    setManualModelKind(!p.supportsImage && p.supportsText ? "chat" : "image");
-  };
+  // 退出仅剩 <= 1 个时的排序模式
+  useEffect(() => {
+    if (profiles.length <= 1 && reorderMode) {
+      setReorderMode(false);
+    }
+  }, [profiles.length, reorderMode]);
 
-  const startCreateFromTemplate = (tpl: ProviderTemplate) => {
-    const next = buildDraftFromTemplate(tpl, profiles);
-    setEditorMode("create");
-    setSelectedTemplateId(tpl.templateId);
-    setDraft(next);
-    setShowKey(false);
-    setConfirmDelete(false);
-    setManualModelDraft("");
-    setManualModelKind(!tpl.supportsImage && tpl.supportsText ? "chat" : "image");
-    scrollToEditorOnNarrow();
-  };
+  // 外部切换 selectedProfileId（例如工作台提示缺 Key 直达供应商）或保存/删除后同步编辑卡
+  useEffect(() => {
+    if (profiles.length === 0) {
+      if (editorMode !== "create") {
+        setDraft(null);
+        setHideAdd(false);
+      }
+      return;
+    }
+    if (editorMode === "edit" && savedEditingProfile) {
+      setDraft(cloneProfile(savedEditingProfile));
+      setErrors({});
+      setTestState(null);
+      setShowKey(false);
+      setDeleteModalOpen(false);
+      setMoreModalOpen(false);
+      if (editorScrollRef.current) editorScrollRef.current.scrollTop = 0;
+      if (!isProfileKeyReady(savedEditingProfile)) {
+        window.setTimeout(() => {
+          keyInputRef.current?.focus({ preventScroll: true });
+        }, 30);
+      }
+    }
+  }, [savedEditingProfile?.id, savedEditingProfile?.allModels.length, profiles.length, editorMode]);
 
-  const startDuplicateCurrent = () => {
-    if (!draft) return;
-    const cloned: ProviderProfile = {
-      ...cloneProfile(draft),
-      id: `profile_${Date.now()}`,
-      name: suggestInstanceName(draft.name, profiles),
-      apiKey: ""
+  // 清除保存成功脉冲动画标记
+  useEffect(() => {
+    if (!justSavedId) return;
+    const t = window.setTimeout(() => setJustSavedId(""), 1150);
+    return () => window.clearTimeout(t);
+  }, [justSavedId]);
+
+  // ESC 关闭弹层
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (dirtyGuard) setDirtyGuard(null);
+      else if (deleteModalOpen) setDeleteModalOpen(false);
+      else if (moreModalOpen) setMoreModalOpen(false);
+      else if (templateSheetOpen) setTemplateSheetOpen(false);
     };
-    setEditorMode("create");
-    setSelectedTemplateId("");
-    setDraft(cloned);
-    setShowKey(false);
-    setConfirmDelete(false);
-    onToast("已复制配置，填写新 Key 后点保存即可新增实例", "info");
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [dirtyGuard, deleteModalOpen, moreModalOpen, templateSheetOpen]);
+
+  // 指针拖拽排序
+  useEffect(() => {
+    if (!reorderMode) {
+      dragRef.current = null;
+      workingOrderRef.current = null;
+      setWorkingOrder(null);
+      setDragGhost(null);
+      return;
+    }
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const st = dragRef.current;
+      if (!st) return;
+      const list = workingOrderRef.current || profilesRef.current;
+      const draggedProfile = list.find((p) => p.id === st.id);
+      if (draggedProfile) {
+        setDragGhost({
+          profile: draggedProfile,
+          x: ev.clientX - st.offsetX,
+          y: ev.clientY - st.offsetY
+        });
+      }
+      const el = document
+        .elementFromPoint(ev.clientX, ev.clientY)
+        ?.closest("[data-sup-drag-id]") as HTMLElement | null;
+      const targetId = el?.getAttribute("data-sup-drag-id") || null;
+      if (!targetId || targetId === st.id) {
+        if (!targetId) st.lastSwapTarget = null;
+        return;
+      }
+      const now = performance.now();
+      if (st.lastSwapTarget === targetId && now - st.lastSwapAt < 150) return;
+
+      const fromIdx = list.findIndex((p) => p.id === st.id);
+      const toIdx = list.findIndex((p) => p.id === targetId);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+
+      const next = [...list];
+      const [movedItem] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, movedItem);
+      st.moved = true;
+      st.lastSwapTarget = targetId;
+      st.lastSwapAt = now;
+      workingOrderRef.current = next;
+      setWorkingOrder(next);
+    };
+
+    const onPointerUp = () => {
+      const st = dragRef.current;
+      if (!st) return;
+      const didMove = st.moved;
+      dragRef.current = null;
+      setDragGhost(null);
+      const finalOrder = workingOrderRef.current;
+      if (didMove && finalOrder) {
+        onReorderRef.current(finalOrder);
+      }
+      workingOrderRef.current = null;
+      setWorkingOrder(null);
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+    };
+  }, [reorderMode]);
+
+  const guardDirty = (action: () => void, msg?: string): boolean => {
+    if (!isMeaningfullyDirty) {
+      action();
+      return false;
+    }
+    setDirtyGuard({
+      msg: msg || "当前修改还没有保存，直接切换会丢失这些改动。",
+      action
+    });
+    return true;
+  };
+
+  // 向父组件 App.tsx 注册切 Tab 未保存守卫
+  const guardDirtyRef = useRef(guardDirty);
+  guardDirtyRef.current = guardDirty;
+  useEffect(() => {
+    if (!registerLeaveGuard) return;
+    registerLeaveGuard((proceed: () => void) =>
+      guardDirtyRef.current(proceed, "离开「供应商」标签后，未保存的修改会丢失。")
+    );
+    return () => registerLeaveGuard(null);
+  }, [registerLeaveGuard]);
+
+  const focusNameInput = () => {
+    if (editorScrollRef.current) editorScrollRef.current.scrollTop = 0;
+    window.setTimeout(() => {
+      const el = nameInputRef.current;
+      if (el) {
+        el.focus({ preventScroll: true });
+        el.select();
+      }
+    }, 20);
   };
 
   const patchDraft = (patch: Partial<ProviderProfile>) => {
     setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
   };
 
+  const isNameTaken = (name: string, currentId: string): boolean => {
+    const clean = name.trim().toLowerCase();
+    if (!clean) return false;
+    return profiles.some((p) => p.id !== currentId && p.name.trim().toLowerCase() === clean);
+  };
+
+  const validateDraft = (d: ProviderProfile): ValidationErrors => {
+    const next: ValidationErrors = {};
+    const cleanName = d.name.trim();
+    if (!cleanName) next.name = "名称不能为空";
+    else if (isNameTaken(cleanName, d.id)) next.name = "已有同名供应商，请改个名称区分";
+    const cleanUrl = d.baseUrl.trim();
+    if (!cleanUrl || cleanUrl === "https://") next.baseUrl = "请填写接口地址";
+    else if (!/^https?:\/\//i.test(cleanUrl)) next.baseUrl = "地址需以 http:// 或 https:// 开头";
+    if (!d.supportsImage && !d.supportsText) next.cap = "至少勾选一项用途";
+    return next;
+  };
+
+  const handleSave = async (): Promise<boolean> => {
+    if (!draft) return false;
+    const errs = validateDraft(draft);
+    setErrors(errs);
+    if (Object.keys(errs).length > 0) {
+      if (errs.baseUrl) setApiOpenForId(draft.id);
+      window.setTimeout(() => {
+        if (errs.name) nameInputRef.current?.focus();
+        else if (errs.baseUrl) urlInputRef.current?.focus();
+      }, 20);
+      onToast("请先修正红色提示项", "err");
+      return false;
+    }
+
+    const toSave: ProviderProfile = {
+      ...draft,
+      name: draft.name.trim(),
+      baseUrl: draft.baseUrl.trim().replace(/\/+$/, ""),
+      websiteUrl: (draft.websiteUrl || "").trim(),
+      apiKey: draft.apiKey.trim(),
+      authCode: (draft.authCode || "").trim()
+    };
+
+    const wasEmpty = profiles.length === 0;
+    await onSaveProfile(toSave);
+    setEditorMode("edit");
+    setInitialCreateSig("");
+    onSelectEditId(toSave.id);
+    setDraft(cloneProfile(toSave));
+    setErrors({});
+    setJustSavedId(toSave.id);
+    if (wasEmpty) setHideAdd(true);
+    return true;
+  };
+
+  const selectSavedProfile = (p: ProviderProfile, after?: () => void) => {
+    guardDirty(() => {
+      setEditorMode("edit");
+      setInitialCreateSig("");
+      setShowKey(false);
+      setErrors({});
+      setTestState(null);
+      setDeleteModalOpen(false);
+      setMoreModalOpen(false);
+      onSelectEditId(p.id);
+      setDraft(cloneProfile(p));
+      if (editorScrollRef.current) editorScrollRef.current.scrollTop = 0;
+      if (after) {
+        after();
+      } else if (!isProfileKeyReady(p)) {
+        window.setTimeout(() => keyInputRef.current?.focus({ preventScroll: true }), 25);
+        onToast(`「${p.name}」还未填 Key，已聚焦密钥输入框`, "info");
+      }
+    }, `切换到「${p.name}」后，当前未保存的修改会丢失。`);
+  };
+
+  const startCreateFromTemplate = (tpl: ProviderTemplate) => {
+    guardDirty(() => {
+      const next = buildDraftFromTemplate(tpl, profiles);
+      setEditorMode("create");
+      setDraft(next);
+      setInitialCreateSig(profileSignature(next));
+      setReorderMode(false);
+      setShowKey(false);
+      setErrors({});
+      setTestState(null);
+      setTemplateSheetOpen(false);
+      setMoreModalOpen(false);
+      setDeleteModalOpen(false);
+      focusNameInput();
+    }, "新建供应商会离开当前未保存的修改。");
+  };
+
+  const startDuplicateCurrent = () => {
+    if (!draft) return;
+    setMoreModalOpen(false);
+    guardDirty(() => {
+      const src = editorMode === "edit" && savedEditingProfile ? savedEditingProfile : draft;
+      const cloned: ProviderProfile = {
+        ...cloneProfile(src),
+        id: `profile_${Date.now()}`,
+        name: suggestInstanceName(src.name.replace(/-\d+$/, ""), profiles),
+        apiKey: ""
+      };
+      setEditorMode("create");
+      setDraft(cloned);
+      setInitialCreateSig(profileSignature(cloned));
+      setShowKey(false);
+      setErrors({});
+      setTestState(null);
+      focusNameInput();
+      onToast("已复制配置（未带旧 Key），改名后保存即可新增", "info");
+    }, "复制新建会离开当前未保存的修改。");
+  };
+
+  const handleCancelCreate = () => {
+    guardDirty(() => {
+      const back = activeProfile || profiles[0] || null;
+      setErrors({});
+      setTestState(null);
+      setInitialCreateSig("");
+      if (back) {
+        setEditorMode("edit");
+        onSelectEditId(back.id);
+        setDraft(cloneProfile(back));
+      } else {
+        setEditorMode("edit");
+        setDraft(null);
+      }
+    }, "取消新建后，这个未保存的草稿会被丢弃。");
+  };
+
   const handleRefreshDraftModels = async () => {
     if (!draft || refreshing) return;
+    const cleanUrl = draft.baseUrl.trim();
+    const cleanKey = draft.apiKey.trim();
+    if (draft.protocol !== "sd-web-ui" && !cleanKey) {
+      setErrors((prev) => ({ ...prev, apiKey: "请先填写 API Key 再测试并拉取模型" }));
+      keyInputRef.current?.focus();
+      return;
+    }
+    if (draft.protocol !== "running-hub" && (!cleanUrl || cleanUrl === "https://" || !/^https?:\/\//i.test(cleanUrl))) {
+      setErrors((prev) => ({ ...prev, baseUrl: "请先填写有效的接口地址" }));
+      setApiOpenForId(draft.id);
+      window.setTimeout(() => urlInputRef.current?.focus(), 20);
+      return;
+    }
+
     setRefreshing(true);
+    setTestState(null);
+    setErrors({});
+    const started = performance.now();
     try {
       const res = await api.fetchProviderModels(draft);
+      const elapsed = Math.max(1, Math.round(performance.now() - started));
       const customModels = uniqueStrings(draft.customModels || []);
       const enabledImageModels = uniqueStrings(draft.enabledImageModels || []);
       const enabledTextModels = uniqueStrings(draft.enabledTextModels || []);
@@ -555,7 +569,8 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
       );
 
       if (res.total === 0) {
-        onToast("接口返回模型列表为空，请检查地址与 Key 或手动添加模型", "info");
+        setTestState({ tone: "ok", text: `连接正常 · 0 模型` });
+        onToast("接口返回模型列表为空，可手动添加模型 ID", "info");
         return;
       }
 
@@ -585,8 +600,10 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
         defaultModel: draft.supportsImage ? nextDefault : draft.defaultModel,
         polishModel: draft.supportsText ? nextPolish : draft.polishModel
       });
+      setTestState({ tone: "ok", text: `✓ ${res.total} 个模型 · ${elapsed}ms` });
       onToast(`已拉取 ${res.total} 个远端模型（生图 ${res.imageModels.length} 个）`, "ok");
     } catch (e) {
+      setTestState({ tone: "err", text: "连接失败" });
       onToast(`拉取模型失败：${String(e)}`, "err");
     } finally {
       setRefreshing(false);
@@ -628,115 +645,142 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
     onToast(`已添加模型：${clean}`, "ok");
   };
 
-  const submitQuickManual = () => {
-    if (!manualModelDraft.trim()) return;
-    handleAddManualToDraft(manualModelDraft, manualModelKind, false);
-    setManualModelDraft("");
-  };
-
-  const handleSave = async () => {
+  const handleSuffixClick = (suffix: string) => {
     if (!draft) return;
-    const cleanName = draft.name.trim();
-    const cleanUrl = draft.baseUrl.trim();
-    if (!cleanName) {
-      onToast("请填写供应商名称", "err");
-      return;
-    }
-    if (!cleanUrl || cleanUrl === "https://") {
-      onToast("请填写有效的接口地址", "err");
-      return;
-    }
-    const toSave: ProviderProfile = {
-      ...draft,
-      name: cleanName,
-      baseUrl: cleanUrl,
-      websiteUrl: (draft.websiteUrl || "").trim(),
-      apiKey: draft.apiKey.trim(),
-      authCode: (draft.authCode || "").trim()
+    const nextName =
+      draft.name.replace(/-(主号|备用|公司|个人|\d+)$/, "") + "-" + suffix;
+    patchDraft({ name: nextName });
+    setErrors((prev) => ({ ...prev, name: undefined }));
+  };
+
+  const effectiveFilter = reorderMode ? "all" : capFilter;
+  const matchesCap = (item: { supportsImage: boolean; supportsText: boolean }) =>
+    effectiveFilter === "all" ||
+    (effectiveFilter === "img" ? item.supportsImage : item.supportsText);
+
+  const visibleConfigured = useMemo(() => {
+    const source = workingOrder || profiles;
+    return source
+      .map((p) =>
+        editorMode === "edit" && draft && draft.id === p.id
+          ? { ...p, ...draft, name: draft.name || p.name }
+          : p
+      )
+      .filter((p) => matchesCap(p) || (editorMode === "edit" && draft && draft.id === p.id));
+  }, [workingOrder, profiles, editorMode, draft, effectiveFilter]);
+
+  const filteredTemplates = useMemo(
+    () => PROVIDER_TEMPLATES.filter((t) => matchesCap(t)),
+    [effectiveFilter]
+  );
+  const mainTemplates = useMemo(
+    () => filteredTemplates.filter((t) => t.group === "recommended"),
+    [filteredTemplates]
+  );
+  const moreTemplates = useMemo(
+    () => filteredTemplates.filter((t) => t.group === "more"),
+    [filteredTemplates]
+  );
+  const visibleDockTemplates = !narrow || showMoreAdd ? filteredTemplates : mainTemplates;
+
+  const isWide = !narrow;
+  const hideAddNow = profiles.length === 0 || isWide ? false : hideAdd;
+  const pickingPresetTag = editorMode === "create" && draft ? draft.presetTag : "";
+
+  const isEditingSaved = editorMode === "edit" && !!savedEditingProfile;
+  const isEditingImg = isEditingSaved && savedEditingProfile?.id === activeProfile?.id;
+  const isEditingTxt = isEditingSaved && savedEditingProfile?.id === polishProfile?.id;
+  const balanceTarget = isEditingSaved ? savedEditingProfile : draft;
+  const canQueryBalance = !!balanceTarget && maySupportBalance(balanceTarget);
+  const balanceBusy =
+    isEditingSaved && !!savedEditingProfile && busyBalanceIds.includes(savedEditingProfile.id);
+  const activeBalance =
+    isEditingSaved && savedEditingProfile ? balances[savedEditingProfile.id] : undefined;
+  const activeBalanceError =
+    isEditingSaved && savedEditingProfile ? balanceErrors[savedEditingProfile.id] : undefined;
+
+  const draftNote = draft ? supplierAdaptationNote(draft) : null;
+  const customCount = uniqueStrings(draft?.customModels || []).length;
+  const enabledTotal = uniqueStrings([
+    ...(draft?.enabledImageModels || []),
+    ...(draft?.enabledTextModels || [])
+  ]).length;
+  const nameDuplicateTip =
+    draft && !errors.name && isNameTaken(draft.name, draft.id)
+      ? "已有同名供应商，请改个名称区分"
+      : "";
+
+  const templateSheetMatches = useMemo(() => {
+    const kw = tplKw.trim().toLowerCase();
+    const match = (t: ProviderTemplate) => {
+      if (tplFilter === "image" && !t.supportsImage) return false;
+      if (tplFilter === "text" && !t.supportsText) return false;
+      if (
+        tplFilter === "verified" &&
+        !["tokeness", "runninghub", "deepseek", "mimo"].includes(t.presetTag)
+      ) {
+        return false;
+      }
+      if (kw) {
+        const hay = `${t.name} ${templateShortName(t)} ${t.keywords.join(" ")}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
     };
-    await onSaveProfile(toSave);
-    setEditorMode("edit");
-    setSelectedTemplateId("");
-    onSelectEditId(toSave.id);
-    setDraft(cloneProfile(toSave));
-  };
+    return {
+      main: PROVIDER_TEMPLATES.filter((t) => t.group === "recommended" && match(t)),
+      more: PROVIDER_TEMPLATES.filter((t) => t.group === "more" && match(t))
+    };
+  }, [tplKw, tplFilter]);
 
-  const renderPillInner = (p: ProviderProfile, showGrip: boolean) => {
-    const origin = supplierOriginKind(p);
-    const cap = supplierCapKind(p);
-    const showCap = capFilter === "all" && cap !== "none";
-    const originLabel = origin === "relay" ? "中转" : origin === "local" ? "本地" : "官方";
-    const originChar = origin === "relay" ? "转" : origin === "local" ? "本" : "官";
-    const capChar = cap === "both" ? "全" : cap === "image" ? "图" : "文";
-    const capDesc =
-      cap === "both" ? "生图+润饰" : cap === "image" ? "仅生图" : cap === "text" ? "仅润饰" : "停用";
-    return (
-      <>
-        {showGrip && (
-          <span className="supplier-grip" aria-hidden="true">
-            ⋮⋮
-          </span>
-        )}
-        <ProviderIcon profile={p} size={15} />
-        <span className="supplier-pill-name">{supplierPillName(p, narrow)}</span>
-        <span className={`supplier-micro-badge is-${origin}`} title={originLabel}>
-          {originChar}
-        </span>
-        {showCap && (
-          <span className={`supplier-micro-badge is-${cap}`} title={capDesc}>
-            {capChar}
-          </span>
-        )}
-        {p.id === activeProfile?.id && <span className="dot-mini accent" title="生图使用中" />}
-        {p.id === polishProfile?.id && <span className="dot-mini sky" title="润饰使用中" />}
-      </>
-    );
-  };
-
-  const renderConfiguredPill = (p: ProviderProfile) => {
-    const origin = supplierOriginKind(p);
-    const cap = supplierCapKind(p);
-    const originLabel = origin === "relay" ? "中转" : origin === "local" ? "本地" : "官方";
-    const capDesc =
-      cap === "both" ? "生图+润饰" : cap === "image" ? "仅生图" : cap === "text" ? "仅润饰" : "停用";
-    const configured = isSupplierConfigured(p, {
-      imageId: activeProfile?.id,
-      polishId: polishProfile?.id
-    });
-    const isSelected = !reorderMode && editorMode === "edit" && savedEditingProfile?.id === p.id;
-    const isPlaceholder = dragGhost?.kind === "profile" && dragGhost.profile.id === p.id;
+  const renderConfiguredPill = (p: ProviderProfile, isDraftPill = false) => {
+    const ready = isProfileKeyReady(p);
+    const isSelected = isDraftPill
+      ? true
+      : !reorderMode && editorMode === "edit" && savedEditingProfile?.id === p.id;
+    const isPlaceholder = !isDraftPill && reorderMode && dragGhost?.profile.id === p.id;
+    const isImg = !isDraftPill && p.id === activeProfile?.id;
+    const isTxt = !isDraftPill && p.id === polishProfile?.id;
 
     return (
       <button
         key={p.id}
         type="button"
-        data-sup-drag-id={reorderMode ? p.id : undefined}
-        className={`supplier-pill ${reorderMode ? "is-reorder-mode" : ""} ${isSelected ? "active" : ""} ${configured ? "" : "is-unconfigured"} ${isPlaceholder ? "is-drag-placeholder" : ""}`}
+        data-sup-drag-id={!isDraftPill && reorderMode ? p.id : undefined}
+        className={[
+          "sup-pill",
+          isDraftPill ? "is-draft selected" : "",
+          isSelected ? "selected" : "",
+          !isDraftPill && !ready ? "is-missing" : "",
+          !isDraftPill && justSavedId === p.id ? "just-saved" : "",
+          !isDraftPill && reorderMode ? "is-reordering" : "",
+          isPlaceholder ? "is-drag-placeholder" : ""
+        ]
+          .filter(Boolean)
+          .join(" ")}
         title={
-          reorderMode
-            ? `按住拖动「${p.name}」调整顺序`
-            : `${p.name}（${originLabel} · ${capDesc}）\n${hostOf(p.baseUrl)}${configured ? " · 已配置" : " · 未填 Key"}${p.id === activeProfile?.id ? "\n当前生图供应商" : ""}${p.id === polishProfile?.id ? "\n当前润饰供应商" : ""}`
+          isDraftPill
+            ? `${p.name || "新建供应商"}（未保存草稿）`
+            : reorderMode
+              ? `按住拖动「${p.name}」调整顺序`
+              : `${p.name}（单击编辑 · 双击改名）\n${hostOf(p.baseUrl)}`
         }
         onPointerDown={(e) => {
-          if (!reorderMode || e.button !== 0) return;
+          if (isDraftPill || !reorderMode || e.button !== 0) return;
           e.preventDefault();
           const rect = e.currentTarget.getBoundingClientRect();
-          const offsetX = e.clientX - rect.left;
-          const offsetY = e.clientY - rect.top;
           const snapshot = [...profiles];
           workingOrderRef.current = snapshot;
           setWorkingOrder(snapshot);
           dragRef.current = {
-            kind: "profile",
             id: p.id,
-            offsetX,
-            offsetY,
+            offsetX: e.clientX - rect.left,
+            offsetY: e.clientY - rect.top,
             lastSwapTarget: null,
             lastSwapAt: 0,
             moved: false
           };
           setDragGhost({
-            kind: "profile",
             profile: p,
             x: rect.left,
             y: rect.top
@@ -744,841 +788,1076 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
         }}
         onClick={() => {
           if (reorderMode) return;
-          selectSavedProfile(p);
+          if (isDraftPill) {
+            focusNameInput();
+            onToast("正在编辑未保存的新草稿，点底部「保存并添加」生效", "info");
+            return;
+          }
+          const now = Date.now();
+          const isDouble =
+            lastPillClickRef.current &&
+            lastPillClickRef.current.id === p.id &&
+            now - lastPillClickRef.current.t < 380;
+          if (isDouble) {
+            lastPillClickRef.current = null;
+            if (editorMode === "edit" && savedEditingProfile?.id === p.id) {
+              focusNameInput();
+              onToast("修改名称后点底部「保存」生效", "info");
+            } else {
+              const target = profiles.find((x) => x.id === p.id) || p;
+              selectSavedProfile(target, () => {
+                focusNameInput();
+                onToast("修改名称后点底部「保存」生效", "info");
+              });
+            }
+            return;
+          }
+          lastPillClickRef.current = { id: p.id, t: now };
+          const target = profiles.find((x) => x.id === p.id) || p;
+          selectSavedProfile(target);
         }}
       >
-        {renderPillInner(p, reorderMode)}
-      </button>
-    );
-  };
-
-  const renderTemplatePillInner = (tpl: ProviderTemplate, showGrip: boolean) => {
-    const preview = templateAsPreviewProfile(tpl);
-    const cap =
-      tpl.supportsImage && tpl.supportsText
-        ? "both"
-        : tpl.supportsImage
-          ? "image"
-          : "text";
-    const showCap = capFilter === "all";
-    const originChar = tpl.origin === "relay" ? "转" : tpl.origin === "local" ? "本" : "官";
-    const originLabel = tpl.origin === "relay" ? "中转" : tpl.origin === "local" ? "本地" : "官方";
-    const capChar = cap === "both" ? "全" : cap === "image" ? "图" : "文";
-    const capDesc = cap === "both" ? "生图+润饰" : cap === "image" ? "仅生图" : "仅润饰";
-    return (
-      <>
-        {showGrip && (
-          <span className="supplier-grip" aria-hidden="true">
+        {!isDraftPill && reorderMode && (
+          <span className="sup-grip" aria-hidden="true">
             ⋮⋮
           </span>
         )}
-        <ProviderIcon profile={preview} size={15} />
-        <span className="supplier-pill-name">{templateShortName(tpl)}</span>
-        <span className={`supplier-micro-badge is-${tpl.origin}`} title={originLabel}>
-          {originChar}
+        <ProviderIcon profile={p} size={isWide ? 18 : 16} />
+        <span className="sup-pill-text">
+          <span className="sup-pname">{p.name || "未命名"}</span>
+          {isWide && (
+            <span className="sup-phost">
+              {hostOf(p.baseUrl) || protocolLabel(p.protocol)}
+            </span>
+          )}
         </span>
-        {showCap && (
-          <span className={`supplier-micro-badge is-${cap}`} title={capDesc}>
-            {capChar}
+        {(isDraftPill || isImg || isTxt || !ready) && (
+          <span className="sup-badges">
+            {isImg && (
+              <span className="sup-badge u-img" title="当前生图">
+                图
+              </span>
+            )}
+            {isTxt && (
+              <span className="sup-badge u-txt" title="当前润饰">
+                文
+              </span>
+            )}
+            {isDraftPill ? (
+              <span className="sup-badge u-warn">未保存</span>
+            ) : !ready ? (
+              <span className="sup-badge u-warn">缺 Key</span>
+            ) : null}
           </span>
         )}
-      </>
-    );
-  };
-
-  const renderTemplatePill = (tpl: ProviderTemplate, group: "recommended" | "more") => {
-    const cap =
-      tpl.supportsImage && tpl.supportsText
-        ? "both"
-        : tpl.supportsImage
-          ? "image"
-          : "text";
-    const originLabel = tpl.origin === "relay" ? "中转" : tpl.origin === "local" ? "本地" : "官方";
-    const capDesc = cap === "both" ? "生图+润饰" : cap === "image" ? "仅生图" : "仅润饰";
-    const reordering = group === "more" ? moreReorderMode : tplReorderMode;
-    const isSelected = !reordering && editorMode === "create" && selectedTemplateId === tpl.templateId;
-    const isPlaceholder =
-      reordering &&
-      dragGhost?.kind === "template" &&
-      dragGhost.group === group &&
-      dragGhost.template.templateId === tpl.templateId;
-
-    return (
-      <button
-        key={tpl.templateId}
-        type="button"
-        data-tpl-drag-id={group === "recommended" && reordering ? tpl.templateId : undefined}
-        data-more-tpl-drag-id={group === "more" && reordering ? tpl.templateId : undefined}
-        className={`supplier-pill supplier-tpl-pill ${reordering ? "is-reorder-mode" : ""} ${isSelected ? "active" : ""} ${isPlaceholder ? "is-drag-placeholder" : ""}`}
-        title={
-          reordering
-            ? `按住拖动「${tpl.name}」调整顺序`
-            : `点击基于「${tpl.name}」模板新建实例（${originLabel} · ${capDesc}）\n${tpl.note}`
-        }
-        onPointerDown={(e) => {
-          if (!reordering || e.button !== 0) return;
-          e.preventDefault();
-          const rect = e.currentTarget.getBoundingClientRect();
-          const offsetX = e.clientX - rect.left;
-          const offsetY = e.clientY - rect.top;
-          if (group === "more") {
-            const snapshotIds = allMoreTemplates.map((t) => t.templateId);
-            workingMoreTplOrderRef.current = snapshotIds;
-            setWorkingMoreTplOrder(snapshotIds);
-          } else {
-            const snapshotIds = allRecommendedTemplates.map((t) => t.templateId);
-            workingTplOrderRef.current = snapshotIds;
-            setWorkingTplOrder(snapshotIds);
-          }
-          dragRef.current = {
-            kind: group === "more" ? "more-template" : "template",
-            id: tpl.templateId,
-            offsetX,
-            offsetY,
-            lastSwapTarget: null,
-            lastSwapAt: 0,
-            moved: false
-          };
-          setDragGhost({
-            kind: "template",
-            group,
-            template: tpl,
-            x: rect.left,
-            y: rect.top
-          });
-        }}
-        onClick={() => {
-          if (reordering) return;
-          startCreateFromTemplate(tpl);
-        }}
-      >
-        {renderTemplatePillInner(tpl, reordering)}
       </button>
     );
   };
 
-  const draftOrigin = draft ? supplierOriginKind(draft) : "official";
-  const draftCap = draft ? supplierCapKind(draft) : "none";
-  const draftNote = draft ? supplierAdaptationNote(draft) : null;
-  const isEditingSaved = editorMode === "edit" && !!savedEditingProfile;
-  const isEditingImg = isEditingSaved && savedEditingProfile?.id === activeProfile?.id;
-  const isEditingTxt = isEditingSaved && savedEditingProfile?.id === polishProfile?.id;
-  const balanceBusy = isEditingSaved && !!savedEditingProfile && busyBalanceIds.includes(savedEditingProfile.id);
-
-  const canRefresh =
-    !!draft &&
-    !refreshing &&
-    (draft.protocol === "sd-web-ui"
-      ? !!draft.baseUrl.trim()
-      : draft.protocol === "running-hub"
-        ? !!draft.apiKey.trim()
-        : !!draft.baseUrl.trim() && draft.baseUrl.trim() !== "https://" && !!draft.apiKey.trim());
-
-  const customSet = new Set(uniqueStrings(draft?.customModels || []));
-  const enabledTotal = uniqueStrings([
-    ...(draft?.enabledImageModels || []),
-    ...(draft?.enabledTextModels || [])
-  ]).length;
+  const isEmptyState = profiles.length === 0 && editorMode !== "create";
 
   return (
-    <>
-      <div className="suppliers-layout">
-        {/* 左 / 上卡：紧凑胶囊墙（上层已配置实例 + 下层完整供应商模板） */}
-        <section className="card supplier-dir-card">
-          <div className="row between wrap gap-6 mb-6">
-            <span className="label">供应商</span>
-            <div className="row gap-4">
+    <div className={`sup-shell ${isWide ? "is-wide" : ""}`}>
+      {/* 顶部 / 左侧固定 Dock */}
+      <aside className="sup-dock">
+        <div className="sup-dock-head">
+          <span className="sup-dock-title">
+            <strong>已配置 {profiles.length}</strong>
+            {reorderMode && <span className="sup-sort-tip">按住拖动换位</span>}
+          </span>
+          <span className="sup-head-actions">
+            {!reorderMode && (
+              <span className="sup-filter" role="group" aria-label="能力筛选">
+                {(
+                  [
+                    ["all", "全部"],
+                    ["img", "生图"],
+                    ["txt", "润饰"]
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    className={effectiveFilter === k ? "on" : ""}
+                    aria-pressed={effectiveFilter === k}
+                    onClick={() => setCapFilter(k)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </span>
+            )}
+            {profiles.length > 1 && (
               <button
                 type="button"
-                className="btn btn-xs"
-                title="导出便携 API 配置文件（JSON），可用于换机迁移"
-                onClick={onExport}
+                className={`sup-sort-btn ${reorderMode ? "on" : ""}`}
+                title={reorderMode ? "完成排序" : "拖动排序已配置胶囊"}
+                onClick={() => {
+                  setReorderMode((v) => {
+                    const next = !v;
+                    if (next) setCapFilter("all");
+                    return next;
+                  });
+                }}
               >
-                导出 API
+                {reorderMode ? "✓ 完成" : "↕ 排序"}
               </button>
-              <button
-                type="button"
-                className="btn btn-xs"
-                title="从导出的 API 配置文件导入并合并供应商与 Key"
-                onClick={onImport}
-              >
-                导入 API
-              </button>
-              <button
-                type="button"
-                className="btn btn-xs btn-tint"
-                title="基于自定义模板在编辑区新建一个供应商"
-                onClick={() => startCreateFromTemplate(PROVIDER_TEMPLATES[0])}
-              >
-                ＋ 自定义
-              </button>
-            </div>
-          </div>
+            )}
+          </span>
+        </div>
 
-          {/* 能力分类筛选 */}
-          <div className="supplier-filter-bar mb-6">
-            <div className="supplier-cap-tabs">
-              {(
-                [
-                  ["all", `全部 ${counts.all}`],
-                  ["both", `图+文 ${counts.both}`],
-                  ["image", `生图 ${counts.image}`],
-                  ["text", `润饰 ${counts.text}`]
-                ] as const
-              ).map(([key, label]) => (
+        <div className={`sup-wrap sup-mine ${reorderMode ? "is-reordering" : ""}`}>
+          {visibleConfigured.map((p) => renderConfiguredPill(p, false))}
+          {editorMode === "create" && draft && renderConfiguredPill(draft, true)}
+          {visibleConfigured.length === 0 && !(editorMode === "create" && draft) && (
+            <span className="sup-none">
+              {profiles.length === 0
+                ? "还没有已配置的供应商，点下方任意模板开始"
+                : "当前筛选下暂无已配置供应商"}
+            </span>
+          )}
+        </div>
+
+        <div className="sup-dock-head sup-rest-head">
+          <strong>添加供应商</strong>
+          <span className="sup-head-actions">
+            <button
+              type="button"
+              className="sup-link-btn"
+              onClick={() => {
+                setTplKw("");
+                setTplFilter(
+                  capFilter === "img" ? "image" : capFilter === "txt" ? "text" : "all"
+                );
+                setTemplateSheetOpen(true);
+              }}
+            >
+              搜索模板
+            </button>
+            {!isWide && (
+              <button
+                type="button"
+                className="sup-link-btn"
+                aria-expanded={!hideAddNow}
+                onClick={() => setHideAdd((v) => (profiles.length === 0 ? false : !v))}
+              >
+                {hideAddNow ? "展开 ▾" : "收起 ▴"}
+              </button>
+            )}
+          </span>
+        </div>
+
+        {!hideAddNow && (
+          <div className="sup-wrap">
+            {visibleDockTemplates.map((tpl) => {
+              const count = profiles.filter((p) => resolveBrandTag(p) === tpl.presetTag).length;
+              const preview = templateAsPreviewProfile(tpl);
+              return (
                 <button
-                  key={key}
+                  key={tpl.templateId}
                   type="button"
-                  className={`supplier-cap-tab ${capFilter === key ? "active" : ""}`}
+                  className={`sup-add-pill ${pickingPresetTag === tpl.presetTag ? "picking" : ""}`}
+                  title={`点击基于「${tpl.name}」新建（支持多账号）\n${tpl.note}`}
+                  onClick={() => startCreateFromTemplate(tpl)}
+                >
+                  <ProviderIcon profile={preview} size={14} />
+                  <span>{templateShortName(tpl)}</span>
+                  {count > 0 && <b>×{count}</b>}
+                </button>
+              );
+            })}
+            {!isWide && moreTemplates.length > 0 && (
+              <button
+                type="button"
+                className="sup-add-more-btn"
+                onClick={() => setShowMoreAdd((v) => !v)}
+              >
+                {showMoreAdd ? "收起更多 ▴" : `更多预设 +${moreTemplates.length} ▾`}
+              </button>
+            )}
+          </div>
+        )}
+      </aside>
+
+      {/* 中间独立滚动编辑区 + 底部常驻保存栏 */}
+      <div className="sup-main-col">
+        <div className="sup-editor-scroll" ref={editorScrollRef}>
+          <div className="sup-editor-inner">
+            {isEmptyState || !draft ? (
+              <section className="sup-editor-card sup-empty-card">
+                <div className="sup-empty-title">先挑一个模板开始配置</div>
+                <div className="sup-empty-desc">
+                  点击下方常用模板立即预填接口地址，也可点「浏览全部模板」搜索 17 个内置预设。
+                </div>
+                <div className="sup-tpl-pills center">
+                  {PROVIDER_TEMPLATES.filter((t) =>
+                    ["tpl-tokeness", "tpl-runninghub", "tpl-deepseek", "tpl-custom"].includes(
+                      t.templateId
+                    )
+                  ).map((tpl) => (
+                    <button
+                      key={tpl.templateId}
+                      type="button"
+                      className="sup-tpl-pill"
+                      onClick={() => startCreateFromTemplate(tpl)}
+                    >
+                      <ProviderIcon profile={templateAsPreviewProfile(tpl)} size={16} />
+                      <span>{templateShortName(tpl)}</span>
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="sup-link-btn"
                   onClick={() => {
-                    setCapFilter(key);
-                    setReorderMode(false);
-                    setTplReorderMode(false);
-                    setMoreReorderMode(false);
+                    setTplKw("");
+                    setTplFilter("all");
+                    setTemplateSheetOpen(true);
                   }}
                 >
-                  {label}
+                  浏览全部 {PROVIDER_TEMPLATES.length} 个内置模板 →
                 </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="stack gap-8">
-            {/* 1. 已配置实例 */}
-            <div className="supplier-group">
-              <div className="supplier-group-head">
-                <div className="supplier-group-label">
-                  已配置 · {visibleConfigured.length}
-                  {reorderMode && (
-                    <span className="supplier-group-sub is-accent"> · 按住胶囊拖动换位</span>
-                  )}
-                </div>
-                {visibleConfigured.length > 1 && (
+              </section>
+            ) : (
+              <section className="sup-editor-card">
+                <div className="sup-eh-top">
+                  <ProviderIcon profile={draft} size={22} />
+                  <strong className="sup-eh-title">
+                    {editorMode === "create"
+                      ? `新建 · ${draft.name || "供应商"}`
+                      : draft.name || "编辑供应商"}
+                  </strong>
                   <button
                     type="button"
-                    className={`supplier-sort-toggle ${reorderMode ? "active" : ""}`}
-                    title={reorderMode ? "退出排序模式" : "开启胶囊拖动排序"}
-                    onClick={() => {
-                      setReorderMode((v) => !v);
-                      setTplReorderMode(false);
-                      setMoreReorderMode(false);
-                    }}
-                  >
-                    {reorderMode ? "✓ 完成排序" : "↕ 排序"}
-                  </button>
-                )}
-              </div>
-              {visibleConfigured.length > 0 ? (
-                <div className={`supplier-pills ${reorderMode ? "is-reordering" : ""}`}>
-                  {visibleConfigured.map(renderConfiguredPill)}
-                </div>
-              ) : (
-                <div className="supplier-inline-empty">
-                  {profiles.length === 0
-                    ? "尚未配置，点下方任意模板胶囊即可快速添加"
-                    : "该分类下暂无已配置实例"}
-                </div>
-              )}
-            </div>
-
-            {/* 2. 完整供应商模板（始终展示全部常用模板，不因已配而抠走） */}
-            {primaryTemplates.length > 0 && (
-              <div className="supplier-group supplier-more-group">
-                <div className="supplier-group-head">
-                  <div className="supplier-group-label">
-                    供应商模板 · {primaryTemplates.length}
-                    {tplReorderMode ? (
-                      <span className="supplier-group-sub is-accent"> · 按住胶囊拖动换位</span>
-                    ) : (
-                      <span className="supplier-group-sub">（点选新建，支持多账号）</span>
-                    )}
-                  </div>
-                  {primaryTemplates.length > 1 && (
-                    <div className="row gap-4">
-                      {tplReorderMode && templateOrder.length > 0 && (
-                        <button
-                          type="button"
-                          className="supplier-sort-toggle"
-                          title="恢复模板默认顺序"
-                          onClick={() => {
-                            setTemplateOrder([]);
-                            saveOrder(TEMPLATE_ORDER_KEY, []);
-                          }}
-                        >
-                          重置
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className={`supplier-sort-toggle ${tplReorderMode ? "active" : ""}`}
-                        title={tplReorderMode ? "退出模板排序模式" : "开启模板胶囊拖动排序"}
-                        onClick={() => {
-                          setTplReorderMode((v) => !v);
-                          setReorderMode(false);
-                          setMoreReorderMode(false);
-                        }}
-                      >
-                        {tplReorderMode ? "✓ 完成排序" : "↕ 排序"}
-                      </button>
-                    </div>
-                  )}
-                </div>
-                <div className={`supplier-pills ${tplReorderMode ? "is-reordering" : ""}`}>
-                  {primaryTemplates.map((tpl) => renderTemplatePill(tpl, "recommended"))}
-                </div>
-              </div>
-            )}
-
-            {/* 3. 更多内置预设（可折叠 + 同款排序） */}
-            {moreTemplates.length > 0 && (
-              <div className="supplier-group supplier-more-group">
-                <div className="supplier-group-head">
-                  <button
-                    type="button"
-                    className="supplier-more-toggle"
-                    style={{ width: "auto", gap: "6px" }}
-                    onClick={() => {
-                      setMoreCollapsed((v) => {
-                        const next = !v;
-                        if (next) setMoreReorderMode(false);
-                        return next;
-                      });
-                    }}
-                  >
-                    <span>
-                      更多内置预设 · {moreTemplates.length}
-                      {moreReorderMode && (
-                        <span className="supplier-group-sub is-accent"> · 按住胶囊拖动换位</span>
-                      )}
-                    </span>
-                    <span>{moreCollapsed ? "展开 ▾" : "收起 ▴"}</span>
-                  </button>
-                  {!moreCollapsed && moreTemplates.length > 1 && (
-                    <div className="row gap-4">
-                      {moreReorderMode && moreTemplateOrder.length > 0 && (
-                        <button
-                          type="button"
-                          className="supplier-sort-toggle"
-                          title="恢复更多内置预设默认顺序"
-                          onClick={() => {
-                            setMoreTemplateOrder([]);
-                            saveOrder(MORE_TEMPLATE_ORDER_KEY, []);
-                          }}
-                        >
-                          重置
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className={`supplier-sort-toggle ${moreReorderMode ? "active" : ""}`}
-                        title={moreReorderMode ? "退出排序模式" : "开启更多内置预设拖动排序"}
-                        onClick={() => {
-                          setMoreReorderMode((v) => !v);
-                          setReorderMode(false);
-                          setTplReorderMode(false);
-                        }}
-                      >
-                        {moreReorderMode ? "✓ 完成排序" : "↕ 排序"}
-                      </button>
-                    </div>
-                  )}
-                </div>
-                {!moreCollapsed && (
-                  <div className={`supplier-pills ${moreReorderMode ? "is-reordering" : ""}`}>
-                    {moreTemplates.map((tpl) => renderTemplatePill(tpl, "more"))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* 微标图例 + 加密提示 */}
-          <div className="supplier-legend">
-            <span className="supplier-legend-item">
-              <span className="supplier-micro-badge is-official">官</span>官方
-            </span>
-            <span className="supplier-legend-item">
-              <span className="supplier-micro-badge is-relay">转</span>中转
-            </span>
-            <span className="supplier-legend-item">
-              <span className="supplier-micro-badge is-local">本</span>本地
-            </span>
-            <span className="supplier-legend-sep">｜</span>
-            <span className="supplier-legend-item">
-              <span className="supplier-micro-badge is-both">全</span>图+文
-            </span>
-            <span className="supplier-legend-item">
-              <span className="supplier-micro-badge is-image">图</span>生图
-            </span>
-            <span className="supplier-legend-item">
-              <span className="supplier-micro-badge is-text">文</span>润饰
-            </span>
-          </div>
-        </section>
-
-        {/* 右 / 下卡：内联编辑 / 新建草稿区（无弹窗） */}
-        {draft && (
-          <section className="card" ref={editorCardRef}>
-            <div className="supplier-editor-head mb-6">
-              <div className="supplier-editor-identity">
-                <ProviderIcon profile={draft} size={20} />
-                <strong className="supplier-editor-title">
-                  {editorMode === "create" ? `新建 · ${draft.name || "供应商"}` : draft.name}
-                </strong>
-                <span className={`supplier-full-tag is-${draftOrigin}`}>
-                  {draftOrigin === "relay" ? "中转" : draftOrigin === "local" ? "本地" : "官方"}
-                </span>
-                {draftCap !== "none" && (
-                  <span className={`supplier-full-tag is-${draftCap}`}>
-                    {draftCap === "both" ? "图+文" : draftCap === "image" ? "生图" : "润饰"}
-                  </span>
-                )}
-                {isDirty && (
-                  <span className="supplier-dirty-badge">
-                    {editorMode === "create" ? "新建草稿" : "未保存"}
-                  </span>
-                )}
-              </div>
-
-              <span className="row wrap gap-4">
-                {isEditingSaved && savedEditingProfile && (
-                  <>
-                    {draft.supportsImage && (
-                      <button
-                        type="button"
-                        className={`btn btn-xs ${isEditingImg ? "btn-tint" : ""}`}
-                        disabled={isEditingImg}
-                        title={isEditingImg ? "当前生图供应商" : "设为当前生图供应商"}
-                        onClick={() => onSelectImage(savedEditingProfile.id)}
-                      >
-                        {isEditingImg ? "● 生图" : "设为生图"}
-                      </button>
-                    )}
-                    {draft.supportsText && (
-                      <button
-                        type="button"
-                        className={`btn btn-xs ${isEditingTxt ? "btn-sky" : ""}`}
-                        disabled={isEditingTxt}
-                        title={isEditingTxt ? "当前润饰供应商" : "设为当前 AI 润饰供应商"}
-                        onClick={() => onSelectPolish(savedEditingProfile.id)}
-                      >
-                        {isEditingTxt ? "● 润饰" : "设为润饰"}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      disabled={
-                        balanceBusy ||
-                        !maySupportBalance(savedEditingProfile) ||
-                        (savedEditingProfile.protocol !== "sd-web-ui" &&
-                          !savedEditingProfile.apiKey.trim())
-                      }
-                      title={
-                        !maySupportBalance(savedEditingProfile)
-                          ? "该平台暂不支持 API 余额查询"
-                          : "查询当前供应商账户余额"
-                      }
-                      onClick={() => onQueryBalance(savedEditingProfile)}
-                    >
-                      {balanceBusy ? "查询中…" : "查余额"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      title="复制当前配置作为新草稿（方便同平台添加多账号）"
-                      onClick={startDuplicateCurrent}
-                    >
-                      复制
-                    </button>
-                  </>
-                )}
-                {(draft.websiteUrl || "").trim() && (
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-sky"
-                    title={`打开官网：${draft.websiteUrl}`}
+                    className="sup-link-btn"
+                    disabled={!(draft.websiteUrl || "").trim()}
+                    title={
+                      (draft.websiteUrl || "").trim()
+                        ? `打开官网：${draft.websiteUrl}`
+                        : "未填写官网地址"
+                    }
                     onClick={() => onOpenWebsite(draft.websiteUrl)}
                   >
                     官网 ↗
                   </button>
+                  <button
+                    type="button"
+                    className="sup-round-btn"
+                    title="更多操作（导入导出 / 复制 / 删除）"
+                    onClick={() => setMoreModalOpen(true)}
+                  >
+                    ⋯
+                  </button>
+                </div>
+
+                {draftNote && (
+                  <div className={`sup-note-strip is-${draftNote.tone}`}>{draftNote.text}</div>
                 )}
-              </span>
-            </div>
 
-            {draftNote && (
-              <div className={`supplier-note-banner is-${draftNote.tone} mb-6`}>
-                {draftNote.text}
-              </div>
-            )}
+                {draft.protocol === "sd-web-ui" && (
+                  <div className="sup-note-strip is-warn">
+                    本地 SD WebUI / Forge 启动需加 <code>--api</code>（默认{" "}
+                    <code>http://127.0.0.1:7860</code>），请求自动直连绕过代理。
+                  </div>
+                )}
 
-            {isEditingSaved &&
-              savedEditingProfile &&
-              (balances[savedEditingProfile.id] || balanceErrors[savedEditingProfile.id]) && (
-                <div className="supplier-balance-bar mb-6">
-                  {balanceErrors[savedEditingProfile.id] ? (
-                    <span className="balance-err">{balanceErrors[savedEditingProfile.id]}</span>
-                  ) : (
-                    <>
-                      <span
-                        className={
-                          balances[savedEditingProfile.id].supported
-                            ? "balance-value"
-                            : "balance-muted"
-                        }
+                {activeBalanceError && (
+                  <div className="sup-banner is-err">余额查询失败：{activeBalanceError}</div>
+                )}
+
+                {activeBalance && !activeBalance.supported && (
+                  <div className="sup-banner is-warn">
+                    {activeBalance.summary}
+                    {activeBalance.detail ? `（${activeBalance.detail}）` : ""}
+                  </div>
+                )}
+
+                <div className="sup-form-grid">
+                  <div className="sup-form-col">
+                    {/* 名称 */}
+                    <div className="sup-field">
+                      <div className="sup-label-row">
+                        <label htmlFor="sup-name-input">名称</label>
+                        <span className="sup-hint">同平台多账号靠名称区分</span>
+                      </div>
+                      <input
+                        ref={nameInputRef}
+                        id="sup-name-input"
+                        className={`input sup-input ${errors.name ? "is-err" : ""}`}
+                        maxLength={40}
+                        value={draft.name}
+                        placeholder="例如：Tokeness-主号 / DeepSeek"
+                        onChange={(e) => {
+                          patchDraft({ name: e.target.value });
+                          setErrors((prev) => ({ ...prev, name: undefined }));
+                        }}
+                      />
+                      {(errors.name || nameDuplicateTip) && (
+                        <div className="sup-err-msg">{errors.name || nameDuplicateTip}</div>
+                      )}
+                      <div className="sup-suffix">
+                        <span>快速标注：</span>
+                        {["主号", "备用", "公司", "个人"].map((tag) => (
+                          <button
+                            key={tag}
+                            type="button"
+                            onClick={() => handleSuffixClick(tag)}
+                          >
+                            {tag}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* API Key */}
+                    <div className="sup-field">
+                      <div className="sup-label-row">
+                        <label htmlFor="sup-key-input">API Key</label>
+                        <span className="sup-hint">
+                          {draft.protocol === "sd-web-ui"
+                            ? "本地 SD 可留空（--api-auth 填 user:pass）"
+                            : "可先留空保存 · 本机 DPAPI 加密"}
+                        </span>
+                      </div>
+                      <div className="sup-input-wrap">
+                        <input
+                          ref={keyInputRef}
+                          id="sup-key-input"
+                          className={`input sup-input with-eye ${errors.apiKey ? "is-err" : ""}`}
+                          type={showKey ? "text" : "password"}
+                          autoComplete="off"
+                          value={draft.apiKey}
+                          placeholder={
+                            draft.protocol === "sd-web-ui" ? "可留空或填 user:pass" : "粘贴 sk-... 密钥"
+                          }
+                          onChange={(e) => {
+                            patchDraft({ apiKey: e.target.value });
+                            setErrors((prev) => ({ ...prev, apiKey: undefined }));
+                            setTestState(null);
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="sup-eye"
+                          title={showKey ? "隐藏密钥" : "显示密钥"}
+                          onClick={() => setShowKey((v) => !v)}
+                        >
+                          {showKey ? "隐" : "显"}
+                        </button>
+                      </div>
+                      {errors.apiKey && <div className="sup-err-msg">{errors.apiKey}</div>}
+                    </div>
+
+                    {/* 接口设置（默认折叠，宽屏/自定义/报错展开） */}
+                    <details
+                      className="sup-api"
+                      open={
+                        isWide ||
+                        apiOpenForId === draft.id ||
+                        draft.presetTag === "custom" ||
+                        !!errors.baseUrl
+                      }
+                      onToggle={(e) => {
+                        const isOpen = (e.currentTarget as HTMLDetailsElement).open;
+                        setApiOpenForId(isOpen ? draft.id : "");
+                      }}
+                    >
+                      <summary>
+                        <span>接口设置</span>
+                        <span className="sup-hint">
+                          {hostOf(draft.baseUrl) || "未填地址"} · {protocolLabel(draft.protocol)}
+                        </span>
+                      </summary>
+                      <div className="sup-field">
+                        <div className="sup-label-row">
+                          <label htmlFor="sup-url-input">接口地址</label>
+                          <span className="sup-hint">
+                            {draft.protocol === "sd-web-ui"
+                              ? "本地直连绕过代理"
+                              : "OpenAI / 兼容地址"}
+                          </span>
+                        </div>
+                        <input
+                          ref={urlInputRef}
+                          id="sup-url-input"
+                          className={`input sup-input ${errors.baseUrl ? "is-err" : ""}`}
+                          value={draft.baseUrl}
+                          placeholder={
+                            draft.protocol === "running-hub"
+                              ? "https://www.runninghub.cn"
+                              : draft.protocol === "sd-web-ui"
+                                ? "http://127.0.0.1:7860"
+                                : "https://relay.example.com/v1"
+                          }
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            const lower = val.toLowerCase();
+                            setErrors((prev) => ({ ...prev, baseUrl: undefined }));
+                            setTestState(null);
+                            if (
+                              draft.protocol === "open-ai-compat" &&
+                              (lower.includes("runninghub.cn") || lower.includes("runninghub.ai"))
+                            ) {
+                              patchDraft({ baseUrl: val, protocol: "running-hub" });
+                              onToast("已自动切换协议为 RunningHub", "info");
+                            } else {
+                              patchDraft({ baseUrl: val });
+                            }
+                          }}
+                        />
+                        {errors.baseUrl && <div className="sup-err-msg">{errors.baseUrl}</div>}
+                      </div>
+                      <div className="sup-field" style={{ marginBottom: 2 }}>
+                        <div className="sup-label-row">
+                          <label htmlFor="sup-proto-select">接口协议</label>
+                          <span className="sup-hint">选模板后已自动匹配</span>
+                        </div>
+                        <select
+                          id="sup-proto-select"
+                          className="sup-select"
+                          value={draft.protocol}
+                          onChange={(e) => {
+                            const proto = e.target.value as ProviderProtocol;
+                            if (proto === "sd-web-ui") {
+                              patchDraft({
+                                protocol: proto,
+                                supportsImage: true,
+                                supportsText: false,
+                                baseUrl:
+                                  !draft.baseUrl.trim() || draft.baseUrl.trim() === "https://"
+                                    ? "http://127.0.0.1:7860"
+                                    : draft.baseUrl
+                              });
+                            } else {
+                              patchDraft({ protocol: proto });
+                            }
+                          }}
+                        >
+                          <option value="open-ai-compat">OpenAI 兼容</option>
+                          <option value="gemini">Gemini 原生</option>
+                          <option value="running-hub">RunningHub</option>
+                          <option value="sd-web-ui">本地 SD WebUI</option>
+                        </select>
+                      </div>
+                    </details>
+
+                    {draft.protocol === "running-hub" && (
+                      <div className="sup-field">
+                        <div className="sup-label-row">
+                          <label htmlFor="sup-auth-input">AI 应用 ID / 附加授权码</label>
+                          <span className="sup-hint">选填</span>
+                        </div>
+                        <input
+                          id="sup-auth-input"
+                          className="input sup-input"
+                          value={draft.authCode || ""}
+                          placeholder="留空走标准模型 OpenAPI v2；填 webappId 走 AI 应用"
+                          onChange={(e) => patchDraft({ authCode: e.target.value })}
+                        />
+                      </div>
+                    )}
+
+                    {/* 官网 / 充值链接 */}
+                    <div className="sup-field" style={{ marginBottom: 2 }}>
+                      <div className="sup-label-row">
+                        <label htmlFor="sup-web-input">官网 / 充值链接</label>
+                        <span className="sup-hint">可选</span>
+                      </div>
+                      <input
+                        id="sup-web-input"
+                        className="input sup-input"
+                        value={draft.websiteUrl || ""}
+                        placeholder="https://..."
+                        onChange={(e) => patchDraft({ websiteUrl: e.target.value })}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="sup-form-col">
+                    {/* 测试拉取 + 余额查询行 */}
+                    <div className="sup-test-row">
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-sky sup-test-btn"
+                        disabled={refreshing}
+                        onClick={handleRefreshDraftModels}
                       >
-                        余额：{balances[savedEditingProfile.id].summary}
-                      </span>
-                      {balances[savedEditingProfile.id].detail && (
-                        <span className="balance-detail">
-                          {balances[savedEditingProfile.id].detail}
+                        {refreshing ? "拉取中…" : "⚡ 测试并拉取模型"}
+                      </button>
+
+                      {testState && (
+                        <span className={`sup-status-pill ${testState.tone === "err" ? "is-err" : ""}`}>
+                          {testState.text}
                         </span>
                       )}
-                    </>
-                  )}
-                </div>
-              )}
 
-            <div className="stack gap-8">
-              <label className="field">
-                <span>名称</span>
-                <input
-                  className="input"
-                  value={draft.name}
-                  onChange={(e) => patchDraft({ name: e.target.value })}
-                  placeholder="例如：Tokeness-主号 / DeepSeek"
-                />
-              </label>
-
-              <div className="field">
-                <span>协议</span>
-                <div className="segmented compact">
-                  {(["open-ai-compat", "gemini", "running-hub", "sd-web-ui"] as ProviderProtocol[]).map(
-                    (proto) => (
                       <button
-                        key={proto}
                         type="button"
-                        className={`seg-btn ${draft.protocol === proto ? "active" : ""}`}
-                        onClick={() => patchDraft({ protocol: proto })}
+                        className="sup-balance-pill"
+                        disabled={
+                          balanceBusy ||
+                          !canQueryBalance ||
+                          !isEditingSaved ||
+                          (savedEditingProfile?.protocol !== "sd-web-ui" &&
+                            !savedEditingProfile?.apiKey.trim())
+                        }
+                        title={
+                          !canQueryBalance
+                            ? "该平台暂不支持 API 余额查询"
+                            : !isEditingSaved
+                              ? "请先保存后再查询余额"
+                              : !savedEditingProfile?.apiKey.trim()
+                                ? "请先填写并保存 API Key 后再查余额"
+                                : activeBalance?.detail || "点击刷新账户余额"
+                        }
+                        onClick={() => {
+                          if (savedEditingProfile) onQueryBalance(savedEditingProfile);
+                        }}
                       >
-                        {proto === "open-ai-compat"
-                          ? "OpenAI 兼容"
-                          : proto === "gemini"
-                            ? "Gemini 原生"
-                            : proto === "running-hub"
-                              ? "RunningHub"
-                              : "本地 SD"}
+                        {balanceBusy
+                          ? "查询中…"
+                          : !canQueryBalance
+                            ? "不支持查余额"
+                            : activeBalance?.supported
+                              ? `余额 ${activeBalance.summary} ↻`
+                              : "查余额 ↻"}
                       </button>
-                    )
-                  )}
-                </div>
-              </div>
+                    </div>
 
-              <div className="field">
-                <span>支持能力</span>
-                <div className="cap-row">
-                  <label className="check-label">
-                    <input
-                      type="checkbox"
-                      checked={draft.supportsImage}
-                      onChange={(e) => patchDraft({ supportsImage: e.target.checked })}
-                    />
-                    <span>支持生图</span>
-                  </label>
-                  <label className="check-label">
-                    <input
-                      type="checkbox"
-                      checked={draft.supportsText}
-                      onChange={(e) => patchDraft({ supportsText: e.target.checked })}
-                    />
-                    <span>支持 AI 润饰</span>
-                  </label>
-                </div>
-              </div>
+                    {/* 用途与默认模型（两行独立块 + 真实 ModelPicker，绝不挤压） */}
+                    <div className="sup-field">
+                      <div className="sup-label-row">
+                        <span>用途与默认模型</span>
+                        <span className="sup-hint">支持搜索与内联手动添加</span>
+                      </div>
 
-              <label className="field">
-                <span>接口地址</span>
-                <input
-                  className="input"
-                  value={draft.baseUrl}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    const lower = val.toLowerCase();
-                    if (
-                      draft.protocol === "open-ai-compat" &&
-                      (lower.includes("runninghub.cn") || lower.includes("runninghub.ai"))
-                    ) {
-                      patchDraft({ baseUrl: val, protocol: "running-hub" });
-                      onToast("已自动切换协议为 RunningHub", "info");
-                    } else {
-                      patchDraft({ baseUrl: val });
-                    }
-                  }}
-                  placeholder={
-                    draft.protocol === "running-hub"
-                      ? "https://www.runninghub.cn"
-                      : draft.protocol === "sd-web-ui"
-                        ? "http://127.0.0.1:7860"
-                        : "https://relay.example.com/v1"
-                  }
-                />
-              </label>
+                      {/* 生图块 */}
+                      <div className={`sup-use-block ${draft.supportsImage ? "" : "is-off"}`}>
+                        <div className="sup-use-head">
+                          <label className="sup-use-check">
+                            <input
+                              type="checkbox"
+                              checked={draft.supportsImage}
+                              onChange={(e) => {
+                                patchDraft({ supportsImage: e.target.checked });
+                                setErrors((prev) => ({ ...prev, cap: undefined }));
+                              }}
+                            />
+                            <span>生图</span>
+                          </label>
+                          {!draft.supportsImage ? (
+                            <span className="sup-hint">不用于生图</span>
+                          ) : isEditingImg ? (
+                            <span className="sup-status-tag st-img">✓ 当前在用</span>
+                          ) : isEditingSaved && savedEditingProfile?.supportsImage ? (
+                            <button
+                              type="button"
+                              className="sup-set-role-btn"
+                              onClick={() => onSelectImage(savedEditingProfile.id)}
+                            >
+                              设为当前
+                            </button>
+                          ) : (
+                            <span className="sup-hint">保存后可设为当前</span>
+                          )}
+                        </div>
+                        {draft.supportsImage && (
+                          <div className="sup-mp-wrap">
+                            <ModelPicker
+                              selectedModel={draft.defaultModel}
+                              enabledModels={draft.enabledImageModels}
+                              customModels={draft.customModels}
+                              imageModels={draft.imageModels}
+                              allModels={draft.allModels}
+                              loading={refreshing}
+                              placeholder={
+                                draft.allModels.length > 0
+                                  ? "搜索或选择默认生图模型..."
+                                  : "填好 Key 点上方「测试并拉取模型」，或点此手动输入"
+                              }
+                              onSelect={(m) => patchDraft({ defaultModel: m })}
+                              onManualAdd={(m) => handleAddManualToDraft(m, "image", true)}
+                              onRefresh={handleRefreshDraftModels}
+                            />
+                          </div>
+                        )}
+                      </div>
 
-              {draft.protocol === "sd-web-ui" && (
-                <div className="backup-hint">
-                  本地 SD WebUI / Forge 启动参数请加上 <code>--api</code>（默认端口{" "}
-                  <code>http://127.0.0.1:7860</code>），请求自动直连绕过系统代理。
-                </div>
-              )}
+                      {/* 润饰块 */}
+                      <div className={`sup-use-block ${draft.supportsText ? "" : "is-off"}`}>
+                        <div className="sup-use-head">
+                          <label className="sup-use-check">
+                            <input
+                              type="checkbox"
+                              checked={draft.supportsText}
+                              onChange={(e) => {
+                                patchDraft({ supportsText: e.target.checked });
+                                setErrors((prev) => ({ ...prev, cap: undefined }));
+                              }}
+                            />
+                            <span>AI 润饰</span>
+                          </label>
+                          {!draft.supportsText ? (
+                            <span className="sup-hint">不用于润饰</span>
+                          ) : isEditingTxt ? (
+                            <span className="sup-status-tag st-txt">✓ 当前在用</span>
+                          ) : isEditingSaved && savedEditingProfile?.supportsText ? (
+                            <button
+                              type="button"
+                              className="sup-set-role-btn b-txt"
+                              onClick={() => onSelectPolish(savedEditingProfile.id)}
+                            >
+                              设为当前
+                            </button>
+                          ) : (
+                            <span className="sup-hint">保存后可设为当前</span>
+                          )}
+                        </div>
+                        {draft.supportsText && (
+                          <div className="sup-mp-wrap">
+                            <ModelPicker
+                              kind="chat"
+                              selectedModel={draft.polishModel}
+                              enabledModels={draft.enabledTextModels}
+                              customModels={draft.customModels}
+                              imageModels={[]}
+                              allModels={draft.allModels}
+                              loading={refreshing}
+                              placeholder={
+                                draft.allModels.length > 0
+                                  ? "搜索或选择默认润饰模型..."
+                                  : "填好 Key 点上方「测试并拉取模型」，或点此手动输入"
+                              }
+                              onSelect={(m) => patchDraft({ polishModel: m })}
+                              onManualAdd={(m) => handleAddManualToDraft(m, "chat", true)}
+                              onRefresh={handleRefreshDraftModels}
+                            />
+                          </div>
+                        )}
+                      </div>
 
-              <label className="field">
-                <span>官网 / 充值网址（可选）</span>
-                <div className="row gap-6">
-                  <input
-                    className="input flex-1"
-                    value={draft.websiteUrl || ""}
-                    onChange={(e) => patchDraft({ websiteUrl: e.target.value })}
-                    placeholder="https://tokeness.ai"
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!(draft.websiteUrl || "").trim()}
-                    onClick={() => onOpenWebsite(draft.websiteUrl)}
-                  >
-                    打开官网 ↗
-                  </button>
-                </div>
-              </label>
+                      {errors.cap && <div className="sup-err-msg">{errors.cap}</div>}
+                    </div>
 
-              <label className="field">
-                <span>
-                  {draft.protocol === "sd-web-ui"
-                    ? "API Key（本地 SD 可留空；若开了 --api-auth 可填 用户名:密码）"
-                    : "API Key（本机 DPAPI 加密保存）"}
-                </span>
-                <div className="row gap-6">
-                  <input
-                    className="input flex-1"
-                    type={showKey ? "text" : "password"}
-                    value={draft.apiKey}
-                    onChange={(e) => patchDraft({ apiKey: e.target.value })}
-                    placeholder={
-                      draft.protocol === "sd-web-ui" ? "可留空（或填 user:pass）" : "sk-..."
-                    }
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => setShowKey((v) => !v)}
-                  >
-                    {showKey ? "隐藏" : "显示"}
-                  </button>
-                </div>
-              </label>
-
-              {draft.protocol === "running-hub" && (
-                <label className="field">
-                  <span>AI 应用 ID / 附加授权码（选填）</span>
-                  <input
-                    className="input"
-                    value={draft.authCode || ""}
-                    onChange={(e) => patchDraft({ authCode: e.target.value })}
-                    placeholder="留空走标准模型 OpenAPI v2；填 webappId 走 AI 应用（支持 webappId:提示词节点:图片节点）"
-                  />
-                </label>
-              )}
-
-              {/* 模型管理：支持未保存的新建草稿直接刷新与挑选 */}
-              <div className="supplier-model-box">
-                <div className="supplier-model-head">
-                  <div className="supplier-refresh-info">
-                    <strong>模型管理</strong>
-                    <span className="muted-xs">
-                      已启用 {enabledTotal} 个 · 远端 {draft.allModels.length} 个
-                      {customSet.size > 0 ? `（含 ${customSet.size} 手动）` : ""}
-                    </span>
-                  </div>
-                  <div className="row gap-4">
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-tint"
-                      disabled={!canRefresh}
-                      onClick={handleRefreshDraftModels}
-                    >
-                      {refreshing ? "拉取中…" : "↻ 刷新远端"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-sky"
-                      onClick={() => setModelManagerOpen(true)}
-                    >
-                      ⚙ 挑选模型
-                    </button>
+                    {/* 常用模型管理条 */}
+                    <div className="sup-models-bar">
+                      <span>
+                        常用 <strong>{enabledTotal}</strong> · 远端{" "}
+                        <strong>{draft.allModels.length}</strong> 个
+                        {customCount > 0 ? `（含 ${customCount} 手动）` : ""}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => setModelManagerOpen(true)}
+                      >
+                        管理常用 / 手动模型
+                      </button>
+                    </div>
                   </div>
                 </div>
+              </section>
+            )}
+          </div>
+        </div>
 
-                <div className="model-manual-add-row">
-                  <input
-                    className="input input-sm flex-1"
-                    type="text"
-                    value={manualModelDraft}
-                    onChange={(e) => setManualModelDraft(e.target.value)}
-                    placeholder={
-                      draft.protocol === "running-hub"
-                        ? "粘贴 RunningHub 接口 URL，或「中文名 | 接口路径」"
-                        : "手动输入模型 ID（刷新不会删除）"
-                    }
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        submitQuickManual();
-                      }
-                    }}
-                  />
-                  <div className="segmented compact manual-kind-seg">
-                    <button
-                      type="button"
-                      className={`seg-btn ${manualModelKind === "image" ? "active" : ""}`}
-                      onClick={() => setManualModelKind("image")}
-                    >
-                      生图
-                    </button>
-                    <button
-                      type="button"
-                      className={`seg-btn ${manualModelKind === "chat" ? "active" : ""}`}
-                      onClick={() => setManualModelKind("chat")}
-                    >
-                      对话
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-primary"
-                    disabled={!manualModelDraft.trim()}
-                    onClick={submitQuickManual}
-                  >
-                    ＋ 添加
-                  </button>
-                </div>
+        {/* 底部常驻保存栏 */}
+        <footer className="sup-savebar">
+          {isEmptyState || !draft ? (
+            <>
+              <span className="sup-save-status">0 个已配置渠道</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary sup-pill-btn"
+                onClick={() => {
+                  setTplKw("");
+                  setTplFilter("all");
+                  setTemplateSheetOpen(true);
+                }}
+              >
+                ＋ 搜索模板
+              </button>
+            </>
+          ) : (
+            <>
+              <div className={`sup-save-status ${isDirty ? "is-dirty" : ""}`}>
+                {editorMode === "create"
+                  ? "● 新建草稿（未保存）"
+                  : isDirty
+                    ? "● 有未保存修改"
+                    : "✓ 已保存"}
               </div>
-
-              {draft.supportsImage && (
-                <div className="field">
-                  <span>
-                    默认生图模型（已启用 {(draft.enabledImageModels || []).length} / 远端{" "}
-                    {draft.allModels.length}）
-                  </span>
-                  <ModelPicker
-                    selectedModel={draft.defaultModel}
-                    enabledModels={draft.enabledImageModels}
-                    customModels={draft.customModels}
-                    imageModels={draft.imageModels}
-                    allModels={draft.allModels}
-                    loading={refreshing}
-                    placeholder="选择或搜索生图模型..."
-                    onSelect={(m) => patchDraft({ defaultModel: m })}
-                    onManualAdd={(m) => handleAddManualToDraft(m, "image", true)}
-                    onRefresh={handleRefreshDraftModels}
-                  />
-                </div>
-              )}
-
-              {draft.supportsText && (
-                <div className="field">
-                  <span>
-                    默认 AI 润饰模型（已启用 {(draft.enabledTextModels || []).length} / 对话模型）
-                  </span>
-                  <ModelPicker
-                    kind="chat"
-                    selectedModel={draft.polishModel}
-                    enabledModels={draft.enabledTextModels}
-                    customModels={draft.customModels}
-                    imageModels={[]}
-                    allModels={draft.allModels}
-                    loading={refreshing}
-                    placeholder="获取并选择润饰用的对话模型..."
-                    onSelect={(m) => patchDraft({ polishModel: m })}
-                    onManualAdd={(m) => handleAddManualToDraft(m, "chat", true)}
-                    onRefresh={handleRefreshDraftModels}
-                  />
-                </div>
-              )}
-
-              {!draft.supportsImage && !draft.supportsText && (
-                <div className="backup-hint">
-                  已关闭全部能力，该供应商不会出现在工作台的下拉选择中。
-                </div>
-              )}
-
-              <div className="row between gap-6 pt-4">
-                {isEditingSaved && savedEditingProfile ? (
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${confirmDelete ? "btn-danger-solid" : "btn-danger"}`}
-                    onClick={() => {
-                      if (confirmDelete) {
-                        setConfirmDelete(false);
-                        onDeleteProfile(savedEditingProfile);
-                      } else {
-                        setConfirmDelete(true);
-                      }
-                    }}
-                  >
-                    {confirmDelete ? "确认删除" : "删除"}
-                  </button>
+              <div className="sup-save-actions">
+                {editorMode === "create" ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-xs sup-pill-btn"
+                      onClick={handleCancelCreate}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary sup-pill-btn"
+                      onClick={() => {
+                        void handleSave();
+                      }}
+                    >
+                      保存并添加
+                    </button>
+                  </>
                 ) : (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={profiles.length === 0}
-                    onClick={() => {
-                      const back = activeProfile || profiles[0];
-                      if (back) selectSavedProfile(back);
-                    }}
-                  >
-                    取消新建
-                  </button>
-                )}
-
-                <div className="row gap-6">
-                  {isEditingSaved && isDirty && savedEditingProfile && (
+                  <>
+                    {isDirty && savedEditingProfile && (
+                      <button
+                        type="button"
+                        className="btn btn-xs sup-pill-btn"
+                        onClick={() => {
+                          setDraft(cloneProfile(savedEditingProfile));
+                          setErrors({});
+                          setTestState(null);
+                          onToast("已还原为上次保存的配置", "info");
+                        }}
+                      >
+                        还原
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className="btn btn-sm"
-                      onClick={() => setDraft(cloneProfile(savedEditingProfile))}
+                      className="btn btn-sm btn-primary sup-pill-btn"
+                      disabled={!isDirty}
+                      onClick={() => {
+                        void handleSave();
+                      }}
                     >
-                      还原
+                      保存
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    onClick={handleSave}
-                  >
-                    {editorMode === "create" ? "保存并添加到已配置" : "保存"}
-                  </button>
-                </div>
+                  </>
+                )}
               </div>
-            </div>
-          </section>
-        )}
+            </>
+          )}
+        </footer>
       </div>
 
+      {/* 拖动排序浮影 */}
       {dragGhost && (
         <div
-          className="supplier-pill is-reorder-mode supplier-drag-ghost"
-          style={{
-            left: `${dragGhost.x}px`,
-            top: `${dragGhost.y}px`
-          }}
+          className="sup-pill is-reordering sup-drag-ghost"
+          style={{ left: `${dragGhost.x}px`, top: `${dragGhost.y}px` }}
         >
-          {dragGhost.kind === "profile"
-            ? renderPillInner(dragGhost.profile, true)
-            : renderTemplatePillInner(dragGhost.template, true)}
+          <span className="sup-grip" aria-hidden="true">
+            ⋮⋮
+          </span>
+          <ProviderIcon profile={dragGhost.profile} size={16} />
+          <span className="sup-pname">{dragGhost.profile.name}</span>
         </div>
       )}
 
+      {/* 模板搜索抽屉 */}
+      {templateSheetOpen && (
+        <div
+          className="sup-sheet-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setTemplateSheetOpen(false);
+          }}
+        >
+          <div className="sup-sheet" role="dialog" aria-modal="true" aria-label="搜索模板">
+            <div className="sup-sheet-handle" />
+            <div className="sup-sheet-head">
+              <div className="sup-sheet-title">
+                <span>＋ 全部 {PROVIDER_TEMPLATES.length} 个内置模板</span>
+                <button
+                  type="button"
+                  className="sup-close-x"
+                  aria-label="关闭"
+                  onClick={() => setTemplateSheetOpen(false)}
+                >
+                  ✕
+                </button>
+              </div>
+              <input
+                className="input sup-input"
+                autoFocus
+                value={tplKw}
+                placeholder="搜索名称、关键词（如 banana、豆包、润饰）…"
+                onChange={(e) => setTplKw(e.target.value)}
+              />
+              <div className="sup-filter-row">
+                {(
+                  [
+                    ["all", `全部 ${PROVIDER_TEMPLATES.length}`],
+                    ["image", "生图"],
+                    ["text", "润饰"],
+                    ["verified", "已实测"]
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    className={`sup-fchip ${tplFilter === k ? "active" : ""}`}
+                    onClick={() => setTplFilter(k)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="sup-sheet-body">
+              {templateSheetMatches.main.length === 0 && templateSheetMatches.more.length === 0 ? (
+                <div className="sup-sheet-empty">
+                  <div>没有匹配「{tplKw}」的内置模板</div>
+                  <button
+                    type="button"
+                    className="sup-tpl-pill"
+                    style={{ marginTop: 10 }}
+                    onClick={() => startCreateFromTemplate(PROVIDER_TEMPLATES[0])}
+                  >
+                    <ProviderIcon
+                      profile={templateAsPreviewProfile(PROVIDER_TEMPLATES[0])}
+                      size={15}
+                    />
+                    <span>用自定义模板</span>
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {templateSheetMatches.main.length > 0 && (
+                    <>
+                      <div className="sup-group-label">
+                        常用推荐（{templateSheetMatches.main.length}）
+                      </div>
+                      <div className="sup-tpl-pills">
+                        {templateSheetMatches.main.map((tpl) => {
+                          const count = profiles.filter(
+                            (p) => resolveBrandTag(p) === tpl.presetTag
+                          ).length;
+                          return (
+                            <button
+                              key={tpl.templateId}
+                              type="button"
+                              className="sup-tpl-pill"
+                              title={tpl.note}
+                              onClick={() => startCreateFromTemplate(tpl)}
+                            >
+                              <ProviderIcon profile={templateAsPreviewProfile(tpl)} size={15} />
+                              <span>{templateShortName(tpl)}</span>
+                              {count > 0 && <span className="sup-added-tag">×{count}</span>}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                  {templateSheetMatches.more.length > 0 && (
+                    <>
+                      <div className="sup-group-label">
+                        更多内置预设（{templateSheetMatches.more.length}）
+                      </div>
+                      <div className="sup-tpl-pills">
+                        {templateSheetMatches.more.map((tpl) => {
+                          const count = profiles.filter(
+                            (p) => resolveBrandTag(p) === tpl.presetTag
+                          ).length;
+                          return (
+                            <button
+                              key={tpl.templateId}
+                              type="button"
+                              className="sup-tpl-pill"
+                              title={tpl.note}
+                              onClick={() => startCreateFromTemplate(tpl)}
+                            >
+                              <ProviderIcon profile={templateAsPreviewProfile(tpl)} size={15} />
+                              <span>{templateShortName(tpl)}</span>
+                              {count > 0 && <span className="sup-added-tag">×{count}</span>}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="sup-sheet-foot">
+              <span>单击任意模板立即新建</span>
+              <button
+                type="button"
+                className="sup-link-btn"
+                onClick={() => setTemplateSheetOpen(false)}
+              >
+                收起
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 更多操作弹窗 */}
+      {moreModalOpen && draft && (
+        <div
+          className="sup-modal-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setMoreModalOpen(false);
+          }}
+        >
+          <div className="sup-dialog" role="dialog" aria-modal="true" aria-label="更多操作">
+            <div className="sup-dlg-title">更多操作</div>
+            <div className="sup-dlg-sub">当前渠道「{draft.name || "未命名"}」与配置迁移</div>
+            <div className="sup-dlg-actions-col">
+              <button
+                type="button"
+                className="btn btn-sm sup-menu-btn"
+                onClick={() => {
+                  setMoreModalOpen(false);
+                  onExport();
+                }}
+              >
+                导出 API 配置（便携 JSON）
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm sup-menu-btn"
+                onClick={() => {
+                  setMoreModalOpen(false);
+                  onImport();
+                }}
+              >
+                导入 API 配置并合并…
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm sup-menu-btn"
+                onClick={() => {
+                  setMoreModalOpen(false);
+                  setTplKw("");
+                  setTplFilter("all");
+                  setTemplateSheetOpen(true);
+                }}
+              >
+                ＋ 从模板新建供应商
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm sup-menu-btn"
+                onClick={startDuplicateCurrent}
+              >
+                复制配置为新账号（不带旧 Key）
+              </button>
+              {isEditingSaved && savedEditingProfile && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger sup-menu-btn"
+                  onClick={() => {
+                    setMoreModalOpen(false);
+                    setDeleteModalOpen(true);
+                  }}
+                >
+                  删除该供应商
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setMoreModalOpen(false)}
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 删除二次确认弹窗 */}
+      {deleteModalOpen && isEditingSaved && savedEditingProfile && (
+        <div
+          className="sup-modal-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDeleteModalOpen(false);
+          }}
+        >
+          <div className="sup-dialog" role="dialog" aria-modal="true" aria-label="确认删除">
+            <div className="sup-dlg-title">删除「{savedEditingProfile.name}」？</div>
+            <div className="sup-dlg-body">
+              本机保存的 Key 会一起清除；如果它正在用于生图或润饰，会自动切换到剩余可用渠道。
+            </div>
+            <div className="row gap-6">
+              <button
+                type="button"
+                className="btn btn-sm flex-1"
+                onClick={() => setDeleteModalOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-danger-solid flex-1"
+                onClick={async () => {
+                  setDeleteModalOpen(false);
+                  await onDeleteProfile(savedEditingProfile);
+                }}
+              >
+                确认删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 未保存守卫弹窗 */}
+      {dirtyGuard && (
+        <div className="sup-modal-overlay">
+          <div className="sup-dialog" role="dialog" aria-modal="true" aria-label="未保存修改">
+            <div className="sup-dlg-title">当前修改还没保存</div>
+            <div className="sup-dlg-body">{dirtyGuard.msg}</div>
+            <div className="sup-dlg-actions-col">
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={async () => {
+                  const fn = dirtyGuard.action;
+                  const ok = await handleSave();
+                  if (ok) {
+                    setDirtyGuard(null);
+                    fn();
+                  }
+                }}
+              >
+                保存并继续
+              </button>
+              <div className="row gap-6">
+                <button
+                  type="button"
+                  className="btn btn-sm flex-1"
+                  onClick={() => setDirtyGuard(null)}
+                >
+                  继续编辑
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger flex-1"
+                  onClick={() => {
+                    const fn = dirtyGuard.action;
+                    if (editorMode === "edit" && savedEditingProfile) {
+                      setDraft(cloneProfile(savedEditingProfile));
+                    }
+                    setErrors({});
+                    setDirtyGuard(null);
+                    fn();
+                  }}
+                >
+                  放弃修改
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 常用模型与手动模型管理弹窗 */}
       <ModelManagerModal
         open={modelManagerOpen}
         profile={draft}
@@ -1588,6 +1867,6 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
         onAddManualModel={(modelId, kind) => handleAddManualToDraft(modelId, kind, false)}
         onClose={() => setModelManagerOpen(false)}
       />
-    </>
+    </div>
   );
 };

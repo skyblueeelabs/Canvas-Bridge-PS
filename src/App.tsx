@@ -4,6 +4,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { api } from "./api";
 import { ModelPicker } from "./components/ModelPicker";
 import { SuppliersTab } from "./components/SuppliersTab";
+import { SupportTab } from "./components/SupportTab";
 import { CompareModal } from "./components/CompareModal";
 import { MultiCompareModal } from "./components/MultiCompareModal";
 import {
@@ -33,6 +34,7 @@ import type {
   GenerationTask,
   LogEntry,
   LogLevel,
+  PhotoshopInstallation,
   PromptHistoryItem,
   PromptPreset,
   ProviderBalance,
@@ -46,12 +48,13 @@ import type {
   UpdateSource
 } from "./types";
 
-type TabId = "workspace" | "history" | "suppliers" | "settings" | "logs";
+type TabId = "workspace" | "history" | "suppliers" | "settings" | "logs" | "support";
 
 const ASPECT_OPTIONS = ["auto", "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"];
 const TIER_OPTIONS = ["1K", "2K", "4K"];
 const SITE_URL_CN = "https://1j8rgqux2ygtj.space.mcode.cn";
 const SITE_URL_GLOBAL = "https://skyblueeelabs.github.io/Canvas-Bridge-PS/";
+const GITHUB_REPO_URL = "https://github.com/skyblueeelabs/Canvas-Bridge-PS";
 
 function dockLabel(mode: DockMode): string {
   if (mode === "smart-ps-top") return "智能置顶PS";
@@ -172,6 +175,9 @@ export const App: React.FC = () => {
   const [availableUpdate, setAvailableUpdate] = useState<UpdateMetadata | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateStatusHint, setUpdateStatusHint] = useState("");
+  const [settingsNavSection, setSettingsNavSection] = useState<
+    "all" | "dock" | "ps" | "storage" | "bridge" | "network"
+  >("all");
 
   // Workspace states
   const [selectedModel, setSelectedModel] = useState("");
@@ -228,6 +234,15 @@ export const App: React.FC = () => {
   });
   const [toast, setToast] = useState<{ text: string; tone: "info" | "ok" | "err" } | null>(null);
   const [editingProfileId, setEditingProfileId] = useState<string>("");
+  const suppliersLeaveGuardRef = useRef<((proceed: () => void) => boolean) | null>(null);
+  const navigateTab = (next: typeof tab) => {
+    if (next === tab) return;
+    if (tab === "suppliers" && suppliersLeaveGuardRef.current) {
+      const blocked = suppliersLeaveGuardRef.current(() => setTab(next));
+      if (blocked) return;
+    }
+    setTab(next);
+  };
   const [presetTitleInput, setPresetTitleInput] = useState("");
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetsCollapsed, setPresetsCollapsed] = useState<boolean>(() => {
@@ -253,6 +268,37 @@ export const App: React.FC = () => {
   const [cleaningBackup, setCleaningBackup] = useState(false);
   const [proxyStatus, setProxyStatus] = useState<ProxyStatus | null>(null);
   const [proxyUrlDraft, setProxyUrlDraft] = useState("");
+  const [psInstalls, setPsInstalls] = useState<PhotoshopInstallation[]>([]);
+  const [scanningPs, setScanningPs] = useState(false);
+  const [launchingPs, setLaunchingPs] = useState(false);
+  const [psMenuOpen, setPsMenuOpen] = useState(false);
+  const [customPsDraft, setCustomPsDraft] = useState("");
+  const [psWarmingUp, setPsWarmingUp] = useState(false);
+  const [showPluginRepair, setShowPluginRepair] = useState(false);
+  const psMenuRef = useRef<HTMLDivElement | null>(null);
+  const autoLaunchTriedRef = useRef(false);
+  const psWarmupTimerRef = useRef<number | null>(null);
+  const prevPsFoundRef = useRef(false);
+
+  const startPsWarmup = (durationMs: number) => {
+    if (psWarmupTimerRef.current) {
+      window.clearTimeout(psWarmupTimerRef.current);
+    }
+    setPsWarmingUp(true);
+    setShowPluginRepair(false);
+    psWarmupTimerRef.current = window.setTimeout(() => {
+      psWarmupTimerRef.current = null;
+      setPsWarmingUp(false);
+    }, durationMs);
+  };
+
+  const clearPsWarmup = () => {
+    if (psWarmupTimerRef.current) {
+      window.clearTimeout(psWarmupTimerRef.current);
+      psWarmupTimerRef.current = null;
+    }
+    setPsWarmingUp(false);
+  };
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [confirmClearPromptOpen, setConfirmClearPromptOpen] = useState(false);
   const [confirmClearPromptHistoryOpen, setConfirmClearPromptHistoryOpen] = useState(false);
@@ -301,7 +347,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     (async () => {
       try {
-        const [s, p, ph, t, st, pluginSt, dataInfo, ver, proxySt] = await Promise.all([
+        const [s, p, ph, t, st, pluginSt, dataInfo, ver, proxySt, installs] = await Promise.all([
           api.getSettings(),
           api.getPresets(),
           api.getPromptHistory(),
@@ -310,9 +356,11 @@ export const App: React.FC = () => {
           api.getBridgePluginStatus().catch(() => null),
           api.getAppDataInfo().catch(() => null),
           api.getAppVersion().catch(() => "0.1.0"),
-          api.getProxyStatus().catch(() => null)
+          api.getProxyStatus().catch(() => null),
+          api.listPhotoshopInstallations().catch(() => [] as PhotoshopInstallation[])
         ]);
         setSettings(s);
+        setPsInstalls(installs);
         setBackupDirDraft(s.backupDir || "");
         setProxyUrlDraft(s.proxyUrl || "");
         setProxyStatus(proxySt);
@@ -324,6 +372,21 @@ export const App: React.FC = () => {
         setAppDataInfo(dataInfo);
         setAppVersion(ver);
         bridgeConnectedRef.current = st.connected;
+        prevPsFoundRef.current = st.psWindowFound;
+        if (s.autoLaunchPs && !st.psWindowFound && !autoLaunchTriedRef.current) {
+          autoLaunchTriedRef.current = true;
+          api
+            .launchPhotoshop(s.preferredPsPath || undefined, false)
+            .then((res) => {
+              if (res.status === "launched") {
+                startPsWarmup(25000);
+                showToast(`已自动启动 ${res.label}，等待桥接连接…`, "ok");
+              }
+            })
+            .catch((err) => {
+              showToast(`自动启动 PS 失败：${String(err)}`, "err");
+            });
+        }
         setAutoPlace(s.autoPlaceAfterGen);
         setLockShapeOnEdit(s.lockShapeOnEdit ?? false);
         setFitMode(s.defaultFitMode || "selection");
@@ -673,9 +736,18 @@ export const App: React.FC = () => {
     });
     try {
       const res = await api.queryProviderBalance(prof);
-      setBalances((prev) => ({ ...prev, [prof.id]: res }));
       if (res.supported) {
+        setBalances((prev) => ({ ...prev, [prof.id]: res }));
         saveCachedBalance(prof.id, res);
+      } else {
+        // 静默后台刷新若曾确认该渠道支持余额（例如已有缓存余额），不覆写为不支持，避免偶发抖动导致误报
+        setBalances((prev) => {
+          const existing = prev[prof.id];
+          if (silent && existing?.supported) {
+            return prev;
+          }
+          return { ...prev, [prof.id]: res };
+        });
       }
       if (!silent) {
         if (res.supported) {
@@ -691,6 +763,8 @@ export const App: React.FC = () => {
       }
     } catch (e) {
       const msg = String(e);
+      // 失败时清除自动查询去重标记，允许切回该渠道或手动刷新时重新尝试
+      delete queriedBalanceKeyRef.current[prof.id];
       setBalanceErrors((prev) => ({ ...prev, [prof.id]: msg }));
       if (!silent) showToast(msg, "err", undefined, false);
     } finally {
@@ -1997,6 +2071,184 @@ export const App: React.FC = () => {
     showToast("已保存提示词预设", "ok");
   };
 
+  useEffect(() => {
+    if (bridge.connected) {
+      clearPsWarmup();
+      setShowPluginRepair(false);
+    } else if (!prevPsFoundRef.current && bridge.psWindowFound) {
+      // 用户在外部刚打开 Photoshop，给 UXP 插件留 15 秒加载窗口期，避免误弹重装提示
+      startPsWarmup(15000);
+    }
+    prevPsFoundRef.current = bridge.psWindowFound;
+  }, [bridge.connected, bridge.psWindowFound]);
+
+  useEffect(() => {
+    return () => {
+      if (psWarmupTimerRef.current) {
+        window.clearTimeout(psWarmupTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!psMenuOpen) return;
+    const onDown = (ev: MouseEvent) => {
+      if (!psMenuRef.current?.contains(ev.target as Node)) setPsMenuOpen(false);
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setPsMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [psMenuOpen]);
+
+  const refreshPsInstallations = async (notify = false) => {
+    setScanningPs(true);
+    try {
+      const list = await api.listPhotoshopInstallations();
+      setPsInstalls(list);
+      api
+        .getSettings()
+        .then((latest) => {
+          setSettings((prev) =>
+            prev && prev.preferredPsPath !== latest.preferredPsPath
+              ? { ...prev, preferredPsPath: latest.preferredPsPath }
+              : prev
+          );
+        })
+        .catch(() => {});
+      if (notify) {
+        showToast(
+          list.length > 0 ? `已检测到 ${list.length} 个 Photoshop 启动项` : "未自动检测到 Photoshop，可手动指定启动路径",
+          list.length > 0 ? "ok" : "info"
+        );
+      }
+      return list;
+    } catch (e) {
+      if (notify) showToast(`扫描 Photoshop 失败：${String(e)}`, "err");
+      return psInstalls;
+    } finally {
+      setScanningPs(false);
+    }
+  };
+
+  const savePsLauncherPath = async (rawPath: string, addToCustom = false) => {
+    if (!settings) return;
+    const clean = rawPath.trim().replace(/^["']+|["']+$/g, "").trim();
+    const prevCustom = settings.customPsPaths || [];
+    const norm = (s: string) => s.replace(/\//g, "\\").toLowerCase();
+    const nextCustom =
+      addToCustom && clean && !prevCustom.some((x) => norm(x) === norm(clean))
+        ? [clean, ...prevCustom]
+        : prevCustom;
+    await persistSettings(
+      {
+        ...settings,
+        preferredPsPath: clean,
+        customPsPaths: nextCustom
+      },
+      true
+    );
+    await refreshPsInstallations(false);
+  };
+
+  const removeCustomPsPath = async (targetPath: string) => {
+    if (!settings) return;
+    const norm = (s: string) => s.replace(/\//g, "\\").toLowerCase();
+    const nextCustom = (settings.customPsPaths || []).filter(
+      (x) => norm(x) !== norm(targetPath)
+    );
+    const nextPreferred =
+      norm(settings.preferredPsPath || "") === norm(targetPath)
+        ? ""
+        : settings.preferredPsPath || "";
+    await persistSettings(
+      {
+        ...settings,
+        preferredPsPath: nextPreferred,
+        customPsPaths: nextCustom
+      },
+      true
+    );
+    await refreshPsInstallations(false);
+    showToast("已移除自定义启动路径", "info");
+  };
+
+  const handleLaunchPs = async (
+    explicitPath?: string,
+    rememberAsDefault = false,
+    forceNew = false
+  ) => {
+    if (launchingPs) return;
+    setLaunchingPs(true);
+    setPsMenuOpen(false);
+    try {
+      const res = await api.launchPhotoshop(explicitPath, forceNew);
+      if (rememberAsDefault && res.path) {
+        await savePsLauncherPath(res.path, false);
+      }
+      if (res.status === "focused") {
+        showToast(`${res.label} 已在运行，已唤起到前台`, "info");
+      } else {
+        startPsWarmup(25000);
+        showToast(`正在启动 ${res.label}，桥接就绪后会自动连接`, "ok");
+      }
+    } catch (e) {
+      showToast(`启动 Photoshop 失败：${String(e)}`, "err");
+    } finally {
+      setLaunchingPs(false);
+    }
+  };
+
+  const handlePickCustomPsFile = async (launchAfter = false) => {
+    setPsMenuOpen(false);
+    try {
+      const selected = await open({
+        multiple: false,
+        directory: false,
+        title: "选择 Photoshop 启动程序、快捷方式或脚本",
+        filters: [
+          {
+            name: "Photoshop 启动程序 / 脚本",
+            extensions: ["exe", "lnk", "bat", "cmd"]
+          }
+        ]
+      });
+      if (!selected || typeof selected !== "string") return;
+      await savePsLauncherPath(selected, true);
+      setCustomPsDraft("");
+      if (launchAfter) {
+        await handleLaunchPs(selected, false, false);
+      } else {
+        showToast("已设为默认 Photoshop 启动路径", "ok");
+      }
+    } catch (e) {
+      showToast(`选择启动文件失败：${String(e)}`, "err");
+    }
+  };
+
+  const handleQuickLaunchPs = async () => {
+    if (launchingPs) return;
+    const preferred = (settings?.preferredPsPath || "").trim();
+    if (preferred) {
+      await handleLaunchPs(preferred, false, false);
+      return;
+    }
+    const list = psInstalls.length > 0 ? psInstalls : await refreshPsInstallations(false);
+    if (list.length === 1) {
+      await handleLaunchPs(list[0].path, true, false);
+    } else if (list.length > 1) {
+      setPsMenuOpen((v) => !v);
+    } else {
+      showToast("未自动检测到 Photoshop，请手动选择启动程序或脚本", "info");
+      await handlePickCustomPsFile(true);
+    }
+  };
+
   const handleDeletePreset = async (id: string) => {
     const next = presets.filter((p) => p.id !== id);
     setPresets(next);
@@ -2016,22 +2268,133 @@ export const App: React.FC = () => {
     <div className="shell">
       {/* Top Status & Smart Dock Bar */}
       <header className="topbar">
-        <div
-          className="ps-pill"
-          title={
-            bridge.connected && bridge.doc.hasDocument
-              ? `${bridge.doc.title || "未命名文档"} · ${bridge.doc.width}×${bridge.doc.height}${bridge.doc.hasSelection ? " · 有选区" : ""}`
-              : "Photoshop 桥接状态"
-          }
-        >
-          <span className={`dot ${bridge.connected ? "ok" : ""}`} />
-          <span className="ps-pill-text">
-            {bridge.connected
-              ? bridge.doc.hasDocument
-                ? `PS ${bridge.doc.width}×${bridge.doc.height}${bridge.doc.hasSelection ? " · 选区" : ""}`
-                : "PS 已连接（无文档）"
-              : "等待 PS 桥接"}
-          </span>
+        <div className="ps-pill-wrap" ref={psMenuRef}>
+          {isWideWorkbench && (
+            <div className="topbar-brand" title="CanvasBridge · PS AI 修图工具">
+              <span className="topbar-brand-dot" aria-hidden="true" />
+              <span className="topbar-brand-name">CanvasBridge</span>
+              <span className="topbar-brand-sub">PS AI 修图工具</span>
+            </div>
+          )}
+          {bridge.psWindowFound || bridge.connected ? (
+            <button
+              type="button"
+              className="ps-pill is-clickable"
+              title={
+                bridge.connected && bridge.doc.hasDocument
+                  ? `${bridge.doc.title || "未命名文档"} · ${bridge.doc.width}×${bridge.doc.height}${bridge.doc.hasSelection ? " · 有选区" : ""}（点击切到 Photoshop）`
+                  : "Photoshop 正在运行（点击切到 Photoshop 前台）"
+              }
+              onClick={() => {
+                void api.focusPhotoshop();
+              }}
+            >
+              <span className={`dot ${bridge.connected ? "ok" : ""}`} />
+              <span className="ps-pill-text">
+                {bridge.connected
+                  ? bridge.doc.hasDocument
+                    ? `PS ${bridge.doc.width}×${bridge.doc.height}${bridge.doc.hasSelection ? " · 选区" : ""}`
+                    : "PS 已连接"
+                  : "等待桥接"}
+              </span>
+            </button>
+          ) : (
+            <div className="ps-launch-pill">
+              <button
+                type="button"
+                className="ps-launch-main"
+                disabled={launchingPs}
+                title={
+                  settings?.preferredPsPath
+                    ? `一键启动默认版本：${settings.preferredPsPath}`
+                    : psInstalls.length > 1
+                      ? `检测到 ${psInstalls.length} 个 Photoshop 版本，点击选择启动`
+                      : "一键启动 Photoshop"
+                }
+                onClick={() => {
+                  void handleQuickLaunchPs();
+                }}
+              >
+                <span className="ps-launch-icon" aria-hidden="true">
+                  ▶
+                </span>
+                <span>{launchingPs ? "启动中…" : "启动 PS"}</span>
+              </button>
+              <button
+                type="button"
+                className="ps-launch-caret"
+                disabled={launchingPs}
+                title="选择其他 Photoshop 版本或自定义启动程序"
+                aria-label="选择 Photoshop 版本"
+                aria-expanded={psMenuOpen}
+                onClick={() => setPsMenuOpen((v) => !v)}
+              >
+                ▾
+              </button>
+            </div>
+          )}
+
+          {psMenuOpen && (
+            <div className="ps-launch-menu" role="menu">
+              <div className="ps-launch-menu-head">
+                <span>选择默认启动版本</span>
+                <button
+                  type="button"
+                  className="ps-launch-refresh"
+                  disabled={scanningPs}
+                  onClick={() => {
+                    void refreshPsInstallations(true);
+                  }}
+                >
+                  {scanningPs ? "扫描中…" : "↻ 重扫"}
+                </button>
+              </div>
+              {psInstalls.length === 0 ? (
+                <div className="ps-launch-empty">未自动检测到本机 Photoshop</div>
+              ) : (
+                <div className="ps-launch-list">
+                  {psInstalls.map((item) => {
+                    const isDefault =
+                      (settings?.preferredPsPath || "").replace(/\//g, "\\").toLowerCase() ===
+                      item.path.replace(/\//g, "\\").toLowerCase();
+                    return (
+                      <button
+                        key={item.path}
+                        type="button"
+                        className={`ps-launch-item ${isDefault ? "is-default" : ""}`}
+                        title={`点击选中为默认启动版本：${item.path}`}
+                        onClick={() => {
+                          setPsMenuOpen(false);
+                          void savePsLauncherPath(item.path, false).then(() => {
+                            showToast(`已选中 ${item.label}，点「▶ 启动 PS」启动`, "info");
+                          });
+                        }}
+                      >
+                        <div className="ps-launch-item-top">
+                          <strong>{item.label}</strong>
+                          <span className="ps-launch-tags">
+                            {isDefault && <span className="ps-ltag is-def">✓ 当前</span>}
+                            {item.source === "custom" && <span className="ps-ltag">自定义</span>}
+                            {item.isPortable && <span className="ps-ltag">便携</span>}
+                          </span>
+                        </div>
+                        <span className="ps-launch-item-path">{item.path}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              <button
+                type="button"
+                className="ps-launch-pick"
+                onClick={() => {
+                  void handlePickCustomPsFile(false);
+                }}
+              >
+                ＋ 自定义启动程序 / 脚本（.exe / .lnk / .bat）…
+              </button>
+            </div>
+          )}
         </div>
         <div className="row gap-4">
           {availableUpdate && (
@@ -2101,42 +2464,61 @@ export const App: React.FC = () => {
         <button
           type="button"
           className={`tab ${tab === "workspace" ? "active" : ""}`}
-          onClick={() => setTab("workspace")}
+          onClick={() => navigateTab("workspace")}
         >
           工作台
         </button>
         <button
           type="button"
           className={`tab ${tab === "history" ? "active" : ""}`}
-          onClick={() => setTab("history")}
+          onClick={() => navigateTab("history")}
         >
           历史{tasks.length > 0 ? ` (${tasks.length})` : ""}
         </button>
         <button
           type="button"
           className={`tab ${tab === "suppliers" ? "active" : ""}`}
-          onClick={() => setTab("suppliers")}
+          onClick={() => navigateTab("suppliers")}
         >
           供应商
         </button>
         <button
           type="button"
           className={`tab ${tab === "settings" ? "active" : ""}`}
-          onClick={() => setTab("settings")}
+          onClick={() => navigateTab("settings")}
         >
           设置
         </button>
         <button
           type="button"
           className={`tab ${tab === "logs" ? "active" : ""}`}
-          onClick={() => setTab("logs")}
+          onClick={() => navigateTab("logs")}
         >
           <LogTabLabel />
+        </button>
+        <button
+          type="button"
+          className={`tab ${tab === "support" ? "active" : ""}`}
+          onClick={() => navigateTab("support")}
+        >
+          支持
         </button>
       </nav>
 
       {/* Main Scrollable Area */}
-      <main className={`main ${tab === "workspace" && isWideWorkbench ? "main-workbench" : ""}`}>
+      <main
+        className={[
+          "main",
+          tab === "workspace" && isWideWorkbench ? "main-workbench" : "",
+          tab === "history" && isWideWorkbench ? "main-history-wb" : "",
+          tab === "suppliers" ? "main-suppliers" : "",
+          tab === "settings" && isWideWorkbench ? "main-settings-wb" : "",
+          tab === "logs" ? "main-logs-wb" : "",
+          tab === "support" ? "main-support-wb" : ""
+        ]
+          .filter(Boolean)
+          .join(" ")}
+      >
         {tab === "workspace" && (
           <div className={isWideWorkbench ? "wb-split" : "workspace-layout"}>
             <div className={isWideWorkbench ? "wb-input-pane" : "workspace-controls stack gap-8"}>
@@ -2154,20 +2536,71 @@ export const App: React.FC = () => {
               </section>
             )}
             {!bridge.connected &&
+              pluginStatus?.installed &&
+              !pluginStatus?.needsUpdate &&
+              psWarmingUp && (
+                <section className="ps-warming-banner">
+                  <div className="ps-warming-left">
+                    <span className="ps-warming-spinner" aria-hidden="true" />
+                    <div className="ps-launch-banner-text">
+                      <strong>Photoshop 正在启动，等待桥接插件自动连接…</strong>
+                      <span>插件已安装（v{pluginStatus.installedVersion}），加载完成后会自动连上</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="sup-link-btn"
+                    onClick={() => clearPsWarmup()}
+                  >
+                    手动排查
+                  </button>
+                </section>
+              )}
+            {!bridge.connected &&
+              !bridge.psWindowFound &&
+              !psWarmingUp &&
+              pluginStatus?.installed &&
+              !pluginStatus?.needsUpdate && (
+                <section className="ps-launch-banner">
+                  <div className="ps-launch-banner-text">
+                    <strong>Photoshop 尚未启动</strong>
+                    <span>
+                      {settings?.preferredPsPath
+                        ? psInstalls.find(
+                            (x) =>
+                              x.path.replace(/\//g, "\\").toLowerCase() ===
+                              (settings.preferredPsPath || "").replace(/\//g, "\\").toLowerCase()
+                          )?.label || settings.preferredPsPath
+                        : psInstalls.length > 1
+                          ? `已检测到 ${psInstalls.length} 个版本，点右侧按钮快速启动`
+                          : psInstalls[0]?.label || "点击一键选择并启动 Photoshop"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    disabled={launchingPs}
+                    onClick={() => {
+                      void handleQuickLaunchPs();
+                    }}
+                  >
+                    {launchingPs ? "启动中…" : "▶ 启动 PS"}
+                  </button>
+                </section>
+              )}
+            {!bridge.connected &&
               pluginStatus &&
-              (!pluginStatus.installed || pluginStatus.needsUpdate || bridge.psWindowFound) && (
+              (!pluginStatus.installed || pluginStatus.needsUpdate) && (
                 <section className="bridge-onboard">
                   <div className="bridge-onboard-title">
                     {!pluginStatus.installed
                       ? "首次使用：先安装 Photoshop 桥接插件"
-                      : pluginStatus.needsUpdate
-                        ? "桥接插件版本需要更新"
-                        : "桥接插件尚未连接"}
+                      : "桥接插件版本需要更新"}
                   </div>
                   <div className="bridge-onboard-desc">
                     {!pluginStatus.installed
                       ? `将内置插件 v${pluginStatus.version} 安装到当前用户目录，不需要管理员权限。`
-                      : "请重启 Photoshop，并在菜单「增效工具 → Canvas Bridge 桥接器」打开面板；软件会自动连接。"}
+                      : `当前已安装 v${pluginStatus.installedVersion}，建议更新至 v${pluginStatus.version} 后重启 Photoshop。`}
                   </div>
                   <div className="bridge-onboard-desc">
                     支持边界：Photoshop 2025 (26.0) 及以上且保留 UXP 运行时的版本；自动找不到时可手动选择 PS 根目录或 Adobe\UXP 目录。
@@ -2184,7 +2617,7 @@ export const App: React.FC = () => {
                           ? "安装中…"
                           : !pluginStatus.installed
                             ? "一键安装桥接插件"
-                            : "重新安装 / 更新插件"}
+                            : "立即更新插件"}
                       </button>
                       <button
                         type="button"
@@ -2196,10 +2629,74 @@ export const App: React.FC = () => {
                         手动选择目录
                       </button>
                     </div>
-                    {pluginStatus.installed && !pluginStatus.needsUpdate && (
-                      <span className="muted-xs">已安装 v{pluginStatus.installedVersion}</span>
-                    )}
                   </div>
+                </section>
+              )}
+            {!bridge.connected &&
+              !psWarmingUp &&
+              bridge.psWindowFound &&
+              pluginStatus?.installed &&
+              !pluginStatus?.needsUpdate && (
+                <section className="ps-wait-card">
+                  <div className="row between gap-6">
+                    <strong className="ps-wait-title">
+                      桥接插件已安装（v{pluginStatus.installedVersion}），等待连接
+                    </strong>
+                    <button
+                      type="button"
+                      className="sup-link-btn"
+                      onClick={() => setShowPluginRepair((v) => !v)}
+                    >
+                      {showPluginRepair ? "收起修复 ▴" : "异常排查 ▾"}
+                    </button>
+                  </div>
+                  <div className="ps-wait-desc">
+                    如果 Photoshop 已启动完毕仍未自动连上，请在 PS 菜单打开「<strong>增效工具 → Canvas Bridge 桥接器</strong>」面板即可连接。
+                  </div>
+                  <div className="row gap-4 wrap">
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-tint"
+                      disabled={resettingBridge}
+                      onClick={handleResetBridge}
+                    >
+                      {resettingBridge ? "重连中…" : "↻ 重试连接"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => {
+                        void api.focusPhotoshop();
+                      }}
+                    >
+                      切到 PS
+                    </button>
+                  </div>
+                  {showPluginRepair && (
+                    <div className="ps-repair-box">
+                      <span className="muted-xs">
+                        仅在更换/重装了 PS 目录或插件面板丢失时才需要重新写入：
+                      </span>
+                      <div className="row gap-4 wrap">
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          disabled={installingPlugin}
+                          onClick={handleInstallPlugin}
+                        >
+                          {installingPlugin ? "写入中…" : "重新写入插件"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          disabled={installingPlugin}
+                          onClick={handlePickUxpDir}
+                        >
+                          手动选择目录
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </section>
               )}
             {/* 1. 生图与润饰（顶部单行极简双胶囊余额 + 生图 / 润饰选择器） */}
@@ -2237,10 +2734,17 @@ export const App: React.FC = () => {
                       const tooltipLines = [`${roleName} · ${prof.name}`];
                       if (busy) tooltipLines.push("正在查询余额…");
                       else if (!canQuery || (bal && !bal.supported))
-                        tooltipLines.push("该平台暂不支持 API 自动查余额");
+                        tooltipLines.push(
+                          !canQuery
+                            ? "该平台暂不支持 API 自动查余额"
+                            : "上次探测未返回余额接口，可点右侧 ↻ 重试"
+                        );
                       else if (!hasKeyOrLocal) tooltipLines.push("填写 API Key 后可查询余额");
-                      else if (err) tooltipLines.push(`查询失败：${err}`);
-                      else if (bal) {
+                      else if (err) {
+                        if (bal?.supported) tooltipLines.push(`上次余额：${bal.summary}`);
+                        tooltipLines.push(`本次刷新失败：${err}`);
+                        tooltipLines.push("点击右侧 ↻ 重试");
+                      } else if (bal) {
                         tooltipLines.push(`余额：${bal.summary}`);
                         if (bal.detail) tooltipLines.push(bal.detail);
                       } else tooltipLines.push("点击右侧 ↻ 查询余额");
@@ -2255,12 +2759,16 @@ export const App: React.FC = () => {
                           <span className="balance-pill-text">
                             {busy ? (
                               <span className="balance-muted">查询中…</span>
-                            ) : !canQuery || (bal && !bal.supported) ? (
+                            ) : !canQuery ? (
                               <span className="balance-muted">—</span>
                             ) : !hasKeyOrLocal ? (
                               <span className="balance-muted">未填 Key</span>
+                            ) : err && bal?.supported ? (
+                              <span className="balance-value">{bal.summary}</span>
                             ) : err ? (
                               <span className="balance-err">查询失败</span>
+                            ) : bal && !bal.supported ? (
+                              <span className="balance-muted">—</span>
                             ) : bal ? (
                               <span className="balance-value">{bal.summary}</span>
                             ) : (
@@ -2278,7 +2786,7 @@ export const App: React.FC = () => {
                                 {isSupportedResult ? "↗" : "官网↗"}
                               </button>
                             )}
-                            {isSupportedResult && (
+                            {canQuery && (
                               <button
                                 type="button"
                                 className="balance-mini-btn"
@@ -3382,200 +3890,427 @@ export const App: React.FC = () => {
         )}
 
         {tab === "history" && (
-          <div className="stack gap-8 history-tab-wrap">
-            <div className="row between wrap gap-6">
-              <span className="label">
-                生成记录（保留最近 80 条未收藏 · 收藏永久保留）
-              </span>
-              <div className="row gap-4">
-                <button
-                  type="button"
-                  className="btn btn-xs btn-tint"
-                  title="打开原图与生图备份根目录（按 日期 / 原图名 存放）"
-                  onClick={handleOpenBackupFolder}
-                >
-                  打开文件夹
-                </button>
-                <button
-                  type="button"
-                  className={`btn btn-xs ${confirmClearHistory ? "btn-danger" : "btn-ghost"}`}
-                  title="清空未收藏的已完成历史（已收藏与运行中记录会自动保留）"
-                  onClick={async () => {
-                    if (!confirmClearHistory) {
-                      setConfirmClearHistory(true);
-                      if (clearConfirmTimer.current) {
-                        window.clearTimeout(clearConfirmTimer.current);
-                      }
-                      clearConfirmTimer.current = window.setTimeout(
-                        () => setConfirmClearHistory(false),
-                        3000
-                      );
-                      return;
-                    }
-                    setConfirmClearHistory(false);
-                    await api.clearHistory();
-                    setTasks((prev) =>
-                      prev.filter(
-                        (t) => t.favorite || t.status === "running" || t.status === "pending"
-                      )
-                    );
-                    showToast("已清空未收藏历史（收藏记录与备份图已保留）", "info");
-                  }}
-                >
-                  {confirmClearHistory ? "确认清空？" : "清空历史"}
-                </button>
-              </div>
-            </div>
-
-            {/* 历史分组筛选与搜索条 */}
-            <div className="history-toolbar card">
-              <div className="history-group-bar">
-                <button
-                  type="button"
-                  className={`group-pill ${historyGroupFilter === "__all__" ? "active" : ""}`}
-                  onClick={() => setHistoryGroupFilter("__all__")}
-                >
-                  <span>全部</span>
-                  <span className="group-pill-count">{tasks.length}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`group-pill is-fav-pill ${historyGroupFilter === "__favorites__" ? "active" : ""}`}
-                  onClick={() => setHistoryGroupFilter("__favorites__")}
-                >
-                  <span>★ 全部收藏</span>
-                  <span className="group-pill-count">{favoriteStats.total}</span>
-                </button>
-                <span className="group-divider" />
-                {favoriteGroups.map((g) => {
-                  const active = historyGroupFilter === g;
-                  const cnt = favoriteStats.byGroup[g] || 0;
-                  return (
-                    <button
-                      key={g}
-                      type="button"
-                      className={`group-pill ${active ? "active" : ""}`}
-                      onClick={() => {
-                        setHistoryGroupFilter(g);
-                        setLastFavGroup(g);
-                      }}
-                    >
-                      <span>{g}</span>
-                      <span className="group-pill-count">{cnt}</span>
-                    </button>
-                  );
-                })}
-                {creatingGroup ? (
-                  <div className="group-inline-editor">
-                    <input
-                      className="input group-inline-input"
-                      placeholder="输入分组名（如 人像 / 美甲）"
-                      value={newGroupDraft}
-                      maxLength={24}
-                      autoFocus
-                      onChange={(e) => setNewGroupDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") handleCreateFavoriteGroup();
-                        if (e.key === "Escape") {
-                          setCreatingGroup(false);
-                          setNewGroupDraft("");
-                        }
-                      }}
-                    />
+          <div className={isWideWorkbench ? "hist-wb" : "stack gap-8 history-tab-wrap"}>
+            {isWideWorkbench ? (
+              <aside className="hist-sidebar">
+                <div className="hist-sidebar-head">
+                  <span className="wb-stage-eyebrow">历史与收藏</span>
+                  <span className="muted-xs">{tasks.length} 条记录</span>
+                </div>
+                <div className="hist-sidebar-scroll">
+                  <div className="hist-nav-list">
                     <button
                       type="button"
-                      className="btn btn-xs btn-primary"
-                      onClick={handleCreateFavoriteGroup}
+                      className={`hist-nav-item ${historyGroupFilter === "__all__" ? "active" : ""}`}
+                      onClick={() => setHistoryGroupFilter("__all__")}
                     >
-                      确定
+                      <span className="hist-nav-label">全部生成记录</span>
+                      <span className="group-pill-count">{tasks.length}</span>
                     </button>
                     <button
                       type="button"
-                      className="btn btn-xs btn-ghost"
-                      onClick={() => {
-                        setCreatingGroup(false);
-                        setNewGroupDraft("");
-                      }}
+                      className={`hist-nav-item is-fav ${historyGroupFilter === "__favorites__" ? "active" : ""}`}
+                      onClick={() => setHistoryGroupFilter("__favorites__")}
                     >
-                      取消
+                      <span className="hist-nav-label">★ 全部收藏</span>
+                      <span className="group-pill-count">{favoriteStats.total}</span>
                     </button>
                   </div>
-                ) : (
-                  <button
-                    type="button"
-                    className="group-pill group-pill-add"
-                    onClick={() => setCreatingGroup(true)}
-                  >
-                    ＋ 新建分组
-                  </button>
-                )}
-              </div>
 
-              <div className="history-subbar">
-                <input
-                  className="input history-search-input"
-                  placeholder="搜索提示词、模型名或来源文件名..."
-                  value={historySearch}
-                  onChange={(e) => setHistorySearch(e.target.value)}
-                />
-                {historyGroupFilter !== "__all__" &&
-                  historyGroupFilter !== "__favorites__" &&
-                  historyGroupFilter !== DEFAULT_FAV_GROUP && (
-                    <div className="row gap-4">
-                      {renamingGroup === historyGroupFilter ? (
-                        <div className="group-inline-editor">
-                          <input
-                            className="input group-inline-input"
-                            value={renameGroupDraft}
-                            maxLength={24}
-                            autoFocus
-                            onChange={(e) => setRenameGroupDraft(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") handleRenameFavoriteGroup(historyGroupFilter);
-                              if (e.key === "Escape") setRenamingGroup(null);
-                            }}
-                          />
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-primary"
-                            onClick={() => handleRenameFavoriteGroup(historyGroupFilter)}
-                          >
-                            保存
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-ghost"
-                            onClick={() => setRenamingGroup(null)}
-                          >
-                            取消
-                          </button>
-                        </div>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            className="btn btn-xs"
-                            onClick={() => {
-                              setRenamingGroup(historyGroupFilter);
-                              setRenameGroupDraft(historyGroupFilter);
-                            }}
-                          >
-                            重命名分组
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-ghost"
-                            title="删除该分组，组内收藏会保留并移回「默认收藏」"
-                            onClick={() => handleDeleteFavoriteGroup(historyGroupFilter)}
-                          >
-                            删除分组
-                          </button>
-                        </>
-                      )}
+                  <div className="hist-nav-section-head">
+                    <span>收藏分组</span>
+                    {!creatingGroup && (
+                      <button
+                        type="button"
+                        className="sup-link-btn"
+                        onClick={() => setCreatingGroup(true)}
+                      >
+                        ＋ 新建
+                      </button>
+                    )}
+                  </div>
+
+                  {creatingGroup && (
+                    <div className="hist-sidebar-inline-form">
+                      <input
+                        className="input input-sm"
+                        placeholder="输入分组名（如 人像 / 美甲）"
+                        value={newGroupDraft}
+                        maxLength={24}
+                        autoFocus
+                        onChange={(e) => setNewGroupDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") handleCreateFavoriteGroup();
+                          if (e.key === "Escape") {
+                            setCreatingGroup(false);
+                            setNewGroupDraft("");
+                          }
+                        }}
+                      />
+                      <div className="row gap-4">
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-primary flex-1"
+                          onClick={handleCreateFavoriteGroup}
+                        >
+                          确定
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost"
+                          onClick={() => {
+                            setCreatingGroup(false);
+                            setNewGroupDraft("");
+                          }}
+                        >
+                          取消
+                        </button>
+                      </div>
                     </div>
                   )}
-              </div>
-            </div>
+
+                  <div className="hist-nav-list">
+                    {favoriteGroups.map((g) => {
+                      const active = historyGroupFilter === g;
+                      const cnt = favoriteStats.byGroup[g] || 0;
+                      return (
+                        <button
+                          key={g}
+                          type="button"
+                          className={`hist-nav-item ${active ? "active" : ""}`}
+                          onClick={() => {
+                            setHistoryGroupFilter(g);
+                            setLastFavGroup(g);
+                          }}
+                        >
+                          <span className="hist-nav-label">{g}</span>
+                          <span className="group-pill-count">{cnt}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="hist-sidebar-foot">
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-tint"
+                    title="打开原图与生图备份根目录（按 日期 / 原图名 存放）"
+                    onClick={handleOpenBackupFolder}
+                  >
+                    打开备份目录
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-xs ${confirmClearHistory ? "btn-danger" : "btn-ghost"}`}
+                    title="清空未收藏的已完成历史（已收藏与运行中记录会自动保留）"
+                    onClick={async () => {
+                      if (!confirmClearHistory) {
+                        setConfirmClearHistory(true);
+                        if (clearConfirmTimer.current) {
+                          window.clearTimeout(clearConfirmTimer.current);
+                        }
+                        clearConfirmTimer.current = window.setTimeout(
+                          () => setConfirmClearHistory(false),
+                          3000
+                        );
+                        return;
+                      }
+                      setConfirmClearHistory(false);
+                      await api.clearHistory();
+                      setTasks((prev) =>
+                        prev.filter(
+                          (t) => t.favorite || t.status === "running" || t.status === "pending"
+                        )
+                      );
+                      showToast("已清空未收藏历史（收藏记录与备份图已保留）", "info");
+                    }}
+                  >
+                    {confirmClearHistory ? "确认清空？" : "清空未收藏"}
+                  </button>
+                </div>
+              </aside>
+            ) : (
+              <>
+                <div className="row between wrap gap-6">
+                  <span className="label">
+                    生成记录（保留最近 80 条未收藏 · 收藏永久保留）
+                  </span>
+                  <div className="row gap-4">
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-tint"
+                      title="打开原图与生图备份根目录（按 日期 / 原图名 存放）"
+                      onClick={handleOpenBackupFolder}
+                    >
+                      打开文件夹
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-xs ${confirmClearHistory ? "btn-danger" : "btn-ghost"}`}
+                      title="清空未收藏的已完成历史（已收藏与运行中记录会自动保留）"
+                      onClick={async () => {
+                        if (!confirmClearHistory) {
+                          setConfirmClearHistory(true);
+                          if (clearConfirmTimer.current) {
+                            window.clearTimeout(clearConfirmTimer.current);
+                          }
+                          clearConfirmTimer.current = window.setTimeout(
+                            () => setConfirmClearHistory(false),
+                            3000
+                          );
+                          return;
+                        }
+                        setConfirmClearHistory(false);
+                        await api.clearHistory();
+                        setTasks((prev) =>
+                          prev.filter(
+                            (t) => t.favorite || t.status === "running" || t.status === "pending"
+                          )
+                        );
+                        showToast("已清空未收藏历史（收藏记录与备份图已保留）", "info");
+                      }}
+                    >
+                      {confirmClearHistory ? "确认清空？" : "清空历史"}
+                    </button>
+                  </div>
+                </div>
+
+                {/* 历史分组筛选与搜索条（窄窗模式） */}
+                <div className="history-toolbar card">
+                  <div className="history-group-bar">
+                    <button
+                      type="button"
+                      className={`group-pill ${historyGroupFilter === "__all__" ? "active" : ""}`}
+                      onClick={() => setHistoryGroupFilter("__all__")}
+                    >
+                      <span>全部</span>
+                      <span className="group-pill-count">{tasks.length}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`group-pill is-fav-pill ${historyGroupFilter === "__favorites__" ? "active" : ""}`}
+                      onClick={() => setHistoryGroupFilter("__favorites__")}
+                    >
+                      <span>★ 全部收藏</span>
+                      <span className="group-pill-count">{favoriteStats.total}</span>
+                    </button>
+                    <span className="group-divider" />
+                    {favoriteGroups.map((g) => {
+                      const active = historyGroupFilter === g;
+                      const cnt = favoriteStats.byGroup[g] || 0;
+                      return (
+                        <button
+                          key={g}
+                          type="button"
+                          className={`group-pill ${active ? "active" : ""}`}
+                          onClick={() => {
+                            setHistoryGroupFilter(g);
+                            setLastFavGroup(g);
+                          }}
+                        >
+                          <span>{g}</span>
+                          <span className="group-pill-count">{cnt}</span>
+                        </button>
+                      );
+                    })}
+                    {creatingGroup ? (
+                      <div className="group-inline-editor">
+                        <input
+                          className="input group-inline-input"
+                          placeholder="输入分组名（如 人像 / 美甲）"
+                          value={newGroupDraft}
+                          maxLength={24}
+                          autoFocus
+                          onChange={(e) => setNewGroupDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") handleCreateFavoriteGroup();
+                            if (e.key === "Escape") {
+                              setCreatingGroup(false);
+                              setNewGroupDraft("");
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-primary"
+                          onClick={handleCreateFavoriteGroup}
+                        >
+                          确定
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost"
+                          onClick={() => {
+                            setCreatingGroup(false);
+                            setNewGroupDraft("");
+                          }}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="group-pill group-pill-add"
+                        onClick={() => setCreatingGroup(true)}
+                      >
+                        ＋ 新建分组
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="history-subbar">
+                    <input
+                      className="input history-search-input"
+                      placeholder="搜索提示词、模型名或来源文件名..."
+                      value={historySearch}
+                      onChange={(e) => setHistorySearch(e.target.value)}
+                    />
+                    {historyGroupFilter !== "__all__" &&
+                      historyGroupFilter !== "__favorites__" &&
+                      historyGroupFilter !== DEFAULT_FAV_GROUP && (
+                        <div className="row gap-4">
+                          {renamingGroup === historyGroupFilter ? (
+                            <div className="group-inline-editor">
+                              <input
+                                className="input group-inline-input"
+                                value={renameGroupDraft}
+                                maxLength={24}
+                                autoFocus
+                                onChange={(e) => setRenameGroupDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") handleRenameFavoriteGroup(historyGroupFilter);
+                                  if (e.key === "Escape") setRenamingGroup(null);
+                                }}
+                              />
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-primary"
+                                onClick={() => handleRenameFavoriteGroup(historyGroupFilter)}
+                              >
+                                保存
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-ghost"
+                                onClick={() => setRenamingGroup(null)}
+                              >
+                                取消
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-xs"
+                                onClick={() => {
+                                  setRenamingGroup(historyGroupFilter);
+                                  setRenameGroupDraft(historyGroupFilter);
+                                }}
+                              >
+                                重命名分组
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-ghost"
+                                title="删除该分组，组内收藏会保留并移回「默认收藏」"
+                                onClick={() => handleDeleteFavoriteGroup(historyGroupFilter)}
+                              >
+                                删除分组
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                  </div>
+                </div>
+              </>
+            )}
+
+            <div className={isWideWorkbench ? "hist-stage" : "stack gap-8"}>
+              {isWideWorkbench && (
+                <div className="hist-stage-head">
+                  <div className="hist-stage-title-group">
+                    <strong className="hist-stage-title">
+                      {historyGroupFilter === "__all__"
+                        ? "全部生成记录"
+                        : historyGroupFilter === "__favorites__"
+                          ? "★ 全部收藏"
+                          : historyGroupFilter}
+                    </strong>
+                    <span className="group-pill-count">{filteredHistoryTasks.length}</span>
+                    <span className="muted-xs">保留最近 80 条未收藏 · 收藏永久保留</span>
+                  </div>
+                  <div className="hist-stage-tools">
+                    <input
+                      type="search"
+                      className="input hist-stage-search"
+                      placeholder="搜索提示词、模型名或来源文件名..."
+                      value={historySearch}
+                      onChange={(e) => setHistorySearch(e.target.value)}
+                    />
+                    {historyGroupFilter !== "__all__" &&
+                      historyGroupFilter !== "__favorites__" &&
+                      historyGroupFilter !== DEFAULT_FAV_GROUP && (
+                        <div className="row gap-4">
+                          {renamingGroup === historyGroupFilter ? (
+                            <div className="group-inline-editor">
+                              <input
+                                className="input group-inline-input"
+                                value={renameGroupDraft}
+                                maxLength={24}
+                                autoFocus
+                                onChange={(e) => setRenameGroupDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") handleRenameFavoriteGroup(historyGroupFilter);
+                                  if (e.key === "Escape") setRenamingGroup(null);
+                                }}
+                              />
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-primary"
+                                onClick={() => handleRenameFavoriteGroup(historyGroupFilter)}
+                              >
+                                保存
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-ghost"
+                                onClick={() => setRenamingGroup(null)}
+                              >
+                                取消
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-xs"
+                                onClick={() => {
+                                  setRenamingGroup(historyGroupFilter);
+                                  setRenameGroupDraft(historyGroupFilter);
+                                }}
+                              >
+                                重命名
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-ghost"
+                                title="删除该分组，组内收藏会保留并移回「默认收藏」"
+                                onClick={() => handleDeleteFavoriteGroup(historyGroupFilter)}
+                              >
+                                删除分组
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                  </div>
+                </div>
+              )}
+
+              <div className={isWideWorkbench ? "hist-stage-body" : ""}>
 
             {filteredHistoryTasks.length === 0 ? (
               <div className="empty-box">
@@ -3877,13 +4612,20 @@ export const App: React.FC = () => {
               ))}
               </div>
             )}
+              </div>
+            </div>
           </div>
         )}
 
         {tab === "logs" && (
-          <div className="panel-constrain">
-            <LogPanel onClear={() => logsStore.clear()} onOpenLogsDir={handleOpenLogsDir} />
-          </div>
+          <LogPanel onClear={() => logsStore.clear()} onOpenLogsDir={handleOpenLogsDir} />
+        )}
+
+        {tab === "support" && (
+          <SupportTab
+            onOpenWebsite={(url) => handleOpenWebsite(url)}
+            onGoLogs={() => navigateTab("logs")}
+          />
         )}
 
         {tab === "suppliers" && settings && (
@@ -3908,110 +4650,327 @@ export const App: React.FC = () => {
             onExport={handleExportApiConfig}
             onImport={handleImportApiConfig}
             onToast={(text, tone) => showToast(text, tone)}
+            registerLeaveGuard={(fn) => {
+              suppliersLeaveGuardRef.current = fn;
+            }}
           />
         )}
 
         {tab === "settings" && settings && (
-          <div className="settings-layout">
-            {/* 左列：窗口与捕获 + 存储与备份 */}
-            <div className="settings-col">
-              {/* 1. 窗口与捕获 */}
-              <section className="card settings-card">
-                <div className="settings-card-head">
-                  <div>
-                    <h3 className="settings-card-title">窗口与捕获</h3>
-                    <p className="settings-card-sub">Photoshop 伴随停靠、焦点联动与画布抓取规格</p>
+          <div className={isWideWorkbench ? "settings-wb" : ""}>
+            {isWideWorkbench && (
+              <aside className="settings-rail">
+                <div className="settings-rail-head">
+                  <span className="wb-stage-eyebrow">系统设置</span>
+                  <span className="muted-xs">v{appVersion}</span>
+                </div>
+                <nav className="settings-rail-nav" aria-label="设置分类">
+                  {(
+                    [
+                      ["all", "全部设置", "总览全部配置项"],
+                      ["dock", "窗口与联动", "置顶、锁位置、焦点交还"],
+                      ["ps", "PS 启动与捕获", "多版本启动与画布规格"],
+                      ["storage", "存储与备份", "目录分离与自动清理"],
+                      ["bridge", "Photoshop 桥接", "UXP 插件安装与通信"],
+                      ["network", "网络与更新", "系统代理与版本升级"]
+                    ] as const
+                  ).map(([id, label, desc]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`settings-rail-item ${settingsNavSection === id ? "active" : ""}`}
+                      onClick={() => setSettingsNavSection(id)}
+                    >
+                      <strong>{label}</strong>
+                      <span>{desc}</span>
+                    </button>
+                  ))}
+                </nav>
+                <div className="settings-rail-foot">
+                  <div className="settings-rail-status">
+                    <span className={`dot ${bridge.connected ? "ok" : ""}`} />
+                    <span>{bridge.connected ? "PS 桥接在线" : "PS 桥接未连"}</span>
+                  </div>
+                  <div className="settings-rail-status muted-xs">
+                    {proxyStatus?.effectiveProxy ? `代理：${proxyStatus.effectiveProxy}` : "网络：直连"}
                   </div>
                 </div>
+              </aside>
+            )}
 
-                <div className="settings-section">
+            <div className={isWideWorkbench ? "settings-wb-body" : ""}>
+              <div
+                className={`settings-layout ${
+                  isWideWorkbench && settingsNavSection !== "all" ? "is-single-section" : ""
+                }`}
+              >
+                {/* 左列：窗口与联动 + 存储与备份 */}
+                <div className="settings-col">
+                  {/* 1. 窗口与联动 */}
+                  {(!isWideWorkbench ||
+                    settingsNavSection === "all" ||
+                    settingsNavSection === "dock") && (
+                    <section className="card settings-card">
+                      <div className="settings-card-head">
+                        <div>
+                          <h3 className="settings-card-title">窗口与联动</h3>
+                          <p className="settings-card-sub">Photoshop 伴随停靠、相对定位与焦点交还</p>
+                        </div>
+                      </div>
+
+                      <div className="settings-section">
+                        <div className="field">
+                          <span>窗口置顶模式</span>
+                          <div className="segmented compact">
+                            {(["smart-ps-top", "always-on-top", "normal"] as DockMode[]).map((m) => (
+                              <button
+                                key={m}
+                                type="button"
+                                className={`seg-btn ${settings.dockMode === m ? "active" : ""}`}
+                                onClick={() => persistSettings({ ...settings, dockMode: m }, true)}
+                              >
+                                {dockLabel(m)}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="settings-list">
+                          <div className="setting-row">
+                            <div className="setting-row-info">
+                              <span className="setting-row-title">按比例锁定相对 PS 位置</span>
+                              <span className="setting-row-desc">
+                                {settings.followPsAnchor && settings.followAnchor
+                                  ? `已锁定锚点（X ${(settings.followAnchor.rx * 100).toFixed(0)}% · Y ${(settings.followAnchor.ry * 100).toFixed(0)}%），拖动可微调`
+                                  : "像插件一样跟随 PS 移动缩放，不遮挡图层面板"}
+                              </span>
+                            </div>
+                            <div className="row gap-6">
+                              {settings.followPsAnchor && (
+                                <button
+                                  type="button"
+                                  className="btn btn-xs btn-tint"
+                                  onClick={handleRelockPosition}
+                                >
+                                  重记位置
+                                </button>
+                              )}
+                              <label className="switch">
+                                <input
+                                  type="checkbox"
+                                  checked={!!settings.followPsAnchor}
+                                  onChange={() => handleToggleLockPosition()}
+                                />
+                                <span className="switch-track" />
+                              </label>
+                            </div>
+                          </div>
+
+                          <div className="setting-row">
+                            <div className="setting-row-info">
+                              <span className="setting-row-title">自动贴齐 PS 右边缘</span>
+                              <span className="setting-row-desc">随 Photoshop 窗口移动/缩放自动贴边对齐</span>
+                            </div>
+                            <label className="switch">
+                              <input
+                                type="checkbox"
+                                checked={settings.autoSnapPs}
+                                onChange={(e) =>
+                                  persistSettings(
+                                    {
+                                      ...settings,
+                                      autoSnapPs: e.target.checked,
+                                      followPsAnchor: e.target.checked ? false : settings.followPsAnchor
+                                    },
+                                    true
+                                  )
+                                }
+                              />
+                              <span className="switch-track" />
+                            </label>
+                          </div>
+
+                          <div className="setting-row">
+                            <div className="setting-row-info">
+                              <span className="setting-row-title">操作后焦点交还 PS</span>
+                              <span className="setting-row-desc">提交生成或回贴后自动切回 Photoshop 继续修图</span>
+                            </div>
+                            <label className="switch">
+                              <input
+                                type="checkbox"
+                                checked={settings.returnFocusToPs}
+                                onChange={(e) =>
+                                  persistSettings({ ...settings, returnFocusToPs: e.target.checked }, true)
+                                }
+                              />
+                              <span className="switch-track" />
+                            </label>
+                          </div>
+                        </div>
+                      </div>
+                    </section>
+                  )}
+
+                  {/* 1b. Photoshop 启动与画布捕获 */}
+                  {(!isWideWorkbench ||
+                    settingsNavSection === "all" ||
+                    settingsNavSection === "ps") && (
+                    <section className="card settings-card">
+                      <div className="settings-card-head">
+                        <div>
+                          <h3 className="settings-card-title">Photoshop 启动与捕获</h3>
+                          <p className="settings-card-sub">多版本启动器、自定义脚本与画布抓取规格</p>
+                        </div>
+                      </div>
+
+                      <div className="settings-section">
+                        <div className="settings-list">
+                          <div className="setting-row">
+                            <div className="setting-row-info">
+                              <span className="setting-row-title">打开本工具时自动启动默认 PS</span>
+                              <span className="setting-row-desc">
+                                默认关闭；开启后启动软件时若 Photoshop 未运行，将自动拉起下方默认版本
+                              </span>
+                            </div>
+                            <label className="switch">
+                              <input
+                                type="checkbox"
+                                checked={!!settings.autoLaunchPs}
+                                onChange={(e) =>
+                                  persistSettings({ ...settings, autoLaunchPs: e.target.checked }, true)
+                                }
+                              />
+                              <span className="switch-track" />
+                            </label>
+                          </div>
+                        </div>
+
+                        <div className="settings-divider" />
+
                   <div className="field">
-                    <span>窗口置顶模式</span>
-                    <div className="segmented compact">
-                      {(["smart-ps-top", "always-on-top", "normal"] as DockMode[]).map((m) => (
+                    <div className="row between gap-6">
+                      <span>默认启动的 Photoshop（支持多版本）</span>
+                      <div className="row gap-4">
                         <button
-                          key={m}
                           type="button"
-                          className={`seg-btn ${settings.dockMode === m ? "active" : ""}`}
-                          onClick={() => persistSettings({ ...settings, dockMode: m }, true)}
+                          className="btn btn-xs"
+                          disabled={scanningPs}
+                          onClick={() => {
+                            void refreshPsInstallations(true);
+                          }}
                         >
-                          {dockLabel(m)}
+                          {scanningPs ? "扫描中…" : "↻ 重新扫描"}
                         </button>
-                      ))}
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-tint"
+                          disabled={launchingPs}
+                          onClick={() => {
+                            void handleQuickLaunchPs();
+                          }}
+                        >
+                          {launchingPs ? "启动中…" : "▶ 启动"}
+                        </button>
+                      </div>
                     </div>
+                    <select
+                      className="input ps-select-full"
+                      value={settings.preferredPsPath || ""}
+                      onChange={(e) => {
+                        void savePsLauncherPath(e.target.value, false);
+                      }}
+                    >
+                      <option value="">
+                        {psInstalls.length === 0
+                          ? "未自动检测到（请在下方自定义启动地址）"
+                          : psInstalls.length === 1
+                            ? `自动（${psInstalls[0].label}）`
+                            : `每次启动前询问（已检测到 ${psInstalls.length} 个版本）`}
+                      </option>
+                      {psInstalls.map((item) => (
+                        <option key={item.path} value={item.path}>
+                          {item.label}
+                          {item.source === "custom" ? " [自定义]" : ""} — {item.path}
+                        </option>
+                      ))}
+                    </select>
                   </div>
 
-                  <div className="settings-list">
-                    <div className="setting-row">
-                      <div className="setting-row-info">
-                        <span className="setting-row-title">按比例锁定相对 PS 位置</span>
-                        <span className="setting-row-desc">
-                          {settings.followPsAnchor && settings.followAnchor
-                            ? `已锁定锚点（X ${(settings.followAnchor.rx * 100).toFixed(0)}% · Y ${(settings.followAnchor.ry * 100).toFixed(0)}%），拖动可微调`
-                            : "像插件一样跟随 PS 移动缩放，不遮挡图层面板"}
-                        </span>
-                      </div>
-                      <div className="row gap-6">
-                        {settings.followPsAnchor && (
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-tint"
-                            onClick={handleRelockPosition}
-                          >
-                            重记位置
-                          </button>
-                        )}
-                        <label className="switch">
-                          <input
-                            type="checkbox"
-                            checked={!!settings.followPsAnchor}
-                            onChange={() => handleToggleLockPosition()}
-                          />
-                          <span className="switch-track" />
-                        </label>
-                      </div>
-                    </div>
-
-                    <div className="setting-row">
-                      <div className="setting-row-info">
-                        <span className="setting-row-title">自动贴齐 PS 右边缘</span>
-                        <span className="setting-row-desc">随 Photoshop 窗口移动/缩放自动贴边对齐</span>
-                      </div>
-                      <label className="switch">
-                        <input
-                          type="checkbox"
-                          checked={settings.autoSnapPs}
-                          onChange={(e) =>
-                            persistSettings(
-                              {
-                                ...settings,
-                                autoSnapPs: e.target.checked,
-                                followPsAnchor: e.target.checked ? false : settings.followPsAnchor
-                              },
-                              true
-                            )
+                  <div className="field">
+                    <span>自定义启动地址（支持 .exe / .lnk 快捷方式 / .bat / .cmd 脚本）</span>
+                    <div className="ps-custom-input-row">
+                      <input
+                        className="input flex-1"
+                        value={customPsDraft}
+                        placeholder="粘贴或浏览选择 Photoshop.exe / 启动脚本..."
+                        onChange={(e) => setCustomPsDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && customPsDraft.trim()) {
+                            e.preventDefault();
+                            void savePsLauncherPath(customPsDraft, true).then(() => {
+                              setCustomPsDraft("");
+                              showToast("已添加自定义启动路径并设为默认", "ok");
+                            });
                           }
-                        />
-                        <span className="switch-track" />
-                      </label>
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          void handlePickCustomPsFile(false);
+                        }}
+                      >
+                        浏览…
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={!customPsDraft.trim()}
+                        onClick={() => {
+                          void savePsLauncherPath(customPsDraft, true).then(() => {
+                            setCustomPsDraft("");
+                            showToast("已添加自定义启动路径并设为默认", "ok");
+                          });
+                        }}
+                      >
+                        设为默认
+                      </button>
                     </div>
-
-                    <div className="setting-row">
-                      <div className="setting-row-info">
-                        <span className="setting-row-title">操作后焦点交还 PS</span>
-                        <span className="setting-row-desc">提交生成或回贴后自动切回 Photoshop 继续修图</span>
+                    {(settings.customPsPaths || []).length > 0 && (
+                      <div className="ps-custom-list">
+                        {(settings.customPsPaths || []).map((p) => {
+                          const isDef =
+                            (settings.preferredPsPath || "").replace(/\//g, "\\").toLowerCase() ===
+                            p.replace(/\//g, "\\").toLowerCase();
+                          return (
+                            <div key={p} className={`ps-custom-chip ${isDef ? "is-def" : ""}`}>
+                              <button
+                                type="button"
+                                className="ps-custom-pick"
+                                title={`点击设为默认：${p}`}
+                                onClick={() => {
+                                  void savePsLauncherPath(p, false);
+                                }}
+                              >
+                                {isDef && <span className="ps-ltag is-def">默认</span>}
+                                <span className="ps-custom-path">{p}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="ps-custom-del"
+                                title="移除该自定义路径"
+                                onClick={() => {
+                                  void removeCustomPsPath(p);
+                                }}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          );
+                        })}
                       </div>
-                      <label className="switch">
-                        <input
-                          type="checkbox"
-                          checked={settings.returnFocusToPs}
-                          onChange={(e) =>
-                            persistSettings({ ...settings, returnFocusToPs: e.target.checked }, true)
-                          }
-                        />
-                        <span className="switch-track" />
-                      </label>
-                    </div>
+                    )}
                   </div>
 
                   <div className="settings-divider" />
@@ -4122,13 +5081,17 @@ export const App: React.FC = () => {
                           )
                         }
                       />
-                      <span className="switch-slider" />
+                      <span className="switch-track" />
                     </label>
                   </div>
                 </div>
               </section>
+                  )}
 
               {/* 2. 存储与备份 */}
+              {(!isWideWorkbench ||
+                settingsNavSection === "all" ||
+                settingsNavSection === "storage") && (
               <section className="card settings-card">
                 <div className="settings-card-head">
                   <div>
@@ -4465,11 +5428,15 @@ export const App: React.FC = () => {
                   )}
                 </div>
               </section>
+              )}
             </div>
 
             {/* 右列：Photoshop 桥接 + 更新与关于 */}
             <div className="settings-col">
               {/* 3. Photoshop 桥接 */}
+              {(!isWideWorkbench ||
+                settingsNavSection === "all" ||
+                settingsNavSection === "bridge") && (
               <section className="card settings-card">
                 <div className="settings-card-head">
                   <div>
@@ -4583,8 +5550,12 @@ export const App: React.FC = () => {
                   </p>
                 </div>
               </section>
+              )}
 
               {/* 4. 网络代理、软件更新与官网 */}
+              {(!isWideWorkbench ||
+                settingsNavSection === "all" ||
+                settingsNavSection === "network") && (
               <section className="card settings-card">
                 <div className="settings-card-head">
                   <div>
@@ -4764,6 +5735,9 @@ export const App: React.FC = () => {
                   </div>
                 </div>
               </section>
+              )}
+            </div>
+              </div>
             </div>
           </div>
         )}
@@ -4813,7 +5787,19 @@ export const App: React.FC = () => {
             title={`打开官网：${SITE_URL_GLOBAL}`}
             onClick={() => handleOpenWebsite(SITE_URL_GLOBAL)}
           >
-            官网 ↗
+            官网
+          </button>
+          <span className="statusbar-sep">·</span>
+          <button
+            type="button"
+            className="statusbar-link"
+            title={`打开 GitHub 开源仓库：${GITHUB_REPO_URL}`}
+            onClick={() => handleOpenWebsite(GITHUB_REPO_URL)}
+          >
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2z" />
+            </svg>
+            GitHub ↗
           </button>
         </div>
       </footer>

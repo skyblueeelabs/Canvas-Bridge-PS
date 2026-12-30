@@ -3491,57 +3491,84 @@ pub async fn fetch_provider_balance(
     }
 
     // 5. OpenAI 兼容中转（NewAPI / OneAPI / Tokeness 等）通用尝试
+    // 仅当接口明确返回 404/405/501 或 200 无余额字段时才判定 supported=false；
+    // 网络超时、代理抖动、401/403 鉴权、429 限流或 5xx 异常一律返回 Err（可重试），绝不误报“不支持查余额”
+    let is_tokeness = tag == "tokeness" || lower_url.contains("tokeness.");
+    let mut transient_err: Option<String> = None;
+
     // 5a: /v1/dashboard/billing/subscription + /v1/dashboard/billing/usage
     let sub_url = format!("{}/v1/dashboard/billing/subscription", origin);
-    if let Ok(resp) = client
+    match client
         .get(&sub_url)
         .timeout(timeout)
         .bearer_auth(key)
         .send()
         .await
     {
-        if resp.status().is_success() {
-            if let Ok(sub_val) = resp.json::<Value>().await {
-                let hard_limit = sub_val
-                    .get("hard_limit_usd")
-                    .or_else(|| sub_val.get("system_hard_limit_usd"))
-                    .and_then(|x| x.as_f64());
-                if let Some(limit) = hard_limit {
-                    if limit >= 100_000_000.0 {
-                        return Ok(ProviderBalance {
-                            supported: true,
-                            summary: "无限额度".to_string(),
-                            detail: "中转令牌未设上限".to_string(),
-                            checked_at,
-                        });
-                    }
-                    let end_date = (Utc::now() + chrono::Duration::days(1))
-                        .format("%Y-%m-%d")
-                        .to_string();
-                    let usage_url = format!(
-                        "{}/v1/dashboard/billing/usage?start_date=2000-01-01&end_date={}",
-                        origin, end_date
-                    );
-                    let used_usd = match client
-                        .get(&usage_url)
-                        .timeout(timeout)
-                        .bearer_auth(key)
-                        .send()
-                        .await
-                    {
-                        Ok(u_resp) if u_resp.status().is_success() => u_resp
-                            .json::<Value>()
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                if let Ok(sub_val) = resp.json::<Value>().await {
+                    let hard_limit = sub_val
+                        .get("hard_limit_usd")
+                        .or_else(|| sub_val.get("system_hard_limit_usd"))
+                        .and_then(|x| x.as_f64());
+                    if let Some(limit) = hard_limit {
+                        if limit >= 100_000_000.0 {
+                            return Ok(ProviderBalance {
+                                supported: true,
+                                summary: "无限额度".to_string(),
+                                detail: "中转令牌未设上限".to_string(),
+                                checked_at,
+                            });
+                        }
+                        let end_date = (Utc::now() + chrono::Duration::days(1))
+                            .format("%Y-%m-%d")
+                            .to_string();
+                        let usage_url = format!(
+                            "{}/v1/dashboard/billing/usage?start_date=2000-01-01&end_date={}",
+                            origin, end_date
+                        );
+                        let used_usd = match client
+                            .get(&usage_url)
+                            .timeout(timeout)
+                            .bearer_auth(key)
+                            .send()
                             .await
-                            .ok()
-                            .and_then(|u| u.get("total_usage").and_then(|x| x.as_f64()))
-                            .map(|cents| cents / 100.0),
-                        _ => None,
-                    };
-                    if let Some(used) = used_usd {
-                        let remain = (limit - used).max(0.0);
+                        {
+                            Ok(u_resp) if u_resp.status().is_success() => u_resp
+                                .json::<Value>()
+                                .await
+                                .ok()
+                                .and_then(|u| u.get("total_usage").and_then(|x| x.as_f64()))
+                                .map(|cents| cents / 100.0),
+                            _ => None,
+                        };
+                        if let Some(used) = used_usd {
+                            let remain = (limit - used).max(0.0);
+                            let cny_rate = fetch_relay_cny_rate(client, &origin).await;
+                            let (summary, detail) =
+                                format_relay_balance(remain, Some(limit), Some(used), cny_rate);
+                            return Ok(ProviderBalance {
+                                supported: true,
+                                summary,
+                                detail,
+                                checked_at,
+                            });
+                        }
                         let cny_rate = fetch_relay_cny_rate(client, &origin).await;
-                        let (summary, detail) =
-                            format_relay_balance(remain, Some(limit), Some(used), cny_rate);
+                        let (summary, detail) = if let Some(rate) = cny_rate {
+                            (
+                                format!("总额 ¥{:.2}", limit * rate),
+                                format!(
+                                    "≈ ${:.2}（汇率 1:{}）· 未返回已用明细",
+                                    limit,
+                                    format_rate_compact(rate)
+                                ),
+                            )
+                        } else {
+                            (format!("总额度 ${:.2}", limit), "未返回已用明细".to_string())
+                        };
                         return Ok(ProviderBalance {
                             supported: true,
                             summary,
@@ -3549,51 +3576,71 @@ pub async fn fetch_provider_balance(
                             checked_at,
                         });
                     }
-                    let cny_rate = fetch_relay_cny_rate(client, &origin).await;
-                    let (summary, detail) = if let Some(rate) = cny_rate {
-                        (
-                            format!("总额 ¥{:.2}", limit * rate),
-                            format!("≈ ${:.2}（汇率 1:{}）· 未返回已用明细", limit, format_rate_compact(rate)),
-                        )
-                    } else {
-                        (format!("总额度 ${:.2}", limit), "未返回已用明细".to_string())
-                    };
-                    return Ok(ProviderBalance {
-                        supported: true,
-                        summary,
-                        detail,
-                        checked_at,
-                    });
+                }
+            } else {
+                let code = status.as_u16();
+                if matches!(code, 401 | 403) {
+                    transient_err = Some(format!("余额接口鉴权失败 (HTTP {})，请检查 API Key", code));
+                } else if code == 429 || (status.is_server_error() && code != 501) {
+                    transient_err = Some(format!("余额接口暂时繁忙或不可用 (HTTP {})，请重试", code));
+                } else if is_tokeness && !matches!(code, 404 | 405 | 501) {
+                    transient_err = Some(format!("Tokeness 余额查询失败 (HTTP {})", code));
                 }
             }
+        }
+        Err(e) => {
+            transient_err = Some(format!("请求余额接口超时或网络异常: {}", e));
         }
     }
 
     // 5b: /dashboard/billing/credit_grants
     let grants_url = format!("{}/dashboard/billing/credit_grants", origin);
-    if let Ok(resp) = client
+    match client
         .get(&grants_url)
         .timeout(timeout)
         .bearer_auth(key)
         .send()
         .await
     {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                if let Some(avail) = v.get("total_available").and_then(|x| x.as_f64()) {
-                    let granted = v.get("total_granted").and_then(|x| x.as_f64());
-                    let used = v.get("total_used").and_then(|x| x.as_f64());
-                    let cny_rate = fetch_relay_cny_rate(client, &origin).await;
-                    let (summary, detail) = format_relay_balance(avail, granted, used, cny_rate);
-                    return Ok(ProviderBalance {
-                        supported: true,
-                        summary,
-                        detail,
-                        checked_at,
-                    });
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(avail) = v.get("total_available").and_then(|x| x.as_f64()) {
+                        let granted = v.get("total_granted").and_then(|x| x.as_f64());
+                        let used = v.get("total_used").and_then(|x| x.as_f64());
+                        let cny_rate = fetch_relay_cny_rate(client, &origin).await;
+                        let (summary, detail) =
+                            format_relay_balance(avail, granted, used, cny_rate);
+                        return Ok(ProviderBalance {
+                            supported: true,
+                            summary,
+                            detail,
+                            checked_at,
+                        });
+                    }
+                }
+            } else if transient_err.is_none() {
+                let code = status.as_u16();
+                if matches!(code, 401 | 403) {
+                    transient_err = Some(format!("余额接口鉴权失败 (HTTP {})，请检查 API Key", code));
+                } else if code == 429 || (status.is_server_error() && code != 501) {
+                    transient_err = Some(format!("余额接口暂时繁忙或不可用 (HTTP {})，请重试", code));
                 }
             }
         }
+        Err(e) => {
+            if transient_err.is_none() {
+                transient_err = Some(format!("请求余额接口超时或网络异常: {}", e));
+            }
+        }
+    }
+
+    if let Some(err_msg) = transient_err {
+        return Err(anyhow!(err_msg));
+    }
+    if is_tokeness {
+        return Err(anyhow!("Tokeness 余额接口未返回有效额度，请点击刷新重试"));
     }
 
     Ok(ProviderBalance {
@@ -4425,5 +4472,70 @@ mod tests {
         let (_, gpt_q_1k) =
             resolve_openai_size_and_quality("gpt-image-1", "https://api.openai.com/v1", &req_1k);
         assert_eq!(gpt_q_1k, Some("medium"));
+    }
+
+    #[tokio::test]
+    async fn test_relay_balance_distinguishes_transient_error_from_unsupported() {
+        use axum::{http::StatusCode, routing::get, Router};
+
+        // 1. 429 限流应返回 Err（可重试），绝不能误判为 supported=false
+        let app_429 = Router::new()
+            .route(
+                "/v1/dashboard/billing/subscription",
+                get(|| async { StatusCode::TOO_MANY_REQUESTS }),
+            )
+            .route(
+                "/dashboard/billing/credit_grants",
+                get(|| async { StatusCode::NOT_FOUND }),
+            );
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = l1.local_addr().unwrap();
+        let h1 = tokio::spawn(async move {
+            let _ = axum::serve(l1, app_429).await;
+        });
+
+        let http = Client::builder().no_proxy().build().unwrap();
+        let mut prof = ProviderProfile {
+            id: "p1".to_string(),
+            name: "Tokeness".to_string(),
+            protocol: ProviderProtocol::OpenAiCompat,
+            preset_tag: "custom".to_string(),
+            base_url: format!("http://{}/v1", addr1),
+            website_url: String::new(),
+            api_key: "sk-test".to_string(),
+            default_model: String::new(),
+            image_models: vec![],
+            all_models: vec![],
+            custom_models: vec![],
+            enabled_image_models: vec![],
+            enabled_text_models: vec![],
+            auth_code: String::new(),
+            polish_model: String::new(),
+            supports_image: true,
+            supports_text: true,
+        };
+        let err = fetch_provider_balance(&http, &prof).await;
+        assert!(err.is_err(), "429 must return Err, not supported=false");
+        h1.abort();
+
+        // 2. 两个端点均明确返回 404 时才判定 supported=false
+        let app_404 = Router::new()
+            .route(
+                "/v1/dashboard/billing/subscription",
+                get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/dashboard/billing/credit_grants",
+                get(|| async { StatusCode::NOT_FOUND }),
+            );
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = l2.local_addr().unwrap();
+        let h2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, app_404).await;
+        });
+        prof.base_url = format!("http://{}/v1", addr2);
+        let res = fetch_provider_balance(&http, &prof).await.unwrap();
+        assert!(!res.supported);
+        h2.abort();
     }
 }

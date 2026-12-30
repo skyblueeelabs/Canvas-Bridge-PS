@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Canvas Bridge PS — 纯本地开源 Photoshop AI 桥接工具（不卖 API · 提供手脚）</title>
+  <title>CanvasBridge · PS AI 修图工具 — 多源自由切换 · 0px 精准回贴（AGPL-3.0 开源）</title>
   <meta
     name="description"
-    content="纯本地开源（AGPL-3.0）的 Photoshop AI 桥接工具：不卖 API、不抽水，只为 PS 装上精准的手脚（选区捕获、0px 回贴、帧级跟随、144Hz 对比），大脑由你自带云端 API 或本地 SD 自由接入。"
+    content="CanvasBridge · PS AI 修图工具（AGPL-3.0 纯本地开源）：多源自由切换 · 0px 精准回贴。不卖 API、不抽水，只为 PS 装上精准的手脚（选区捕获、0px 回贴、帧级跟随、144Hz 对比），大脑由你自带云端 API 或本地 SD 自由接入。"
   />
   <link rel="icon" type="image/png" href="./assets/icon.png" />
   <script>
@@ -28,10 +28,10 @@
   <header class="navbar">
     <div class="container nav-inner">
       <a href="#top" class="brand">
-        <img src="./assets/icon.png" alt="Canvas Bridge PS" class="brand-icon" />
+        <img src="./assets/icon.png" alt="CanvasBridge · PS AI 修图工具" class="brand-icon" />
         <span class="brand-text">
-          <strong>Canvas Bridge PS</strong>
-          <span class="ver-badge" id="navVersion">v0.1.3</span>
+          <strong>CanvasBridge</strong>
+          <span class="ver-badge" id="navVersion">v0.2.0</span>
         </span>
       </a>
       <nav class="nav-links" aria-label="主导航">
@@ -40,6 +40,7 @@
         <a href="#core">核心功能</a>
         <a href="#quickstart">3 步上手</a>
         <a href="#changelog">更新记录</a>
+        <a href="#support">开源与支持</a>
       </nav>
       <div class="nav-cta">
         <button
@@ -53,7 +54,7 @@
         </button>
         <a
           id="navDownloadBtn"
-          href="https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases/download/v0.1.3/Canvas-Bridge-PS_0.1.3_x64-setup.exe"
+          href="https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases/download/v0.2.0/Canvas-Bridge-PS_0.2.0_x64-setup.exe"
           class="btn btn-primary btn-sm"
         >
           免费下载
@@ -68,7 +69,7 @@
       <div class="container hero-inner">
         <div class="eyebrow">
           <span class="dot-live"></span>
-          <span>AGPL-3.0 纯本地开源工具 · 不卖 API 不抽成 · 只给 PS 装「手脚」，大脑自由接云端或本地 SD</span>
+          <span>CanvasBridge · PS AI 修图工具｜多源自由切换 · 0px 精准回贴 · AGPL-3.0 开源不卖 API</span>
         </div>
 
         <h1 class="hero-title">
@@ -82,15 +83,15 @@
         <div class="hero-actions">
           <a
             id="btnGiteeDownload"
-            href="https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases/download/v0.1.3/Canvas-Bridge-PS_0.1.3_x64-setup.exe"
+            href="https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases/download/v0.2.0/Canvas-Bridge-PS_0.2.0_x64-setup.exe"
             class="btn btn-primary btn-lg"
           >
             <span>⚡ 国内直连下载（Gitee）</span>
-            <span class="btn-sub" id="giteeVerLabel">v0.1.3 · ~4.5 MB</span>
+            <span class="btn-sub" id="giteeVerLabel">v0.2.0 · ~5.5 MB</span>
           </a>
           <a
             id="btnGithubDownload"
-            href="https://github.com/skyblueeelabs/Canvas-Bridge-PS/releases/latest/download/Canvas-Bridge-PS_0.1.3_x64-setup.exe"
+            href="https://github.com/skyblueeelabs/Canvas-Bridge-PS/releases/latest/download/Canvas-Bridge-PS_0.2.0_x64-setup.exe"
             class="btn btn-secondary btn-lg"
           >
             <span>↓ GitHub 开源下载</span>
@@ -214,7 +215,7 @@
             </p>
             <ul class="bullet-list">
               <li><strong>8 套修图预设随手点</strong>：局部改色、去杂物、人像微修、光影重塑，点一下填好模板改几个字就能跑。</li>
-              <li><strong>「锁形保边」默认勾好</strong>：生图时悄悄附带防变形保边缘约束，不弄脏你的提示词框。</li>
+              <li><strong>「锁形保边」按需一键开关</strong>：需要严格防变形保边缘时点开即自动附带约束，不弄脏你的提示词框。</li>
               <li><strong>好图随手点星标收藏</strong>：出图卡片右上角点一下 <code>★</code>，把好用的提示词和模型存下来，下次直接复用。</li>
             </ul>
           </div>
@@ -257,9 +258,9 @@
               />
             </div>
             <div class="shot-caption">
-              <h3>🔌 12+ 常见厂商自带配置，填 Key 就能拉模型</h3>
+              <h3>🔌 17 家常见厂商预设，三段式窄窗更好填</h3>
               <p>
-                内置 OpenAI、Gemini、阿里云百炼、火山方舟、智谱、硅基流动、腾讯混元、DeepSeek、Kimi、MiniMax、美团 LongCat、小米 MiMo 官方图标与接口地址，也随便加自定义中转站。填好 Key 直接在外面点「<code>↻ 刷新模型</code>」，本机自动 DPAPI 加密，换电脑可一键导出导入。
+                内置自定义、本地 SD、DeepSeek、小米 MiMo、LongCat、蚂蚁数科、Tokeness、RunningHub 及 9 家官方预设；新版「供应商」页升级为顶部固定胶囊 + 独立滚动表单 + 底部常驻保存栏（宽屏自动双栏），支持拖拽排序、未保存防丢守卫与空 Key 占位保存。除 RunningHub 外默认不写死老旧模型，填好 Key 点「<code>⚡ 测试并拉取模型</code>」实时获取当前可用列表，本机 DPAPI 加密且支持 JSON 跨机迁移。
               </p>
             </div>
           </article>
@@ -368,7 +369,7 @@
         <div class="steps-grid">
           <div class="step-card">
             <span class="step-num">第 1 步</span>
-            <h3>下安装包直接装（~4.5 MB）</h3>
+            <h3>下安装包直接装（~5.5 MB）</h3>
             <p>双击安装包，当前用户安装不需要管理员权限，默认装在 <code>D:\Canvas Bridge PS</code>，数据与图片各放各的文件夹。</p>
           </div>
           <div class="step-card">
@@ -379,7 +380,7 @@
           <div class="step-card">
             <span class="step-num">第 3 步</span>
             <h3>填好 Key，框选开修</h3>
-            <p>切到「供应商」填入自己的 API Key，点外面「刷新模型」挑个生图模型；回到 PS 拿选框/套索框住要改的地方，一键捕获 → 生图 → 0px 贴回。</p>
+            <p>切到「供应商」挑选模板并填入自己的 API Key，点「⚡ 测试并拉取模型」选好生图/润饰模型；回到 PS 拿选框/套索框住要改的地方，一键捕获 → 生图 → 0px 贴回。</p>
           </div>
         </div>
       </div>
@@ -397,16 +398,30 @@
           <article class="release-card latest">
             <div class="release-head">
               <div class="release-title">
-                <strong id="latestReleaseTag">v0.1.3</strong>
+                <strong id="latestReleaseTag">v0.2.0</strong>
                 <span class="tag-latest">当前最新版</span>
               </div>
-              <span class="release-date" id="latestReleaseDate">2026-12-28</span>
+              <span class="release-date" id="latestReleaseDate">2026-12-30</span>
+            </div>
+            <ul>
+              <li><strong>品牌升级 &amp; 全 6 页宽屏桌面工作台</strong>：升级为「CanvasBridge · PS AI 修图工具」；放大窗口后工作台、历史（左侧分组画廊）、供应商（左侧目录 + 双列表单）、设置（分类导航）、日志（全高过滤控制台）与支持页全面切换为桌面工作台布局。</li>
+              <li><strong>内置多版本 Photoshop 一键启动器</strong>：自动识别安装版与便携版 PS，支持自定义 <code>.exe / .lnk / .bat</code> 启动路径与可选自动启动；委托桌面 <code>explorer.exe</code> 启动，彻底脱离本工具进程树。</li>
+              <li><strong>供应商面板 v2 &amp; 全新「支持」开源页</strong>：三段式窄窗壳层 + 拖拽排序 + 未保存守卫，清空老旧硬编码模型改为实时拉取；新增「支持」页展示 AGPL-3.0 开源声明、开放共创与自愿咖啡赞赏。</li>
+              <li><strong>桥接互联提速 &amp; 余额修复</strong>：优化 UXP 插件快速建连与秒级断开感知，PS 未运行时自动静默更新桥接脚本；修复 Tokeness 等中转站偶发误报不支持查余额的问题。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-title">
+                <strong>v0.1.3</strong>
+              </div>
+              <span class="release-date">2026-12-28</span>
             </div>
             <ul>
               <li><strong>零拷贝媒体协议与极速 I/O</strong>：新增原生 <code>cbimg</code> 协议与磁盘缩略图缓存，消除大图 Base64 卡顿；PNG 捕获提速数十倍、上游 PNG 零重编码透传。</li>
               <li><strong>Win32 帧级跟随 &amp; UXP 实时选区推送</strong>：升级 <code>SetWinEventHook</code> 60–144Hz 跟随与 WebSocket 实时选区推送；回贴自动置于当前选中图层正上方。</li>
-              <li><strong>144Hz 对比与零摩擦闭环</strong>：GPU 直驱对比滑块、按住空格眨眼看原图、<code>Alt+1~4</code> 快捷回贴、「替换上次图层」、多图流式出图与可选选区自动预捕获。</li>
-              <li><strong>清晰度归档与自动清理</strong>：支持 <code>001_模型_2K.png</code> 命名、可选配对留存选区裁剪图、默认 30 天过期备份自动清理（保护收藏）；新增 Windows 系统代理实时跟随与本地 SD 多 LoRA 高级面板（实验性）。</li>
+              <li><strong>144Hz 对比与清晰度归档</strong>：GPU 滑块对比、按住空格眨眼看原图、<code>Alt+1~4</code> 快捷回贴、「替换上次图层」、30 天过期备份自动清理与 Windows 系统代理实时跟随。</li>
             </ul>
           </article>
 
@@ -452,6 +467,113 @@
         </div>
       </div>
     </section>
+
+    <!-- Open Source Declaration, Co-Creation & Voluntary Support -->
+    <section id="support" class="section section-tinted">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-eyebrow">OPEN SOURCE &amp; SUPPORT</span>
+          <h2>免费开源声明 · 开放共创 · 自愿支持</h2>
+          <p class="section-desc">
+            Canvas Bridge PS 永久免费开源、无付费墙，拒绝任何闭源套皮倒卖。
+          </p>
+        </div>
+
+        <div class="support-site-grid">
+          <article class="support-site-card support-site-decl">
+            <div class="support-site-badges">
+              <span class="s-badge is-free">永久免费开源</span>
+              <span class="s-badge is-license">GNU AGPL-3.0</span>
+              <span class="s-badge is-local">不提供 API</span>
+            </div>
+            <h3>开源协议与免责红线</h3>
+            <ul class="bullet-list">
+              <li>
+                <strong>纯免费工具，严禁套皮倒卖</strong>：全部功能免费使用，无会员、无隐藏解锁。如你是付费购买所得，请立即退款并举报。
+              </li>
+              <li>
+                <strong>严格遵守 AGPL-3.0 协议</strong>：欢迎个人免费使用、学习、二开与提交 PR；任何修改后的再分发、换皮打包或对外提供服务，均须同步公开完整源代码，禁止闭源换皮商业售卖。
+              </li>
+              <li>
+                <strong>只提供「手脚」，不提供 API</strong>：内置 17 家供应商预设仅方便填写地址，作者不提供、不代购、不售卖任何 API Key 或积分，不设中转服务器也不抽成。
+              </li>
+            </ul>
+            <div class="support-site-links">
+              <a
+                href="https://github.com/skyblueeelabs/Canvas-Bridge-PS"
+                target="_blank"
+                rel="noopener"
+                class="btn btn-secondary btn-sm"
+              >
+                GitHub 主仓 ↗
+              </a>
+              <a
+                href="https://github.com/skyblueeelabs/Canvas-Bridge-PS/issues"
+                target="_blank"
+                rel="noopener"
+                class="btn btn-secondary btn-sm"
+              >
+                反馈 Issue ↗
+              </a>
+              <a
+                href="https://github.com/skyblueeelabs/Canvas-Bridge-PS/pulls"
+                target="_blank"
+                rel="noopener"
+                class="btn btn-secondary btn-sm"
+              >
+                参与 PR 共创 ↗
+              </a>
+              <a
+                href="https://github.com/skyblueeelabs/Canvas-Bridge-PS/blob/main/LICENSE"
+                target="_blank"
+                rel="noopener"
+                class="btn btn-secondary btn-sm"
+              >
+                AGPL-3.0 全文 ↗
+              </a>
+            </div>
+          </article>
+
+          <article class="support-site-card">
+            <h3>☕ 自愿请作者喝杯咖啡</h3>
+            <p class="support-site-sub">
+              如果这个工具确实帮你省下了不少修图时间，欢迎点个 Star 或分享给朋友，也可自愿请作者喝杯咖啡（点击二维码可放大）。
+            </p>
+            <div class="support-site-qrs">
+              <div class="support-site-qr-item">
+                <span class="qr-label is-wechat">微信赞赏</span>
+                <div class="qr-box">
+                  <img
+                    src="./assets/qr-wechat.png"
+                    alt="Canvas Bridge PS 微信赞赏码（自愿支持，备注昵称可收录致谢铭牌）"
+                    class="zoomable"
+                    loading="lazy"
+                  />
+                </div>
+              </div>
+              <div class="support-site-qr-item">
+                <span class="qr-label is-alipay">支付宝</span>
+                <div class="qr-box">
+                  <img
+                    src="./assets/qr-alipay.png"
+                    alt="Canvas Bridge PS 支付宝赞赏码（自愿支持，备注昵称可收录致谢铭牌）"
+                    class="zoomable"
+                    loading="lazy"
+                  />
+                </div>
+              </div>
+            </div>
+            <p class="support-site-footnote">
+              纯属自愿，不解锁隐藏功能、不构成商业服务。付款备注昵称（可附一句短寄语）可点亮软件内「支持」页致谢铭牌。
+            </p>
+          </article>
+        </div>
+
+        <p class="trademark-note">
+          商标声明：本页面及软件界面中涉及的第三方品牌名称与图标（如 Adobe Photoshop、OpenAI、Gemini、DeepSeek 等）仅用于标识接口兼容关系，其商标权归各自权利方所有，与本项目无官方关联或背书。
+        </p>
+      </div>
+    </section>
   </main>
 
   <!-- Image Lightbox -->
@@ -465,7 +587,7 @@
     <div class="container footer-inner">
       <div class="footer-brand">
         <img src="./assets/icon.png" alt="" class="footer-icon" />
-        <span>Canvas Bridge PS · Rust + Tauri 2 + Photoshop UXP</span>
+        <span>CanvasBridge · PS AI 修图工具（多源自由切换 · 0px 精准回贴）</span>
       </div>
       <div class="footer-links">
         <a href="https://github.com/skyblueeelabs/Canvas-Bridge-PS/issues" target="_blank" rel="noopener">适配反馈 / Issue</a>

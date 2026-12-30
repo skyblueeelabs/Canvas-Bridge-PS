@@ -10,6 +10,8 @@ import type {
   FetchModelsResult,
   GenerateRequest,
   GenerationTask,
+  LaunchPsResult,
+  PhotoshopInstallation,
   PromptHistoryItem,
   PromptPreset,
   ProviderBalance,
@@ -104,6 +106,13 @@ export const api = {
   lockPsPosition: () => invoke<AppSettings>("lock_ps_position"),
   unlockPsPosition: () => invoke<AppSettings>("unlock_ps_position"),
   focusPhotoshop: () => invoke<boolean>("focus_photoshop"),
+  listPhotoshopInstallations: () =>
+    invoke<PhotoshopInstallation[]>("list_photoshop_installations"),
+  launchPhotoshop: (path?: string, forceNew?: boolean) =>
+    invoke<LaunchPsResult>("launch_photoshop", {
+      path: path ?? null,
+      forceNew: forceNew ?? false
+    }),
   getAppVersion: () => invoke<string>("get_app_version"),
   checkUpdate: (source?: UpdateSource, silent = false) =>
     invoke<UpdateMetadata | null>("check_update", { source: source ?? null, silent })

@@ -33,6 +33,8 @@ struct OutgoingCommand {
 #[serde(rename_all = "camelCase")]
 struct PollBody {
     doc: Option<PsDocSnapshot>,
+    #[serde(default)]
+    initial: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +81,8 @@ struct BridgeInner {
     ws_conn_id: u64,
     ws_tx: Option<mpsc::UnboundedSender<String>>,
     last_seen_ms: Option<i64>,
+    /// 仅 HTTP 长轮询兜底通道使用的心跳时间戳；WebSocket 断开后不再被 26s 超时窗口拖住
+    http_last_seen_ms: Option<i64>,
     doc: PsDocSnapshot,
     port: u16,
     bind_error: Option<String>,
@@ -104,6 +108,7 @@ impl PsBridgeHub {
                 ws_conn_id: 0,
                 ws_tx: None,
                 last_seen_ms: None,
+                http_last_seen_ms: None,
                 doc: PsDocSnapshot::default(),
                 port,
                 bind_error: None,
@@ -136,9 +141,10 @@ impl PsBridgeHub {
             guard.ws_tx = None;
             guard.doc = PsDocSnapshot::default();
             guard.last_seen_ms = None;
+            guard.http_last_seen_ms = None;
         }
         self.notify.notify_waiters();
-        self.status_notify.notify_waiters();
+        self.status_notify.notify_one();
     }
 
     pub async fn status(&self, ps_window_found: bool) -> BridgeStatus {
@@ -151,7 +157,7 @@ impl PsBridgeHub {
             .unwrap_or(false);
         let connected = ws_alive
             || guard
-                .last_seen_ms
+                .http_last_seen_ms
                 .map(|t| now - t < 26_000)
                 .unwrap_or(false);
         BridgeStatus {
@@ -188,7 +194,7 @@ impl PsBridgeHub {
                 .unwrap_or(false);
             let connected = ws_alive
                 || guard
-                    .last_seen_ms
+                    .http_last_seen_ms
                     .map(|t| now - t < 26_000)
                     .unwrap_or(false);
             if !connected {
@@ -279,6 +285,9 @@ fn is_allowed_origin(origin: &str) -> bool {
         || o.starts_with("http://127.0.0.1:")
         || o == "http://localhost"
         || o.starts_with("http://localhost:")
+        || o.starts_with("uxp://")
+        || o.starts_with("plugin://")
+        || o.starts_with("file://")
 }
 
 /// 拦截浏览器跨站请求，避免外部网页通过 localhost 访问桥接接口
@@ -327,14 +336,27 @@ async fn handle_ws_socket(mut socket: WebSocket, hub: PsBridgeHub) {
     let conn_id = WS_CONN_SEQ.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
-    let queued: Vec<OutgoingCommand> = {
+    let (was_connected, queued): (bool, Vec<OutgoingCommand>) = {
         let mut guard = hub.inner.lock().await;
+        let prev = guard
+            .ws_tx
+            .as_ref()
+            .map(|c| !c.is_closed())
+            .unwrap_or(false)
+            || guard
+                .http_last_seen_ms
+                .map(|t| Utc::now().timestamp_millis() - t < 26_000)
+                .unwrap_or(false);
         guard.ws_conn_id = conn_id;
         guard.ws_tx = Some(tx);
         guard.last_seen_ms = Some(Utc::now().timestamp_millis());
-        guard.queue.drain(..).collect()
+        guard.http_last_seen_ms = None;
+        (prev, guard.queue.drain(..).collect())
     };
-    hub.status_notify.notify_waiters();
+    if !was_connected {
+        logger::ok("Photoshop 桥接已连接", Some("通道=WebSocket 实时双工"));
+    }
+    hub.status_notify.notify_one();
 
     for cmd in queued {
         if let Ok(text) = serde_json::to_string(&cmd) {
@@ -377,7 +399,7 @@ async fn handle_ws_socket(mut socket: WebSocket, hub: PsBridgeHub) {
                                         }
                                     };
                                     if changed {
-                                        hub.status_notify.notify_waiters();
+                                        hub.status_notify.notify_one();
                                     }
                                 }
                                 "reply" => {
@@ -429,13 +451,21 @@ async fn handle_ws_socket(mut socket: WebSocket, hub: PsBridgeHub) {
         }
     }
 
-    {
+    let closed_active = {
         let mut guard = hub.inner.lock().await;
         if guard.ws_conn_id == conn_id {
             guard.ws_tx = None;
+            guard.http_last_seen_ms = None;
+            guard.doc = PsDocSnapshot::default();
+            true
+        } else {
+            false
         }
+    };
+    if closed_active {
+        logger::info("Photoshop 桥接已断开", Some("WebSocket 连接关闭"));
     }
-    hub.status_notify.notify_waiters();
+    hub.status_notify.notify_one();
 }
 
 /// 实时文档/选区推送端点（用于 HTTP 兜底模式下的 UXP 事件驱动推送）
@@ -445,7 +475,16 @@ async fn doc_event_handler(
 ) -> impl IntoResponse {
     let changed = {
         let mut guard = hub.inner.lock().await;
-        guard.last_seen_ms = Some(Utc::now().timestamp_millis());
+        let now = Utc::now().timestamp_millis();
+        guard.last_seen_ms = Some(now);
+        let ws_alive = guard
+            .ws_tx
+            .as_ref()
+            .map(|c| !c.is_closed())
+            .unwrap_or(false);
+        if !ws_alive {
+            guard.http_last_seen_ms = Some(now);
+        }
         if let Some(doc) = body.doc {
             if guard.doc != doc {
                 guard.doc = doc;
@@ -458,7 +497,7 @@ async fn doc_event_handler(
         }
     };
     if changed {
-        hub.status_notify.notify_waiters();
+        hub.status_notify.notify_one();
     }
     Json(serde_json::json!({ "ok": true }))
 }
@@ -468,10 +507,22 @@ async fn poll_handler(
     Json(body): Json<PollBody>,
 ) -> impl IntoResponse {
     let mut status_changed = false;
+    let mut instant_handshake = body.initial;
     {
         let mut guard = hub.inner.lock().await;
-        let was_disconnected = guard.last_seen_ms.is_none();
-        guard.last_seen_ms = Some(Utc::now().timestamp_millis());
+        let now = Utc::now().timestamp_millis();
+        let ws_alive = guard
+            .ws_tx
+            .as_ref()
+            .map(|c| !c.is_closed())
+            .unwrap_or(false);
+        let was_disconnected = !ws_alive
+            && guard
+                .http_last_seen_ms
+                .map(|t| now - t >= 26_000)
+                .unwrap_or(true);
+        guard.last_seen_ms = Some(now);
+        guard.http_last_seen_ms = Some(now);
         if let Some(doc) = body.doc {
             if guard.doc != doc {
                 guard.doc = doc;
@@ -480,23 +531,31 @@ async fn poll_handler(
         }
         if was_disconnected {
             status_changed = true;
+            instant_handshake = true;
+            logger::ok("Photoshop 桥接已连接", Some("通道=HTTP 长轮询兜底"));
         }
         if let Some(cmd) = guard.queue.pop_front() {
             if status_changed {
                 drop(guard);
-                hub.status_notify.notify_waiters();
+                hub.status_notify.notify_one();
             }
             return Json(serde_json::to_value(cmd).unwrap_or_default());
         }
     }
     if status_changed {
-        hub.status_notify.notify_waiters();
+        hub.status_notify.notify_one();
+    }
+    // 首次建连或重连握手立即返回，避免 HTTP 兜底模式卡 18s 才显示“已连接”
+    if instant_handshake {
+        return Json(serde_json::json!({ "idle": true, "connected": true }));
     }
 
     let _ = tokio::time::timeout(Duration::from_secs(18), hub.notify.notified()).await;
 
     let mut guard = hub.inner.lock().await;
-    guard.last_seen_ms = Some(Utc::now().timestamp_millis());
+    let now = Utc::now().timestamp_millis();
+    guard.last_seen_ms = Some(now);
+    guard.http_last_seen_ms = Some(now);
     if let Some(cmd) = guard.queue.pop_front() {
         Json(serde_json::to_value(cmd).unwrap_or_default())
     } else {
@@ -645,7 +704,33 @@ mod tests {
         assert!(is_allowed_origin("tauri://localhost"));
         assert!(is_allowed_origin("http://127.0.0.1:1517"));
         assert!(is_allowed_origin("http://localhost:1517"));
+        assert!(is_allowed_origin("uxp://dev.canvasbridge.ps"));
+        assert!(is_allowed_origin("plugin://dev.canvasbridge.ps"));
+        assert!(is_allowed_origin("file://"));
         assert!(!is_allowed_origin("https://evil.example.com"));
         assert!(!is_allowed_origin("http://127.0.0.1.evil.com"));
+    }
+
+    #[tokio::test]
+    async fn test_ws_disconnect_clears_connected_immediately() {
+        let storage = AppStorage::new().unwrap();
+        let hub = PsBridgeHub::new(27182, storage, 16 * 1024 * 1024);
+        let (tx, _rx) = mpsc::unbounded_channel::<String>();
+        {
+            let mut g = hub.inner.lock().await;
+            g.ws_conn_id = 1;
+            g.ws_tx = Some(tx);
+            g.last_seen_ms = Some(Utc::now().timestamp_millis());
+            g.http_last_seen_ms = None;
+        }
+        assert!(hub.status(true).await.connected);
+
+        // 模拟 WebSocket 断开：即使 last_seen_ms 刚刚更新过，也不应再拖延 26 秒才显示断开
+        {
+            let mut g = hub.inner.lock().await;
+            g.ws_tx = None;
+            g.http_last_seen_ms = None;
+        }
+        assert!(!hub.status(false).await.connected);
     }
 }

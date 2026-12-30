@@ -26,6 +26,31 @@
   let running = true;
   let pollGeneration = 0;
   let activePollAbort = null;
+  let retrySleepTimer = null;
+  let retrySleepResolve = null;
+
+  function sleepInterruptible(ms) {
+    return new Promise((resolve) => {
+      retrySleepResolve = resolve;
+      retrySleepTimer = setTimeout(() => {
+        retrySleepTimer = null;
+        retrySleepResolve = null;
+        resolve();
+      }, ms);
+    });
+  }
+
+  function wakeReconnect() {
+    if (retrySleepTimer) {
+      clearTimeout(retrySleepTimer);
+      retrySleepTimer = null;
+    }
+    if (retrySleepResolve) {
+      const fn = retrySleepResolve;
+      retrySleepResolve = null;
+      fn();
+    }
+  }
 
   function setStatus(state, text) {
     if (statusDot) {
@@ -733,6 +758,8 @@
     ];
     try {
       action.addNotificationListener(events, () => {
+        // 若正在等待重连桌面端，PS 有任何交互/切焦点时立即唤醒重连，无需等待退避计时
+        if (!activeWs) wakeReconnect();
         scheduleDocPush();
       });
     } catch (_) {}
@@ -825,7 +852,7 @@
           try { ws.close(); } catch (_) {}
           finish(false);
         }
-      }, 3000);
+      }, 1200);
 
       ws.onopen = () => {
         clearTimeout(openTimeout);
@@ -865,18 +892,44 @@
     });
   }
 
+  async function checkDesktopHealth() {
+    try {
+      const res = await fetchWithTimeout(`${BRIDGE_BASE}/bridge/health`, {}, 600, "健康检查");
+      return !!res && res.ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
   async function pollLoop(gen) {
+    let missCount = 0;
+    let httpConnected = false;
     while (running && gen === pollGeneration) {
       // 优先建立全双工 WebSocket（<15ms 实时选区推送 + 零延迟指令下发）
       const usedWs = await connectWebSocketOnce(gen);
       if (gen !== pollGeneration) return;
       if (usedWs) {
+        missCount = 0;
+        httpConnected = false;
         setStatus("idle", "等待桌面端重连...");
-        await new Promise((r) => setTimeout(r, 900));
+        await sleepInterruptible(250);
         continue;
       }
 
-      // 兜底：若当前 PS 版本不支持 WebSocket 或握手失败，自动回退 HTTP 长轮询
+      // 先做 600ms 快速健康探测：若桌面端未启动，直接短退避重试，避免连续撞击 2 次拒绝端口耗时 5~6s
+      const serverAlive = await checkDesktopHealth();
+      if (gen !== pollGeneration) return;
+      if (!serverAlive) {
+        httpConnected = false;
+        missCount += 1;
+        setStatus("idle", "等待桌面端启动...");
+        const delay = missCount <= 8 ? 350 : missCount <= 20 ? 600 : 900;
+        await sleepInterruptible(delay);
+        continue;
+      }
+
+      // 桌面端在线但 WS 握手未成功，自动回退 HTTP 长轮询（首包 initial=true 毫秒级确认连接）
+      missCount = 0;
       try {
         const snap = getDocSnapshot();
         const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -886,29 +939,32 @@
           {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ doc: snap })
+            body: JSON.stringify({ doc: snap, initial: !httpConnected })
           },
-          28000,
+          24000,
           "桥接轮询",
           ctrl
         );
         if (activePollAbort === ctrl) activePollAbort = null;
         if (gen !== pollGeneration) return;
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        httpConnected = true;
         setStatus("ok", "已连接桌面端");
         const msg = await res.json();
         if (!msg || !msg.id) continue;
         await executeBridgeCommand(msg);
       } catch (_) {
         if (gen !== pollGeneration) return;
+        httpConnected = false;
         setStatus("idle", "等待桌面端启动...");
-        await new Promise((r) => setTimeout(r, 1500));
+        await sleepInterruptible(450);
       }
     }
   }
 
   function restartPoll() {
     pollGeneration += 1;
+    wakeReconnect();
     if (activeWs) {
       try { activeWs.close(); } catch (_) {}
       activeWs = null;

@@ -532,6 +532,15 @@ pub struct AppSettings {
     /// 自定义代理地址（如 http://127.0.0.1:7897 或 socks5://127.0.0.1:7890）
     #[serde(default)]
     pub proxy_url: String,
+    /// 默认启动的 Photoshop 路径（支持 .exe / .lnk / .bat / .cmd）
+    #[serde(default)]
+    pub preferred_ps_path: String,
+    /// 用户手动添加的自定义 Photoshop 启动路径列表
+    #[serde(default)]
+    pub custom_ps_paths: Vec<String>,
+    /// 打开本工具时自动启动默认 Photoshop（默认关闭）
+    #[serde(default)]
+    pub auto_launch_ps: bool,
 }
 
 impl Default for AppSettings {
@@ -569,8 +578,29 @@ impl Default for AppSettings {
             lock_shape_on_edit: false,
             proxy_mode: ProxyMode::System,
             proxy_url: String::new(),
+            preferred_ps_path: String::new(),
+            custom_ps_paths: Vec::new(),
+            auto_launch_ps: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoshopInstallation {
+    pub path: String,
+    pub label: String,
+    pub source: String,
+    pub is_portable: bool,
+    pub is_running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchPsResult {
+    pub status: String,
+    pub path: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
