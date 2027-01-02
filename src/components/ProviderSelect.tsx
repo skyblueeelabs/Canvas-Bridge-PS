@@ -37,7 +37,7 @@ const PRESET_META: Record<string, { short: string; icon?: string }> = {
   runninghub: { short: "RunningHub" },
   tokeness: { short: "Tokeness" },
   antdigital: { short: "蚂蚁数科" },
-  sdwebui: { short: "本地 SD" },
+  sdwebui: { short: "SD WebUI" },
   comfyui: { short: "ComfyUI" }
 };
 
@@ -278,6 +278,15 @@ export function supplierCapKind(p: ProviderProfile): SupplierCapKind {
   return "none";
 }
 
+/** 本地生图引擎（ComfyUI / SD WebUI）：免 Key，「余额」实际是显存与队列状态 */
+export function isLocalEngineProtocol(protocol?: string): boolean {
+  return protocol === "comfy-ui" || protocol === "sd-web-ui";
+}
+
+export function localEngineLabel(protocol?: string): string {
+  return protocol === "comfy-ui" ? "ComfyUI" : "SD WebUI";
+}
+
 export function supplierOriginKind(p: ProviderProfile): SupplierOriginKind {
   const url = (p.baseUrl || "").toLowerCase();
   if (
@@ -345,7 +354,7 @@ export function supplierPillName(p: ProviderProfile, _narrow = false): string {
     p.presetTag === "custom" ||
     (customTrim !== "" &&
       PRESET_META[p.presetTag] &&
-      !["OpenAI 官方", "Google Gemini 官方", "阿里云百炼（通义）", "火山方舟（豆包）", "智谱 BigModel", "硅基流动 SiliconFlow", "腾讯混元", "DeepSeek", "月之暗面 Kimi", "MiniMax", "美团 LongCat", "小米 MiMo", "RunningHub", "本地 SD WebUI / Forge", "本地 ComfyUI", "Maas蚂蚁数科"].includes(customTrim));
+      !["OpenAI 官方", "Google Gemini 官方", "阿里云百炼（通义）", "火山方舟（豆包）", "智谱 BigModel", "硅基流动 SiliconFlow", "腾讯混元", "DeepSeek", "月之暗面 Kimi", "MiniMax", "美团 LongCat", "小米 MiMo", "RunningHub", "SD WebUI / Forge", "ComfyUI", "本地 SD WebUI / Forge", "本地 ComfyUI", "Maas蚂蚁数科"].includes(customTrim));
   if (isCustomNamed && customTrim) {
     const cleaned = customTrim
       .replace(/^(新)?自定义(中转|供应商)?\s*/u, "")
@@ -415,6 +424,12 @@ export function supplierAdaptationNote(p: ProviderProfile): {
       tone: "neutral"
     };
   }
+  if (p.protocol === "comfy-ui" || tag === "comfyui") {
+    return {
+      text: "本地部署：零侵入直连本机 ComfyUI（HTTP + WebSocket），免 Key，用内置或导入的 API 工作流出图",
+      tone: "neutral"
+    };
+  }
   if (origin === "local") {
     return {
       text: "本地部署（实验性）：直连本机 SD WebUI / Forge（--api），免 Key，支持多 LoRA 与高级参数",
@@ -472,7 +487,7 @@ export const ProviderSelect: React.FC<ProviderSelectProps> = ({
   const activeIds = { imageId: active?.id, polishId: active?.id };
   const groups = [
     { label: "已配置", items: profiles.filter((p) => isSupplierConfigured(p, activeIds)) },
-    { label: "未填 Key", items: profiles.filter((p) => !isSupplierConfigured(p, activeIds)) }
+    { label: "未配置", items: profiles.filter((p) => !isSupplierConfigured(p, activeIds)) }
   ].filter((g) => g.items.length > 0);
 
   useEffect(() => {

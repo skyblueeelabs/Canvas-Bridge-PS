@@ -2068,12 +2068,13 @@ pub async fn fetch_comfyui_status(
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let summary = if !gpu_label.is_empty() && !vram_label.is_empty() {
-        format!("ComfyUI · {}", vram_label)
+    // 胶囊空间有限且旁边已有 ComfyUI 图标与名称，summary 不再重复前缀，优先保证显存数字完整可见
+    let summary = if !vram_label.is_empty() {
+        vram_label.clone()
     } else if !gpu_label.is_empty() {
-        format!("ComfyUI · {}", gpu_label)
+        format!("已连接 · {}", gpu_label)
     } else {
-        "ComfyUI 已连接".to_string()
+        "已连接".to_string()
     };
 
     let mut detail_parts = vec![format!("服务地址：{}", base)];

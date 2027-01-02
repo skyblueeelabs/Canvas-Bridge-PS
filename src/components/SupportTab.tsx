@@ -183,7 +183,7 @@ export const SupportTab: React.FC<SupportTabProps> = ({ onOpenWebsite, onGoLogs 
           </li>
           <li>
             <strong>只提供「手脚」，不提供 API：</strong>
-            软件内置了多家主流厂商与中转预设仅方便快速填写，但<strong>作者不提供、不代购、不售卖任何 API Key 或算力积分，也不设中转服务器与抽成</strong>；所有调用由本机直连你自备的云端 API 或本地 SD。
+            软件内置了多家主流厂商与中转预设仅方便快速填写，但<strong>作者不提供、不代购、不售卖任何 API Key 或算力积分，也不设中转服务器与抽成</strong>；所有调用由本机直连你自备的云端 API 或本地 SD WebUI / ComfyUI。
           </li>
         </ul>
 
@@ -292,7 +292,7 @@ export const SupportTab: React.FC<SupportTabProps> = ({ onOpenWebsite, onGoLogs 
           </div>
 
           <p className="support-cocreate-desc">
-            已按标准协议内置 17 家供应商预设与本地 SD WebUI / Forge，受限于账号与显卡环境尚未逐家全量实测。欢迎提交报错日志、新增平台适配、优化 UXP 桥接或界面体验！
+            已按标准协议内置 17 家供应商预设与本地引擎 SD WebUI / Forge、ComfyUI，受限于账号与显卡环境尚未逐家全量实测。欢迎提交报错日志、新增平台适配、优化 UXP 桥接或界面体验！
           </p>
 
           <div className="support-cocreate-actions">

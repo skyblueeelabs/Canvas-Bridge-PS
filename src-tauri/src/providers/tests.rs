@@ -593,6 +593,27 @@ async fn test_provider_balance_mock_e2e() {
                     "data": { "usd_exchange_rate": 7, "price": 7 }
                 }))
             }),
+        )
+        .route(
+            "/sdapi/v1/options",
+            get(|| async {
+                Json(json!({
+                    "sd_model_checkpoint": "juggernautXL_v9Rundiffusion.safetensors",
+                    "CLIP_stop_at_last_layers": 2
+                }))
+            }),
+        )
+        .route(
+            "/sdapi/v1/memory",
+            get(|| async {
+                Json(json!({
+                    "cuda:0": { "free": 6442450944.0, "total": 12884901888.0, "used": 6442450944.0, "active": 1073741824.0 }
+                }))
+            }),
+        )
+        .route(
+            "/sdapi/v1/queue-status",
+            get(|| async { Json(json!({ "queue_running": 1, "queue_pending": 2 })) }),
         );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -676,7 +697,7 @@ async fn test_provider_balance_mock_e2e() {
     assert!(relay.detail.contains("$16.50"));
     assert!(relay.detail.contains("汇率 1:7"));
 
-    // 6. Local SD WebUI
+    // 6. Local SD WebUI（真实探测 /options + /memory + /queue-status：当前模型、显存、队列）
     let sd = fetch_provider_balance(
         &http,
         &make_profile(ProviderProtocol::SdWebUi, "sdwebui", ""),
@@ -684,7 +705,10 @@ async fn test_provider_balance_mock_e2e() {
     .await
     .unwrap();
     assert!(sd.supported);
-    assert_eq!(sd.summary, "本地免费");
+    assert_eq!(sd.summary, "显存 6.0/12.0GB");
+    assert!(sd.detail.contains("模型：juggernautXL_v9Rundiffusion.safetensors"));
+    assert!(sd.detail.contains("设备：CUDA"));
+    assert!(sd.detail.contains("队列 3"));
 
     // 7. 小米 MiMo (按量计费 + Token Plan)
     let mimo = fetch_provider_balance(

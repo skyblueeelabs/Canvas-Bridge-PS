@@ -341,7 +341,7 @@ pub fn builtin_domestic_profiles() -> Vec<ProviderProfile> {
         },
         ProviderProfile {
             id: "profile-sd-webui".to_string(),
-            name: "本地 SD WebUI / Forge".to_string(),
+            name: "SD WebUI / Forge".to_string(),
             protocol: ProviderProtocol::SdWebUi,
             preset_tag: "sdwebui".to_string(),
             base_url: "http://127.0.0.1:7860".to_string(),

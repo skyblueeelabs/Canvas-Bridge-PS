@@ -13,6 +13,8 @@ import { ModelPicker } from "./ModelPicker";
 import {
   ProviderIcon,
   hostOf,
+  isLocalEngineProtocol,
+  localEngineLabel,
   resolveBrandTag,
   supplierAdaptationNote
 } from "./ProviderSelect";
@@ -49,7 +51,7 @@ function isProfileKeyReady(p: ProviderProfile): boolean {
 function templateShortName(tpl: ProviderTemplate): string {
   if (tpl.presetTag === "custom") return "自定义";
   if (tpl.presetTag === "comfyui") return "ComfyUI";
-  if (tpl.presetTag === "sdwebui") return "本地 SD";
+  if (tpl.presetTag === "sdwebui") return "SD WebUI";
   if (tpl.presetTag === "antdigital") return "蚂蚁数科";
   if (tpl.presetTag === "dashscope") return "百炼";
   if (tpl.presetTag === "ark") return "火山方舟";
@@ -112,8 +114,8 @@ function protocolLabel(proto: ProviderProtocol): string {
   if (proto === "open-ai-compat") return "OpenAI 兼容";
   if (proto === "gemini") return "Gemini 原生";
   if (proto === "running-hub") return "RunningHub";
-  if (proto === "comfy-ui") return "本地 ComfyUI";
-  return "本地 SD WebUI";
+  if (proto === "comfy-ui") return "ComfyUI";
+  return "SD WebUI";
 }
 
 interface ValidationErrors {
@@ -1069,7 +1071,7 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
 
                 {draft.protocol === "sd-web-ui" && (
                   <div className="sup-note-strip is-warn">
-                    本地 SD WebUI / Forge 启动需加 <code>--api</code>（默认{" "}
+                    SD WebUI / Forge 启动需加 <code>--api</code>（默认{" "}
                     <code>http://127.0.0.1:7860</code>），请求自动直连绕过代理。
                   </div>
                 )}
@@ -1094,7 +1096,9 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                 )}
 
                 {activeBalanceError && (
-                  <div className="sup-banner is-err">余额查询失败：{activeBalanceError}</div>
+                  <div className="sup-banner is-err">
+                    {isLocalEngineProtocol(savedEditingProfile?.protocol) ? "状态读取失败" : "余额查询失败"}：{activeBalanceError}
+                  </div>
                 )}
 
                 {activeBalance && !activeBalance.supported && (
@@ -1147,9 +1151,9 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                         <label htmlFor="sup-key-input">API Key</label>
                         <span className="sup-hint">
                           {draft.protocol === "sd-web-ui"
-                            ? "本地 SD 可留空（--api-auth 填 user:pass）"
+                            ? "SD WebUI 可留空（--api-auth 填 user:pass）"
                             : draft.protocol === "comfy-ui"
-                              ? "本地 ComfyUI 留空即可（远程反代可填 Token 或 user:pass）"
+                              ? "ComfyUI 留空即可（远程反代可填 Token 或 user:pass）"
                               : "可先留空保存 · 本机 DPAPI 加密"}
                         </span>
                       </div>
@@ -1284,8 +1288,8 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                           <option value="open-ai-compat">OpenAI 兼容</option>
                           <option value="gemini">Gemini 原生</option>
                           <option value="running-hub">RunningHub</option>
-                          <option value="comfy-ui">本地 ComfyUI</option>
-                          <option value="sd-web-ui">本地 SD WebUI</option>
+                          <option value="comfy-ui">ComfyUI</option>
+                          <option value="sd-web-ui">SD WebUI</option>
                         </select>
                       </div>
                     </details>
@@ -1356,8 +1360,8 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                             ? "该平台暂不支持 API 余额查询"
                             : !isEditingSaved
                               ? "请先保存后再查询余额"
-                              : savedEditingProfile?.protocol === "comfy-ui"
-                                ? activeBalance?.detail || "点击刷新 ComfyUI 显存与队列状态"
+                              : isLocalEngineProtocol(savedEditingProfile?.protocol)
+                                ? activeBalance?.detail || `点击刷新 ${localEngineLabel(savedEditingProfile?.protocol)} 显存与队列状态`
                                 : !savedEditingProfile?.apiKey.trim()
                                   ? "请先填写并保存 API Key 后再查余额"
                                   : activeBalance?.detail || "点击刷新账户余额"
@@ -1371,10 +1375,10 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                           : !canQueryBalance
                             ? "不支持查余额"
                             : activeBalance?.supported
-                              ? savedEditingProfile?.protocol === "comfy-ui"
+                              ? isLocalEngineProtocol(savedEditingProfile?.protocol)
                                 ? `${activeBalance.summary} ↻`
                                 : `余额 ${activeBalance.summary} ↻`
-                              : savedEditingProfile?.protocol === "comfy-ui"
+                              : isLocalEngineProtocol(savedEditingProfile?.protocol)
                                 ? "查显存 ↻"
                                 : "查余额 ↻"}
                       </button>

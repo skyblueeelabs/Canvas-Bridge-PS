@@ -2,11 +2,13 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
+use chrono::Utc;
 use reqwest::Client;
 use serde_json::{json, Value};
 
 use crate::models::{
-    GenerateRequest, ProviderProfile, SdLoraItem, SdLoraSelection, SdWebUiResources,
+    GenerateRequest, ProviderBalance, ProviderProfile, SdLoraItem, SdLoraSelection,
+    SdWebUiResources,
 };
 use crate::storage::AppStorage;
 
@@ -97,6 +99,135 @@ pub(super) async fn fetch_sd_webui_models(profile: &ProviderProfile) -> Result<V
         }
     }
     Ok(out)
+}
+
+/// 探测本地 SD WebUI / Forge 连通性，并汇总当前模型、显存与队列状态（服务于顶部状态胶囊与供应商页）
+pub async fn fetch_sd_webui_status(profile: &ProviderProfile) -> Result<ProviderBalance> {
+    let base = normalize_sd_webui_base(&profile.base_url);
+    let client = build_sd_webui_client(Duration::from_secs(10))?;
+    let api_key = profile.api_key.clone();
+    let checked_at = Utc::now().to_rfc3339();
+
+    let fetch = |path: &'static str| {
+        let client = client.clone();
+        let url = format!("{}{}", base, path);
+        let key = api_key.clone();
+        async move {
+            let resp = attach_sd_webui_auth(client.get(&url), &key).send().await;
+            match resp {
+                Ok(r) if r.status().is_success() => r
+                    .json::<Value>()
+                    .await
+                    .map_err(|e| format!("{} 返回非 JSON: {}", path, e)),
+                Ok(r) => Err(format!("{} 返回 HTTP {}", path, r.status().as_u16())),
+                Err(e) => Err(describe_reqwest_error(&e, Some(&url))),
+            }
+        }
+    };
+
+    let (options_r, memory_r, queue_r) = tokio::join!(
+        fetch("/sdapi/v1/options"),
+        fetch("/sdapi/v1/memory"),
+        fetch("/sdapi/v1/queue-status")
+    );
+
+    // /options 作为可达性探针：失败即视为未连接，给出可操作的提示
+    let options = options_r.map_err(|e| {
+        if e.contains("404") {
+            anyhow!(
+                "本地 SD WebUI 未开启 API 接口 (HTTP 404)：请在 webui-user.bat 的 COMMANDLINE_ARGS 中添加 --api 后重启"
+            )
+        } else {
+            anyhow!(
+                "无法连接本地 SD WebUI ({})：请确认已启动 WebUI / Forge 并在启动参数中添加 --api（{}）",
+                base,
+                e
+            )
+        }
+    })?;
+
+    let model = options
+        .get("sd_model_checkpoint")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate(s, 64))
+        .unwrap_or_default();
+
+    // 显存：优先 cuda:0 / xpu:0 / mps 等 GPU 条目；纯 CPU 部署没有显存信息，退而显示系统内存并如实标注
+    let mut device_label = String::new();
+    let mut vram_label = String::new();
+    if let Ok(memory) = memory_r {
+        let pick = memory.as_object().and_then(|m| {
+            m.iter()
+                .find(|(k, _)| k.starts_with("cuda:0") || k.starts_with("xpu:0") || k.as_str() == "mps")
+                .or_else(|| {
+                    m.iter().find(|(_, v)| {
+                        v.get("total").and_then(|t| t.as_f64()).unwrap_or(0.0) > 0.0
+                    })
+                })
+        });
+        if let Some((key, dev)) = pick {
+            let is_ram = key == "ram";
+            let total = dev.get("total").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let free = dev.get("free").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let used = dev
+                .get("used")
+                .and_then(|v| v.as_f64())
+                .unwrap_or((total - free).max(0.0));
+            if total > 0.0 {
+                let gb = 1024.0 * 1024.0 * 1024.0;
+                let noun = if is_ram { "内存" } else { "显存" };
+                vram_label = format!("{} {:.1}/{:.1}GB", noun, used.max(0.0) / gb, total / gb);
+                device_label = if is_ram {
+                    "CPU（未检测到独显显存）".to_string()
+                } else {
+                    match key.strip_prefix("cuda:") {
+                        Some("0") => "CUDA".to_string(),
+                        Some(idx) => format!("CUDA {}", idx),
+                        None => key.to_uppercase(),
+                    }
+                };
+            }
+        }
+    }
+
+    let queue_label = queue_r
+        .ok()
+        .and_then(|q| {
+            let running = q.get("queue_running").and_then(|v| v.as_u64()).unwrap_or(0);
+            let pending = q.get("queue_pending").and_then(|v| v.as_u64()).unwrap_or(0);
+            (running + pending > 0).then(|| format!("队列 {}", running + pending))
+        })
+        .unwrap_or_default();
+
+    // 胶囊空间有限且旁边已有 SD 图标与名称，summary 不加前缀，优先保证显存数字完整可见
+    let summary = if vram_label.is_empty() {
+        "已连接".to_string()
+    } else {
+        vram_label.clone()
+    };
+
+    let mut detail_parts = vec![format!("服务地址：{}", base)];
+    if !model.is_empty() {
+        detail_parts.push(format!("模型：{}", model));
+    }
+    if !device_label.is_empty() {
+        detail_parts.push(format!("设备：{}", device_label));
+    }
+    if !vram_label.is_empty() {
+        detail_parts.push(vram_label);
+    }
+    if !queue_label.is_empty() {
+        detail_parts.push(queue_label);
+    }
+
+    Ok(ProviderBalance {
+        supported: true,
+        summary,
+        detail: detail_parts.join(" · "),
+        checked_at,
+    })
 }
 
 /// 并发拉取本地 SD WebUI / Forge 的 LoRA、采样器、调度器、VAE 与放大算法资源

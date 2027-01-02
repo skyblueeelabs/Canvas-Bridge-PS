@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 use crate::models::{ProviderBalance, ProviderProfile, ProviderProtocol};
 
 use super::runninghub::{normalize_runninghub_origin, runninghub_host_header};
-use super::sd_webui::normalize_sd_webui_base;
 use super::truncate;
 
 pub(super) fn balance_origin(base_url: &str) -> String {
@@ -164,13 +163,7 @@ pub async fn fetch_provider_balance(
 ) -> Result<ProviderBalance> {
     let checked_at = Utc::now().to_rfc3339();
     if profile.protocol == ProviderProtocol::SdWebUi {
-        let base = normalize_sd_webui_base(&profile.base_url);
-        return Ok(ProviderBalance {
-            supported: true,
-            summary: "本地免费".to_string(),
-            detail: format!("本机部署 · {}", base),
-            checked_at,
-        });
+        return super::sd_webui::fetch_sd_webui_status(profile).await;
     }
     if profile.protocol == ProviderProtocol::ComfyUi {
         return super::comfyui::fetch_comfyui_status(client, profile).await;

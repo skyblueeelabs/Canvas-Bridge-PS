@@ -154,6 +154,15 @@ export const ComfyWorkflowModal: React.FC<ComfyWorkflowModalProps> = ({
   }, [openModal, workflows.length]);
 
   useEffect(() => {
+    if (!openModal) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [openModal, onClose]);
+
+  useEffect(() => {
     if (!draftJson || !catalog) return;
     const choices = primaryModelType(draftMapping) === "unet" ? catalog.unets : catalog.checkpoints;
     if (choices.length && !choices.includes(draftModel)) setDraftModel(choices[0]);
@@ -324,15 +333,15 @@ export const ComfyWorkflowModal: React.FC<ComfyWorkflowModalProps> = ({
 
   if (!openModal) return null;
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <section className="modal-card comfy-library-modal" onClick={(event) => event.stopPropagation()}>
+    <div className="modal-overlay" onMouseDown={onClose}>
+      <section className="modal-sheet modal-wide comfy-library-modal" onClick={(event) => event.stopPropagation()}>
         <header className="comfy-library-header">
           <div>
             <div className="comfy-console-eyebrow">WORKFLOW LIBRARY</div>
             <h2>ComfyUI 工作流管理</h2>
             <span>导入、检查模型依赖并调整自动识别的节点</span>
           </div>
-          <button type="button" className="btn btn-xs btn-ghost" onClick={onClose}>关闭</button>
+          <button type="button" className="btn btn-xs" onClick={onClose}>关闭</button>
         </header>
 
         <div className="comfy-library-body">
@@ -346,7 +355,12 @@ export const ComfyWorkflowModal: React.FC<ComfyWorkflowModalProps> = ({
                   <article className={`comfy-library-item ${active ? "is-selected" : ""}`} key={item.id}>
                     <button type="button" className="comfy-library-item-main" onClick={() => loadItem(item)}>
                       <strong title={item.name}>{item.name}</strong>
-                      <span><i className={item.mapping?.inputImage ? "is-edit" : "is-create"}>{kind}</i>{primaryModelRef(item.mapping) ? ` · ${primaryModelType(item.mapping) === "unet" ? "UNet" : "Checkpoint"}` : " · 未识别模型"}{(item.mapping?.referenceImage || item.mapping?.supportsMultiReference) && <b className="comfy-ref-support-badge">支持参考图合成</b>}{item.mapping?.maskImage && <b className="comfy-ref-support-badge">蒙版</b>}</span>
+                      <span title={item.description || undefined}>
+                        <i className={item.mapping?.inputImage ? "is-edit" : "is-create"}>{kind}</i>
+                        {primaryModelRef(item.mapping) ? ` · ${primaryModelType(item.mapping) === "unet" ? "UNet" : "Checkpoint"}` : " · 未识别模型"}
+                        {(item.mapping?.referenceImage || item.mapping?.supportsMultiReference) && " · 支持参考图"}
+                        {item.mapping?.maskImage && " · 蒙版"}
+                      </span>
                     </button>
                     <button type="button" className="comfy-library-use" onClick={() => { loadItem(item); onWorkflowsChanged(workflows, item.name); }}>使用</button>
                   </article>

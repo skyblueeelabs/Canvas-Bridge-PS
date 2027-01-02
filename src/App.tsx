@@ -10,7 +10,9 @@ import { MultiCompareModal } from "./components/MultiCompareModal";
 import {
   ProviderSelect,
   ProviderIcon,
-  hostOf
+  hostOf,
+  isLocalEngineProtocol,
+  localEngineLabel
 } from "./components/ProviderSelect";
 import { LogPanel } from "./components/LogPanel";
 import { OutputWorkbench } from "./components/OutputWorkbench";
@@ -82,6 +84,15 @@ function comfyPrimaryModelRef(workflow: ComfyWorkflowItem | null) {
   if (!workflow) return null;
   const type = comfyPrimaryModelType(workflow);
   return workflow.mapping.primaryModel || (type === "unet" ? workflow.mapping.unet : workflow.mapping.checkpoint || workflow.mapping.unet) || null;
+}
+
+/** 从本地引擎余额 summary（形如「显存 9.1/12GB」）解析已用比例，解析失败返回 null */
+function localVramRatio(summary: string): number | null {
+  const match = /(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)\s*GB/i.exec(summary);
+  if (!match) return null;
+  const total = Number(match[2]);
+  if (!(total > 0)) return null;
+  return Math.min(1, Math.max(0, Number(match[1]) / total));
 }
 
 function dockLabel(mode: DockMode): string {
@@ -428,6 +439,14 @@ export const App: React.FC = () => {
         setPluginStatus(pluginSt);
         setAppDataInfo(dataInfo);
         setAppVersion(ver);
+        // 本地引擎的显存 / 队列是实时指标，不跨会话沿用缓存（也顺手清掉旧版写死的「本地免费」），交给随后的静默探测刷新
+        setBalances((prev) => {
+          const localIds = new Set(
+            s.profiles.filter((x) => isLocalEngineProtocol(x.protocol)).map((x) => x.id)
+          );
+          const kept = Object.entries(prev).filter(([id]) => !localIds.has(id));
+          return kept.length === Object.keys(prev).length ? prev : Object.fromEntries(kept);
+        });
         bridgeConnectedRef.current = st.connected;
         prevPsFoundRef.current = st.psWindowFound;
         if (s.autoLaunchPs && !st.psWindowFound && !autoLaunchTriedRef.current) {
@@ -770,6 +789,9 @@ export const App: React.FC = () => {
   comfyReferenceUploadDisabledRef.current = comfyReferenceUploadDisabled;
   const isComfyReferenceWorkflow =
     activeProfile?.protocol === "comfy-ui" && comfySupportsReferences;
+  // 图生图 / 指令修图工作流必须先有 PS 输入图；文生图工作流则可抓可不抓
+  const comfyNeedsCapture =
+    activeProfile?.protocol === "comfy-ui" && !!activeComfyWorkflow?.mapping.inputImage;
 
   useEffect(() => {
     activeProfileRef.current = activeProfile;
@@ -890,7 +912,7 @@ export const App: React.FC = () => {
       const res = await api.queryProviderBalance(prof);
       if (res.supported) {
         setBalances((prev) => ({ ...prev, [prof.id]: res }));
-        saveCachedBalance(prof.id, res);
+        if (!isLocalEngineProtocol(prof.protocol)) saveCachedBalance(prof.id, res);
       } else {
         // 静默后台刷新若曾确认该渠道支持余额（例如已有缓存余额），不覆写为不支持，避免偶发抖动导致误报
         setBalances((prev) => {
@@ -904,7 +926,9 @@ export const App: React.FC = () => {
       if (!silent) {
         if (res.supported) {
           showToast(
-            `${prof.name} 余额：${res.summary}${res.detail ? `（${res.detail}）` : ""}`,
+            isLocalEngineProtocol(prof.protocol)
+              ? `${prof.name} · ${res.summary}${res.detail ? `（${res.detail}）` : ""}`
+              : `${prof.name} 余额：${res.summary}${res.detail ? `（${res.detail}）` : ""}`,
             "ok",
             undefined,
             false
@@ -933,7 +957,7 @@ export const App: React.FC = () => {
       setSdResources(res);
       if (!silent) {
         showToast(
-          `已同步本地 SD 资源：LoRA ${res.loras.length} · 采样器 ${res.samplers.length} · VAE ${res.vaes.length}`,
+          `已同步 SD WebUI 资源：LoRA ${res.loras.length} · 采样器 ${res.samplers.length} · VAE ${res.vaes.length}`,
           "ok",
           undefined,
           false
@@ -1356,14 +1380,14 @@ export const App: React.FC = () => {
     if (count <= 1) {
       if (activeProfile.protocol === "sd-web-ui") {
         if (!activeProfile.baseUrl.trim()) {
-          showToast("本地 SD 尚未填写接口地址（如 http://127.0.0.1:7860）", "err");
+          showToast("SD WebUI 尚未填写接口地址（如 http://127.0.0.1:7860）", "err");
           setEditingProfileId(activeProfile.id);
           setTab("suppliers");
           return;
         }
       } else if (activeProfile.protocol === "comfy-ui") {
         if (!activeProfile.baseUrl.trim()) {
-          showToast("本地 ComfyUI 尚未填写接口地址（如 http://127.0.0.1:8188）", "err");
+          showToast("ComfyUI 尚未填写接口地址（如 http://127.0.0.1:8188）", "err");
           setEditingProfileId(activeProfile.id);
           setTab("suppliers");
           return;
@@ -1395,7 +1419,7 @@ export const App: React.FC = () => {
       const prof = settings?.profiles.find((p) => p.id === sel.profileId) || activeProfile;
       if (prof.protocol === "sd-web-ui") {
         if (!prof.baseUrl.trim()) {
-          showToast(`第 ${i + 1} 张：本地 SD「${prof.name}」未填写接口地址`, "err");
+          showToast(`第 ${i + 1} 张：SD WebUI「${prof.name}」未填写接口地址`, "err");
           setEditingProfileId(prof.id);
           setTab("suppliers");
           return;
@@ -1404,7 +1428,7 @@ export const App: React.FC = () => {
       }
       if (prof.protocol === "comfy-ui") {
         if (!prof.baseUrl.trim()) {
-          showToast(`第 ${i + 1} 张：本地 ComfyUI「${prof.name}」未填写接口地址`, "err");
+          showToast(`第 ${i + 1} 张：ComfyUI「${prof.name}」未填写接口地址`, "err");
           setEditingProfileId(prof.id);
           setTab("suppliers");
           return;
@@ -3034,8 +3058,12 @@ export const App: React.FC = () => {
                       const err = balanceErrors[prof.id];
                       const webUrl = (prof.websiteUrl || "").trim();
                       const isSupportedResult = canQuery && (!bal || bal.supported);
+                      // 本地引擎（ComfyUI / SD WebUI）的「余额」实际是显存 / 队列状态，文案与配色单独处理
+                      const isLocal = isLocalEngineProtocol(prof.protocol);
+                      const vramRatio = isLocal && bal?.supported ? localVramRatio(bal.summary) : null;
+                      const vramLevel = vramRatio == null ? "" : vramRatio >= 0.9 ? "is-hot" : vramRatio >= 0.75 ? "is-warn" : "";
                       const tooltipLines = [`${roleName} · ${prof.name}`];
-                      if (busy) tooltipLines.push("正在查询余额…");
+                      if (busy) tooltipLines.push(isLocal ? "正在读取显存与队列状态…" : "正在查询余额…");
                       else if (!canQuery || (bal && !bal.supported))
                         tooltipLines.push(
                           !canQuery
@@ -3044,18 +3072,19 @@ export const App: React.FC = () => {
                         );
                       else if (!hasKeyOrLocal) tooltipLines.push("填写 API Key 后可查询余额");
                       else if (err) {
-                        if (bal?.supported) tooltipLines.push(`上次余额：${bal.summary}`);
-                        tooltipLines.push(`本次刷新失败：${err}`);
+                        // 本地引擎的显存是实时值，探测失败时不沿用旧值，直接提示未连接
+                        if (bal?.supported && !isLocal) tooltipLines.push(`上次余额：${bal.summary}`);
+                        tooltipLines.push(`本次读取失败：${err}`);
                         tooltipLines.push("点击右侧 ↻ 重试");
                       } else if (bal) {
-                        tooltipLines.push(`余额：${bal.summary}`);
+                        tooltipLines.push(isLocal ? bal.summary : `余额：${bal.summary}`);
                         if (bal.detail) tooltipLines.push(bal.detail);
-                      } else tooltipLines.push("点击右侧 ↻ 查询余额");
+                      } else tooltipLines.push(isLocal ? "点击右侧 ↻ 读取显存与队列状态" : "点击右侧 ↻ 查询余额");
 
                       return (
                         <div
                           key={key}
-                          className={`balance-pill tone-${tone}`}
+                          className={`balance-pill tone-${tone}${isLocal ? " is-local" : ""}`}
                           title={tooltipLines.join("\n")}
                         >
                           <ProviderIcon profile={prof} size={14} />
@@ -3066,24 +3095,35 @@ export const App: React.FC = () => {
                               <span className="balance-muted">—</span>
                             ) : !hasKeyOrLocal ? (
                               <span className="balance-muted">未填 Key</span>
-                            ) : err && bal?.supported ? (
+                            ) : err && bal?.supported && !isLocal ? (
                               <span className="balance-value">{bal.summary}</span>
                             ) : err ? (
-                              <span className="balance-err">查询失败</span>
+                              <span className="balance-err">{isLocal ? "未连接" : "查询失败"}</span>
                             ) : bal && !bal.supported ? (
                               <span className="balance-muted">—</span>
                             ) : bal ? (
-                              <span className="balance-value">{bal.summary}</span>
+                              <span className={`balance-value ${vramLevel}`}>{bal.summary}</span>
                             ) : (
                               <span className="balance-muted">—</span>
                             )}
                           </span>
+                          {vramRatio != null && (
+                            <span
+                              className={`balance-vram-fill ${vramLevel}`}
+                              style={{ width: `${Math.round(vramRatio * 100)}%` }}
+                              aria-hidden="true"
+                            />
+                          )}
                           <span className="balance-pill-ops">
                             {webUrl && (
                               <button
                                 type="button"
-                                className="balance-mini-btn"
-                                title={`前往 ${prof.name} 官网 / 充值：${webUrl}`}
+                                className="balance-mini-btn is-link"
+                                title={
+                                  isLocal
+                                    ? `打开 ${localEngineLabel(prof.protocol)} 网页界面：${webUrl}`
+                                    : `前往 ${prof.name} 官网 / 充值：${webUrl}`
+                                }
                                 onClick={() => handleOpenWebsite(webUrl)}
                               >
                                 {isSupportedResult ? "↗" : "官网↗"}
@@ -3097,7 +3137,9 @@ export const App: React.FC = () => {
                                 title={
                                   !hasKeyOrLocal
                                     ? `请先填写 ${prof.name} 的 API Key`
-                                    : `刷新 ${prof.name} 余额`
+                                    : isLocal
+                                      ? `刷新 ${prof.name} 显存与队列状态`
+                                      : `刷新 ${prof.name} 余额`
                                 }
                                 onClick={() => handleQueryBalance(prof, false)}
                               >
@@ -3120,13 +3162,38 @@ export const App: React.FC = () => {
                   onManage={() => setTab("suppliers")}
                 />
                 {activeProfile?.protocol === "comfy-ui" ? (
-                  <div className="comfy-provider-summary">
-                    <span className="status-dot is-online" />
-                    <span>本机工作流与模型在下方工作台选择</span>
-                    <span className="comfy-provider-count">
-                      {comfyCatalogLoading ? "读取模型…" : `${comfyCatalog?.checkpoints.length || 0} Checkpoint`}
-                    </span>
-                  </div>
+                  <>
+                    <select
+                      className="comfy-select ai-bar-workflow"
+                      value={activeComfyWorkflow?.id || ""}
+                      disabled={!comfyWorkflows.length}
+                      title={
+                        activeComfyWorkflow
+                          ? `当前工作流：${activeComfyWorkflow.name}${activeComfyWorkflow.description ? `\n${activeComfyWorkflow.description}` : ""}`
+                          : "暂无工作流，请在下方「管理工作流」中导入"
+                      }
+                      onChange={(event) => {
+                        const next = comfyWorkflows.find((item) => item.id === event.target.value);
+                        if (next) handleSelectModel(next.name, activeProfile.id);
+                      }}
+                    >
+                      {!comfyWorkflows.length && <option value="">暂无工作流</option>}
+                      {comfyWorkflows.map((item) => (
+                        <option key={item.id} value={item.id} title={item.name}>
+                          {item.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-icon"
+                      title="重新读取本机 ComfyUI 已安装的模型"
+                      disabled={comfyCatalogLoading}
+                      onClick={() => void requestComfyCatalog(activeProfile)}
+                    >
+                      {comfyCatalogLoading ? "…" : "↻"}
+                    </button>
+                  </>
                 ) : (
                   <>
                     <ModelPicker
@@ -3136,7 +3203,7 @@ export const App: React.FC = () => {
                       imageModels={activeProfile?.imageModels || []}
                       allModels={activeProfile?.allModels || []}
                       loading={imageBusy}
-                      placeholder={activeProfile?.protocol === "sd-web-ui" ? "默认用 SD 当前模型（点 ↻ 拉取）" : undefined}
+                      placeholder={activeProfile?.protocol === "sd-web-ui" ? "WebUI 当前模型" : undefined}
                       onSelect={(m) => handleSelectModel(m, activeProfile?.id)}
                       onManualAdd={(m) =>
                         activeProfile && handleAddManualModel(activeProfile.id, m, "image", true)
@@ -3205,8 +3272,24 @@ export const App: React.FC = () => {
               }}
             >
               <div className="row between mb-6">
-                <span className="label">
-                  {isComfyReferenceWorkflow ? "图1 · PS 主图" : "画布输入"} {capture ? `(${capture.isSelection ? "选区" : "整图"} ${capture.width}×${capture.height})` : "（可选，不抓则为文生图）"}
+                <span
+                  className="label"
+                  title={
+                    isComfyReferenceWorkflow
+                      ? "图1 = Photoshop 选区 / 画布，作为主图输入；参考图为图2、图3…，可在提示词中直接用「图1」「图2」指代"
+                      : comfyNeedsCapture
+                        ? "当前是图生图 / 指令修图工作流，需要先捕获 Photoshop 选区或画布作为输入图"
+                        : capture
+                          ? undefined
+                          : "可选：不捕获则按文生图生成；捕获选区后按选区坐标精准回贴"
+                  }
+                >
+                  {isComfyReferenceWorkflow ? "图1 · PS 主图" : "画布输入"}
+                  {capture
+                    ? ` (${capture.isSelection ? "选区" : "整图"} ${capture.width}×${capture.height})`
+                    : isComfyReferenceWorkflow || comfyNeedsCapture
+                      ? ""
+                      : "（可选）"}
                 </span>
                 <div className="row gap-4">
                   <input
@@ -3226,7 +3309,13 @@ export const App: React.FC = () => {
                     className="btn btn-xs"
                     disabled={comfyReferenceUploadDisabled}
                     onClick={() => fileInputRef.current?.click()}
-                    title={comfyReferenceUploadDisabled ? "当前 ComfyUI 工作流不支持参考图合成" : "添加本地参考图（最多 5 张），或直接按 Ctrl+V 粘贴剪贴板图片"}
+                    title={
+                      comfyReferenceUploadDisabled
+                        ? "当前 ComfyUI 工作流未绑定参考图节点，不支持参考图"
+                        : isComfyReferenceWorkflow
+                          ? "添加参考图（最多 5 张），依次为图2、图3…；提示词里可直接写「图2」。也支持 Ctrl+V 粘贴或拖入"
+                          : "添加本地参考图（最多 5 张），或直接按 Ctrl+V 粘贴剪贴板图片"
+                    }
                   >
                     ＋ {isComfyReferenceWorkflow ? "图2+ 参考图" : "参考图"}
                   </button>
@@ -3277,19 +3366,14 @@ export const App: React.FC = () => {
                   onClick={() => handleCapture("auto")}
                 >
                   <strong>{busyCapture ? "正在从 Photoshop 捕获..." : "点击一键捕获 PS 当前选区 / 整图"}</strong>
-                  <span>有选区时自动按选区坐标抓取并支持精准回贴</span>
+                  <span>
+                    {isComfyReferenceWorkflow
+                      ? "图1 = PS 选区；参考图为图2、图3…，提示词里可直接写「让图1人物穿上图2的外套」"
+                      : comfyNeedsCapture
+                        ? "当前图生图工作流需要先捕获选区或画布作为输入图"
+                        : "有选区时自动按选区坐标抓取并支持精准回贴"}
+                  </span>
                 </button>
-              )}
-
-              {isComfyReferenceWorkflow && (
-                <div className="comfy-ref-hint">
-                  提示词可用「图1」指代 PS 选区、「图2」指代参考图，例如：让图1人物穿上图2的外套。
-                </div>
-              )}
-              {comfyReferenceUploadDisabled && (
-                <div className="comfy-ref-hint is-muted">
-                  当前工作流不支持参考图合成；请选择支持参考图的 ComfyUI 工作流后再添加。
-                </div>
               )}
 
               {/* Reference thumbnails */}
@@ -3588,13 +3672,14 @@ export const App: React.FC = () => {
                     ...(mapping?.clip1 ? [{ nodeId: mapping.clip1.nodeId, field: mapping.clip1.field, modelType: "clip" as const, modelName: comfyMappedString(wf, mapping.clip1) }] : []),
                     ...(mapping?.clip2 ? [{ nodeId: mapping.clip2.nodeId, field: mapping.clip2.field, modelType: "clip" as const, modelName: comfyMappedString(wf, mapping.clip2) }] : [])
                   ];
-                  for (const loader of loaders) {
+                  // 仅在模型目录已读取时才判断缺失，避免加载中误报
+                  if (comfyCatalog) for (const loader of loaders) {
                     const isPrimary = loader.nodeId === primaryRef?.nodeId && loader.field === primaryRef?.field;
                     const name = isPrimary ? comfyModelOverride : loader.modelName;
-                    const choices = loader.modelType === "checkpoint" ? comfyCatalog?.checkpoints || [] : loader.modelType === "unet" ? comfyCatalog?.unets || [] : loader.modelType === "vae" ? comfyCatalog?.vaes || [] : comfyCatalog?.clips || [];
+                    const choices = loader.modelType === "checkpoint" ? comfyCatalog.checkpoints : loader.modelType === "unet" ? comfyCatalog.unets : loader.modelType === "vae" ? comfyCatalog.vaes : comfyCatalog.clips;
                     if ((name && !choices.includes(name)) || (isPrimary && !name)) {
-                      const label = loader.modelType === "unet" ? "UNET" : loader.modelType === "vae" ? "VAE" : loader.modelType === "clip" ? "CLIP" : "Checkpoint";
-                      missing.push(`${label} (${name || "未选择"})`);
+                      const label = loader.modelType === "unet" ? "UNet" : loader.modelType === "vae" ? "VAE" : loader.modelType === "clip" ? "CLIP" : "Checkpoint";
+                      missing.push(`${label}${name ? ` · ${name}` : " 未选择"}`);
                     }
                   }
                   const lightning = /lightning|turbo|lcm|schnell/i.test(comfyModelOverride);
@@ -3602,124 +3687,109 @@ export const App: React.FC = () => {
                   const txt2imgTarget = isImg2Img
                     ? null
                     : comfyWorkflows.find((item) => !!item.mapping.inputImage);
+                  const modelKindLabel = primaryType === "unet" ? "UNet" : "Checkpoint";
+                  // 只保留一条最需要用户注意的状态，避免提示堆叠
+                  let status: { tone: "warn" | "muted"; text: string; title?: string } | null = null;
+                  if (!wf) {
+                    status = { tone: "muted", text: "正在初始化内置模板…" };
+                  } else if (comfyCatalogLoading && !comfyCatalog) {
+                    status = { tone: "muted", text: "正在读取 ComfyUI 模型目录…" };
+                  } else if (comfyCatalog && !modelChoices.length) {
+                    status = { tone: "warn", text: `本机没有可用的 ${modelKindLabel}，请确认 ComfyUI 已启动并安装模型` };
+                  } else if (!comfyCatalog) {
+                    status = { tone: "warn", text: "未能读取 ComfyUI 模型目录，请确认服务已启动后点上方 ↻ 重试" };
+                  } else if (missing.length > 0) {
+                    status = { tone: "warn", text: `缺少：${missing.join("、")}`, title: "请安装这些模型文件，或在「管理工作流」里改绑本机已有的模型" };
+                  } else if (isImg2Img && !capture) {
+                    status = { tone: "warn", text: `先捕获 PS 选区或画布，再运行这套${isContextEdit ? "指令修图" : "图生图"}工作流` };
+                  }
+                  const showParams = !!wf && !!(mapping?.denoise || mapping?.steps || mapping?.cfg || mapping?.seed || mapping?.negativePrompt);
                   return (
-                    <section className="comfy-console-card">
-                      <div className="comfy-console-head">
-                        <div>
-                          <div className="comfy-console-eyebrow">本机生成引擎</div>
-                          <strong>ComfyUI 工作台</strong>
-                          <span className="comfy-console-count">{comfyWorkflows.length} 个工作流</span>
-                        </div>
-                        <div className="row gap-4">
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-ghost"
-                            title="刷新本机已安装模型"
-                            disabled={comfyCatalogLoading}
-                            onClick={() => void requestComfyCatalog(activeProfile)}
-                          >
-                            {comfyCatalogLoading ? "读取中…" : "↻ 刷新模型"}
-                          </button>
-                          <button type="button" className="btn btn-xs btn-primary" onClick={() => setComfyModalOpen(true)}>
-                            管理工作流
-                          </button>
-                        </div>
+                    <div className="comfy-params-box">
+                      <div className="comfy-params-head">
+                        <span className="comfy-params-title">
+                          {wf && (
+                            <span
+                              className={`comfy-type-pill ${isImg2Img ? "is-edit" : "is-create"}`}
+                              title={
+                                isContextEdit
+                                  ? "指令修图：直接用中文描述要改的内容，主体与构图会自动保留"
+                                  : isImg2Img
+                                    ? "图生图：以 PS 选区 / 画布为底图，按重绘幅度重新绘制"
+                                    : "文生图：仅凭提示词生成新图"
+                              }
+                            >
+                              {isContextEdit ? "指令修图" : isImg2Img ? "图生图" : "文生图"}
+                            </span>
+                          )}
+                          {primaryType && <span className="comfy-model-label">{modelKindLabel}</span>}
+                        </span>
+                        <button type="button" className="btn btn-xs btn-ghost" onClick={() => setComfyModalOpen(true)}>
+                          管理工作流
+                        </button>
                       </div>
                       {!wf ? (
-                        <div className="comfy-status-line is-warning">正在初始化内置模板；也可从「管理工作流」导入 API JSON 或 PNG。</div>
+                        <div className={`comfy-status-line is-${status?.tone || "muted"}`}>{status?.text}</div>
                       ) : (
                         <>
-                          <div className="comfy-core-grid">
-                            <label className="comfy-control-field">
-                              <span>工作流</span>
-                              <select
-                                className="comfy-select"
-                                value={wf.id}
-                                title={wf.name}
-                                onChange={(event) => {
-                                  const next = comfyWorkflows.find((item) => item.id === event.target.value);
-                                  if (next) handleSelectModel(next.name, activeProfile.id);
-                                }}
-                              >
-                                {comfyWorkflows.map((item) => <option key={item.id} value={item.id} title={item.name}>{item.name}</option>)}
-                              </select>
-                            </label>
-                            <label className="comfy-control-field">
-                              <span>{primaryType === "unet" ? "底座 UNet" : "底座 Checkpoint"}</span>
-                              <select
-                                className="comfy-select"
-                                value={comfyModelOverride}
-                                title={comfyModelOverride || "未选择模型"}
-                                disabled={!modelChoices.length || comfyCatalogLoading}
-                                onChange={(event) => setComfyModelOverride(event.target.value)}
-                              >
-                                {!modelChoices.length && <option value="">本机没有可用模型</option>}
-                                {modelChoices.map((name) => <option key={name} value={name} title={name}>{name}</option>)}
-                              </select>
-                            </label>
-                          </div>
-                          <div className="comfy-workflow-badges">
-                            <span className={`comfy-type-pill ${isImg2Img ? "is-edit" : "is-create"}`}>{isContextEdit ? "指令修图" : isImg2Img ? "图生图" : "文生图"}</span>
-                            {mapping?.positivePrompt && <span className="comfy-mapping-pill">正向提示词已绑定</span>}
-                            {mapping?.negativePrompt && <span className="comfy-mapping-pill">负向提示词已绑定</span>}
-                            {mapping?.steps && <span className="comfy-mapping-pill">步数</span>}
-                            {mapping?.cfg && <span className="comfy-mapping-pill">CFG</span>}
-                            {mapping?.inputImage && <span className="comfy-mapping-pill">PS 图像输入</span>}
-                          </div>
-                          {mapping?.maskImage && (
-                            <div className="comfy-mapping-badges">
-                              <span className="comfy-badge is-on">蒙版 ✓</span>
-                            </div>
-                          )}
-                          {comfyCatalogLoading ? (
-                            <div className="comfy-status-line">正在读取 ComfyUI 模型目录…</div>
-                          ) : !comfyCatalog || !modelChoices.length ? (
-                            <div className="comfy-status-line is-warning">未发现可用的 {primaryType === "unet" ? "UNet" : "Checkpoint"}。请确认 ComfyUI 已启动并安装模型。</div>
-                          ) : missing.length > 0 ? (
-                            <div className="comfy-status-line is-warning" title={missing.join("、")}>当前工作流缺少：{missing.join("、")}。请安装这些文件或切换到 SDXL 工作流。</div>
-                          ) : (
-                            <div className="comfy-status-line is-ready">已连接 · 当前模型可用</div>
-                          )}
-                          {isImg2Img && !capture && (
-                            <div className="comfy-status-line is-warning">先捕获 Photoshop 选区或画布，再运行这套{isContextEdit ? "指令修图" : "图生图"}工作流。</div>
-                          )}
-                          {isContextEdit && (
-                            <div className="comfy-switch-hint">上下文指令修图：直接用中文描述要修改的内容，自动保留主体与构图。</div>
-                          )}
-                          {txt2imgTarget && capture && (
-                            <div className="comfy-switch-hint">
-                              已捕获 PS 选区；当前为文生图工作流。<button type="button" onClick={() => handleSelectModel(txt2imgTarget.name, activeProfile.id)}>切换到「{txt2imgTarget.name}」</button>
-                            </div>
+                          {primaryType && (
+                            <select
+                              className="comfy-select"
+                              value={comfyModelOverride}
+                              title={comfyModelOverride ? `${modelKindLabel}：${comfyModelOverride}` : "未选择模型"}
+                              disabled={!modelChoices.length || comfyCatalogLoading}
+                              onChange={(event) => setComfyModelOverride(event.target.value)}
+                            >
+                              {!modelChoices.length && <option value="">{comfyCatalogLoading ? "读取模型中…" : "本机没有可用模型"}</option>}
+                              {modelChoices.map((name) => <option key={name} value={name} title={name}>{name}</option>)}
+                            </select>
                           )}
                           {canApplyFast && (
                             <button type="button" className="comfy-fast-pill" onClick={() => { setSdSteps(6); setSdCfgScale(2); setComfyStepsTouched(true); setComfyCfgTouched(true); }}>
-                              ⚡ 检测到极速模型：应用 6 步 / CFG 2.0
+                              ⚡ 极速模型：一键应用 6 步 / CFG 2.0
                             </button>
                           )}
-                          <div className="comfy-parameter-grid">
-                            {mapping?.denoise && isImg2Img && capture && (
-                              <label className="comfy-denoise-control">
-                                <span><b>重绘幅度</b><strong>{sdDenoising.toFixed(2)}</strong></span>
-                                <input type="range" min={0.05} max={1} step={0.01} value={sdDenoising} onChange={(event) => setSdDenoising(Number(event.target.value))} />
-                                <small>低值保留原图，数值越高改动越大</small>
-                              </label>
-                            )}
-                            {mapping?.steps && (
-                              <label className="comfy-small-control"><span>步数</span><input className="input input-xs" type="number" min={1} max={150} value={sdSteps} onChange={(event) => { setComfyStepsTouched(true); setSdSteps(Math.max(1, Math.min(150, Number(event.target.value) || 1))); }} /></label>
-                            )}
-                            {mapping?.cfg && (
-                              <label className="comfy-small-control"><span>引导 CFG</span><input className="input input-xs" type="number" min={0} max={30} step={0.1} value={sdCfgScale} onChange={(event) => { setComfyCfgTouched(true); setSdCfgScale(Math.max(0, Math.min(30, Number(event.target.value) || 0))); }} /></label>
-                            )}
-                            {mapping?.seed && (
-                              <label className="comfy-seed-control"><span>随机种子</span><div><input className="input input-xs" type="number" value={sdSeed} onChange={(event) => setSdSeed(Number(event.target.value))} /><button type="button" className="btn btn-xs btn-ghost" title="随机 / 固定切换" onClick={() => setSdSeed(sdSeed < 0 ? Math.floor(Math.random() * 2 ** 32) : -1)}>{sdSeed < 0 ? "⚄ 随机" : "🔒 固定"}</button><button type="button" className="btn btn-xs btn-ghost" title="掷一个新种子" onClick={() => setSdSeed(Math.floor(Math.random() * 2 ** 32))}>🎲</button></div></label>
-                            )}
-                          </div>
-                          {mapping?.negativePrompt && (
-                            <label className="comfy-negative-control"><span>负向提示词</span><input className="input input-xs" value={sdNegativePrompt} placeholder="留空时保留工作流中的默认内容" onChange={(event) => setSdNegativePrompt(event.target.value)} /></label>
+                          {showParams && (
+                            <div className="comfy-parameter-grid">
+                              {mapping?.denoise && isImg2Img && capture && (
+                                <label className="comfy-denoise-control">
+                                  <span><b>重绘幅度</b><strong>{sdDenoising.toFixed(2)}</strong></span>
+                                  <input type="range" min={0.05} max={1} step={0.01} value={sdDenoising} onChange={(event) => setSdDenoising(Number(event.target.value))} />
+                                </label>
+                              )}
+                              {mapping?.steps && (
+                                <label className="comfy-small-control"><span>步数</span><input className="input input-xs" type="number" min={1} max={150} value={sdSteps} onChange={(event) => { setComfyStepsTouched(true); setSdSteps(Math.max(1, Math.min(150, Number(event.target.value) || 1))); }} /></label>
+                              )}
+                              {mapping?.cfg && (
+                                <label className="comfy-small-control"><span>引导 CFG</span><input className="input input-xs" type="number" min={0} max={30} step={0.1} value={sdCfgScale} onChange={(event) => { setComfyCfgTouched(true); setSdCfgScale(Math.max(0, Math.min(30, Number(event.target.value) || 0))); }} /></label>
+                              )}
+                              {mapping?.seed && (
+                                <label className="comfy-seed-control">
+                                  <span>种子</span>
+                                  <div>
+                                    <input className="input input-xs" type="number" value={sdSeed} title={sdSeed < 0 ? "每次随机（-1）" : `固定种子 ${sdSeed}，可复现画面`} onChange={(event) => setSdSeed(Number(event.target.value))} />
+                                    <button type="button" className={`btn btn-xs ${sdSeed < 0 ? "btn-tint" : "btn-ghost"}`} title={sdSeed < 0 ? "当前每次随机，点击改为固定种子" : "当前固定种子，点击改回每次随机"} onClick={() => setSdSeed(sdSeed < 0 ? Math.floor(Math.random() * 2 ** 32) : -1)}>{sdSeed < 0 ? "随机" : "固定"}</button>
+                                    <button type="button" className="btn btn-xs btn-ghost" title="掷一个新的固定种子" onClick={() => setSdSeed(Math.floor(Math.random() * 2 ** 32))}>🎲</button>
+                                  </div>
+                                </label>
+                              )}
+                              {mapping?.negativePrompt && (
+                                <input className="input input-xs comfy-negative-input" value={sdNegativePrompt} placeholder="负向提示词（留空则用工作流默认）" onChange={(event) => setSdNegativePrompt(event.target.value)} />
+                              )}
+                            </div>
+                          )}
+                          {txt2imgTarget && capture && (
+                            <div className="comfy-switch-hint">
+                              已捕获选区，但当前是文生图工作流
+                              <button type="button" onClick={() => handleSelectModel(txt2imgTarget.name, activeProfile.id)}>切到「{txt2imgTarget.name}」</button>
+                            </div>
+                          )}
+                          {status && (
+                            <div className={`comfy-status-line is-${status.tone}`} title={status.title}>{status.text}</div>
                           )}
                         </>
                       )}
-                    </section>
+                    </div>
                   );
                 })()}
 
@@ -3750,12 +3820,33 @@ export const App: React.FC = () => {
                       ? sdResources.upscalers
                       : ["Latent", "R-ESRGAN 4x+", "R-ESRGAN 4x+ Anime6B", "ESRGAN_4x"];
                   const availableLoras = sdResources?.loras || [];
+                  // 有 PS 捕获图 → 图生图（重绘幅度 / 缩放模式生效）；没有 → 文生图（Hires.fix 生效）
+                  const isImg2Img = !!capture;
+                  // 只保留一条最需要用户注意的状态：资源读取失败时给出可操作提示
+                  let status: { tone: "warn" | "muted"; text: string } | null = null;
+                  if (!sdResources) {
+                    status = sdResourcesLoading
+                      ? { tone: "muted", text: "正在读取 WebUI 资源…" }
+                      : { tone: "warn", text: "未能读取 WebUI 资源：请确认已以 --api 启动，然后点右上角 ↻ 同步" };
+                  }
 
                   return (
                     <div className="sd-params-box">
                       <div className="sd-params-head">
                         <span className="sd-params-title">
-                          本地 SD 参数
+                          <span
+                            className={`sd-mode-pill ${isImg2Img ? "is-edit" : "is-create"}`}
+                            title={
+                              isImg2Img
+                                ? "已捕获 PS 选区 / 画布：以此为底图按重绘幅度重绘，回贴时贴合选区"
+                                : "未捕获画布：仅凭提示词生成新图，可开启高清修复"
+                            }
+                          >
+                            {isImg2Img ? "图生图" : "文生图"}
+                          </span>
+                          <span className="sd-title-name" title={activeProfile.name}>
+                            SD WebUI
+                          </span>
                           {sdLoras.length > 0 && (
                             <span className="sd-lora-count-badge">LoRA ×{sdLoras.length}</span>
                           )}
@@ -3768,7 +3859,13 @@ export const App: React.FC = () => {
                             title={`从 ${hostOf(activeProfile.baseUrl)} 拉取本机已安装的 LoRA / 采样器 / 调度器 / VAE / 放大算法`}
                             onClick={() => handleFetchSdResources(activeProfile, false)}
                           >
-                            {sdResourcesLoading ? "同步中…" : "↻ 同步本地资源"}
+                            {sdResourcesLoading ? (
+                              "同步中…"
+                            ) : (
+                              <>
+                                ↻ <span className="sd-sync-label">同步资源</span>
+                              </>
+                            )}
                           </button>
                           <button
                             type="button"
@@ -3780,6 +3877,8 @@ export const App: React.FC = () => {
                         </div>
                       </div>
 
+                      {status && <div className={`sd-status-line is-${status.tone}`}>{status.text}</div>}
+
                       {/* LoRA 挂载区：支持下拉选本机 LoRA 或手填名称，支持多 LoRA 叠加 + 独立权重滑块 */}
                       <div className="sd-lora-section">
                         <div className="sd-lora-picker-row">
@@ -3788,11 +3887,12 @@ export const App: React.FC = () => {
                             <select
                               className="input input-sm flex-1"
                               value=""
+                              title={`本机共 ${availableLoras.length} 个 LoRA，选择后挂载`}
                               onChange={(e) => {
                                 if (e.target.value) handleAddSdLora(e.target.value);
                               }}
                             >
-                              <option value="">＋ 选择本机 LoRA（共 {availableLoras.length} 个）…</option>
+                              <option value="">＋ 添加本机 LoRA（{availableLoras.length} 个）</option>
                               {availableLoras.map((l) => (
                                 <option
                                   key={l.name}
@@ -3809,7 +3909,7 @@ export const App: React.FC = () => {
                               type="text"
                               value={sdLoraDraft}
                               onChange={(e) => setSdLoraDraft(e.target.value)}
-                              placeholder="点右上角同步本机 LoRA，或手动输入 LoRA 名称…"
+                              placeholder="手动输入 LoRA 文件名，或点右上角 ↻ 同步本机列表"
                               onKeyDown={(e) => {
                                 if (e.key === "Enter") {
                                   e.preventDefault();
@@ -3870,37 +3970,39 @@ export const App: React.FC = () => {
                         )}
                       </div>
 
-                      {/* 重绘幅度（带 0.30 / 0.50 / 0.75 快捷档） */}
-                      <div className="sd-slider-row">
-                        <span
-                          className="sd-param-label"
-                          title="图生图 / 局部重绘改动幅度：越小越贴近 PS 原图，越大变化越明显"
-                        >
-                          重绘幅度
-                        </span>
-                        <input
-                          className="sd-slider"
-                          type="range"
-                          min={0.05}
-                          max={1}
-                          step={0.05}
-                          value={sdDenoising}
-                          onChange={(e) => setSdDenoising(parseFloat(e.target.value))}
-                        />
-                        <span className="sd-slider-val">{sdDenoising.toFixed(2)}</span>
-                        <div className="sd-quick-denoise">
-                          {[0.3, 0.5, 0.75].map((v) => (
-                            <button
-                              key={v}
-                              type="button"
-                              className={`sd-quick-pill ${Math.abs(sdDenoising - v) < 0.01 ? "active" : ""}`}
-                              onClick={() => setSdDenoising(v)}
-                            >
-                              {v}
-                            </button>
-                          ))}
+                      {/* 重绘幅度（带 0.30 / 0.50 / 0.75 快捷档）：仅图生图生效 */}
+                      {isImg2Img && (
+                        <div className="sd-slider-row">
+                          <span
+                            className="sd-param-label"
+                            title="图生图 / 局部重绘改动幅度：越小越贴近 PS 原图，越大变化越明显"
+                          >
+                            重绘幅度
+                          </span>
+                          <input
+                            className="sd-slider"
+                            type="range"
+                            min={0.05}
+                            max={1}
+                            step={0.05}
+                            value={sdDenoising}
+                            onChange={(e) => setSdDenoising(parseFloat(e.target.value))}
+                          />
+                          <span className="sd-slider-val">{sdDenoising.toFixed(2)}</span>
+                          <div className="sd-quick-denoise">
+                            {[0.3, 0.5, 0.75].map((v) => (
+                              <button
+                                key={v}
+                                type="button"
+                                className={`sd-quick-pill ${Math.abs(sdDenoising - v) < 0.01 ? "active" : ""}`}
+                                onClick={() => setSdDenoising(v)}
+                              >
+                                {v}
+                              </button>
+                            ))}
+                          </div>
                         </div>
-                      </div>
+                      )}
 
                       {/* 步数 / CFG / 采样器 */}
                       <div className="sd-triple-row">
@@ -4055,85 +4157,89 @@ export const App: React.FC = () => {
                             </label>
                           </div>
 
-                          <div className="row between wrap gap-6">
-                            <span className="sd-param-label">图生图缩放</span>
-                            <div className="segmented compact">
-                              {[
-                                { id: 0, label: "拉伸对齐" },
-                                { id: 1, label: "裁剪缩放" },
-                                { id: 2, label: "缩放填充" }
-                              ].map((rm) => (
-                                <button
-                                  key={rm.id}
-                                  type="button"
-                                  className={`seg-btn ${sdResizeMode === rm.id ? "active" : ""}`}
-                                  onClick={() => setSdResizeMode(rm.id)}
-                                >
-                                  {rm.label}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-
-                          <div className="sd-hires-block">
-                            <label className="check-label">
-                              <input
-                                type="checkbox"
-                                checked={sdHiresFix}
-                                onChange={(e) => setSdHiresFix(e.target.checked)}
-                              />
-                              <span>高清修复 Hires.fix（文生图生效）</span>
-                            </label>
-                            {sdHiresFix && (
-                              <div className="sd-triple-row">
-                                <label className="sd-num-field">
-                                  <span>倍率</span>
-                                  <select
-                                    className="input input-sm"
-                                    value={String(sdHiresScale)}
-                                    onChange={(e) => setSdHiresScale(parseFloat(e.target.value))}
+                          {isImg2Img && (
+                            <div className="row between wrap gap-6">
+                              <span className="sd-param-label">图生图缩放</span>
+                              <div className="segmented compact">
+                                {[
+                                  { id: 0, label: "拉伸对齐" },
+                                  { id: 1, label: "裁剪缩放" },
+                                  { id: 2, label: "缩放填充" }
+                                ].map((rm) => (
+                                  <button
+                                    key={rm.id}
+                                    type="button"
+                                    className={`seg-btn ${sdResizeMode === rm.id ? "active" : ""}`}
+                                    onClick={() => setSdResizeMode(rm.id)}
                                   >
-                                    <option value="1.25">1.25x</option>
-                                    <option value="1.5">1.5x</option>
-                                    <option value="2">2.0x</option>
-                                  </select>
-                                </label>
-                                <label className="sd-num-field">
-                                  <span>重绘</span>
-                                  <input
-                                    className="input input-sm"
-                                    type="number"
-                                    min={0.05}
-                                    max={1}
-                                    step={0.05}
-                                    value={sdHiresDenoising}
-                                    onChange={(e) =>
-                                      setSdHiresDenoising(
-                                        Math.max(0.05, Math.min(1, parseFloat(e.target.value) || 0.45))
-                                      )
-                                    }
-                                  />
-                                </label>
-                                <label className="sd-num-field sd-sampler-field">
-                                  <span>算法</span>
-                                  <select
-                                    className="input input-sm"
-                                    value={sdHiresUpscaler}
-                                    onChange={(e) => setSdHiresUpscaler(e.target.value)}
-                                  >
-                                    {!upscalerList.includes(sdHiresUpscaler) && (
-                                      <option value={sdHiresUpscaler}>{sdHiresUpscaler}</option>
-                                    )}
-                                    {upscalerList.map((up) => (
-                                      <option key={up} value={up}>
-                                        {up}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </label>
+                                    {rm.label}
+                                  </button>
+                                ))}
                               </div>
-                            )}
-                          </div>
+                            </div>
+                          )}
+
+                          {!isImg2Img && (
+                            <div className="sd-hires-block">
+                              <label className="check-label">
+                                <input
+                                  type="checkbox"
+                                  checked={sdHiresFix}
+                                  onChange={(e) => setSdHiresFix(e.target.checked)}
+                                />
+                                <span>高清修复 Hires.fix</span>
+                              </label>
+                              {sdHiresFix && (
+                                <div className="sd-triple-row">
+                                  <label className="sd-num-field">
+                                    <span>倍率</span>
+                                    <select
+                                      className="input input-sm"
+                                      value={String(sdHiresScale)}
+                                      onChange={(e) => setSdHiresScale(parseFloat(e.target.value))}
+                                    >
+                                      <option value="1.25">1.25x</option>
+                                      <option value="1.5">1.5x</option>
+                                      <option value="2">2.0x</option>
+                                    </select>
+                                  </label>
+                                  <label className="sd-num-field">
+                                    <span>重绘</span>
+                                    <input
+                                      className="input input-sm"
+                                      type="number"
+                                      min={0.05}
+                                      max={1}
+                                      step={0.05}
+                                      value={sdHiresDenoising}
+                                      onChange={(e) =>
+                                        setSdHiresDenoising(
+                                          Math.max(0.05, Math.min(1, parseFloat(e.target.value) || 0.45))
+                                        )
+                                      }
+                                    />
+                                  </label>
+                                  <label className="sd-num-field sd-sampler-field">
+                                    <span>算法</span>
+                                    <select
+                                      className="input input-sm"
+                                      value={sdHiresUpscaler}
+                                      onChange={(e) => setSdHiresUpscaler(e.target.value)}
+                                    >
+                                      {!upscalerList.includes(sdHiresUpscaler) && (
+                                        <option value={sdHiresUpscaler}>{sdHiresUpscaler}</option>
+                                      )}
+                                      {upscalerList.map((up) => (
+                                        <option key={up} value={up}>
+                                          {up}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -6324,7 +6430,7 @@ export const App: React.FC = () => {
                           ? `${proxyStatus.source}（${proxyStatus.effectiveProxy}）`
                           : proxyStatus.source
                         : "检测中…"}
-                      {" · 本地 SD / PS 桥接始终直连"}
+                      {" · SD WebUI / PS 桥接始终直连"}
                     </div>
                   </div>
 

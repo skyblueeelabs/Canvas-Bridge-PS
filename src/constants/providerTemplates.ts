@@ -54,7 +54,7 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
   },
   {
     templateId: "tpl-comfyui",
-    name: "本地 ComfyUI",
+    name: "ComfyUI",
     presetTag: "comfyui",
     protocol: "comfy-ui",
     baseUrl: "http://127.0.0.1:8188",
@@ -72,7 +72,7 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
   },
   {
     templateId: "tpl-sdwebui",
-    name: "本地 SD WebUI / Forge",
+    name: "SD WebUI / Forge",
     presetTag: "sdwebui",
     protocol: "sd-web-ui",
     baseUrl: "http://127.0.0.1:7860",
