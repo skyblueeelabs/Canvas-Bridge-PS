@@ -35,6 +35,7 @@ pub enum ProviderProtocol {
     Gemini,
     RunningHub,
     SdWebUi,
+    ComfyUi,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,12 +161,15 @@ pub fn default_website_url_for_preset(preset_tag: &str, base_url: &str) -> Optio
         "hunyuan" => Some("https://console.cloud.tencent.com/hunyuan"),
         "deepseek" => Some("https://platform.deepseek.com/api_keys"),
         "moonshot" => Some("https://platform.moonshot.cn/console/api-keys"),
-        "minimax" => Some("https://platform.minimaxi.com/user-center/basic-information/interface-key"),
+        "minimax" => {
+            Some("https://platform.minimaxi.com/user-center/basic-information/interface-key")
+        }
         "longcat" => Some("https://longcat.chat/platform/api_keys"),
         "mimo" => Some("https://platform.xiaomimimo.com/"),
         "runninghub" => Some("https://www.runninghub.cn/console"),
         "antdigital" => Some("https://maas.antdigital.com/"),
         "sdwebui" => Some("http://127.0.0.1:7860"),
+        "comfyui" => Some("http://127.0.0.1:8188"),
         _ => {
             let lower = base_url.to_ascii_lowercase();
             if lower.contains("tokeness") {
@@ -381,7 +385,8 @@ pub fn builtin_domestic_profiles() -> Vec<ProviderProfile> {
             name: "MiniMax",
             preset_tag: "minimax",
             base_url: "https://api.minimax.chat/v1",
-            website_url: "https://platform.minimaxi.com/user-center/basic-information/interface-key",
+            website_url:
+                "https://platform.minimaxi.com/user-center/basic-information/interface-key",
             default_model: "",
             image_models: &[],
             polish_model: "MiniMax-M4",
@@ -773,6 +778,12 @@ pub struct GenerateRequest {
     /// 本地 SD WebUI 高清修复重绘幅度（默认 0.45）
     #[serde(default)]
     pub sd_hires_denoising: Option<f64>,
+    /// 本地 ComfyUI 指定工作流 ID（为空时优先按 model 字段匹配工作流 ID）
+    #[serde(default)]
+    pub comfy_workflow_id: Option<String>,
+    /// 本地 ComfyUI 主模型覆盖（Checkpoint 或 UNet，按当前工作流节点类型绑定）
+    #[serde(default)]
+    pub comfy_model_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -911,4 +922,125 @@ pub struct ProviderBalance {
     pub detail: String,
     #[serde(default)]
     pub checked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ComfyNodeFieldRef {
+    pub node_id: String,
+    pub field: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ComfyWorkflowMapping {
+    #[serde(default)]
+    pub positive_prompt: Option<ComfyNodeFieldRef>,
+    #[serde(default)]
+    pub negative_prompt: Option<ComfyNodeFieldRef>,
+    #[serde(default)]
+    pub input_image: Option<ComfyNodeFieldRef>,
+    #[serde(default)]
+    pub reference_image: Option<ComfyNodeFieldRef>,
+    /// Sampler selection input on the primary output-connected sampling chain.
+    #[serde(default)]
+    pub sampler: Option<ComfyNodeFieldRef>,
+    #[serde(default)]
+    pub seed: Option<ComfyNodeFieldRef>,
+    #[serde(default)]
+    pub steps: Option<ComfyNodeFieldRef>,
+    #[serde(default)]
+    pub cfg: Option<ComfyNodeFieldRef>,
+    /// Absent for context editing graphs that pass source images through ReferenceLatent.
+    #[serde(default)]
+    pub denoise: Option<ComfyNodeFieldRef>,
+    #[serde(default)]
+    pub width: Option<ComfyNodeFieldRef>,
+    #[serde(default)]
+    pub height: Option<ComfyNodeFieldRef>,
+    #[serde(default)]
+    pub output_node_id: Option<String>,
+    /// 模型加载器绑定，保存节点 ID 与输入字段，便于运行时自动覆盖/检查。
+    #[serde(default)]
+    pub checkpoint: Option<ComfyNodeFieldRef>,
+    #[serde(default)]
+    pub unet: Option<ComfyNodeFieldRef>,
+    #[serde(default)]
+    pub vae: Option<ComfyNodeFieldRef>,
+    #[serde(default)]
+    pub clip1: Option<ComfyNodeFieldRef>,
+    #[serde(default)]
+    pub clip2: Option<ComfyNodeFieldRef>,
+    /// 当前主采样链路选择的模型节点与类型（checkpoint / unet）。
+    #[serde(default)]
+    pub primary_model: Option<ComfyNodeFieldRef>,
+    #[serde(default)]
+    pub primary_model_type: Option<String>,
+    /// 工作流内全部独立模型文件加载器，用于完整依赖体检。
+    #[serde(default)]
+    pub model_loaders: Vec<ComfyModelLoaderRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ComfyModelLoaderRef {
+    pub node_id: String,
+    pub class_type: String,
+    pub field: String,
+    pub model_type: String,
+    pub model_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ComfyModelCatalog {
+    pub checkpoints: Vec<String>,
+    pub unets: Vec<String>,
+    pub vaes: Vec<String>,
+    pub clips: Vec<String>,
+    pub samplers: Vec<String>,
+    pub schedulers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComfyWorkflowFieldInfo {
+    pub name: String,
+    pub value_type: String,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComfyWorkflowNodeSummary {
+    pub node_id: String,
+    pub class_type: String,
+    pub title: String,
+    pub fields: Vec<ComfyWorkflowFieldInfo>,
+    pub is_output: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComfyWorkflowItem {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub updated_at: String,
+    pub workflow_json: serde_json::Value,
+    #[serde(default)]
+    pub mapping: ComfyWorkflowMapping,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComfyWorkflowInspectResult {
+    pub node_count: usize,
+    pub nodes: Vec<ComfyWorkflowNodeSummary>,
+    pub detected_mapping: ComfyWorkflowMapping,
+    pub normalized_json: serde_json::Value,
+    #[serde(default)]
+    pub suggested_name: Option<String>,
 }

@@ -10,6 +10,8 @@ mod updater;
 mod win32_dock;
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,12 +24,63 @@ use uuid::Uuid;
 
 use crate::bridge::PsBridgeHub;
 use crate::models::{
-    ApiConfigImportResult, AppSettings, BackupCleanupResult, BridgeStatus, CapturedImage, DockMode,
-    FetchModelsResult, GenerateRequest, GeneratedImage, GenerationSlot, GenerationTask,
-    LaunchPsResult, PhotoshopInstallation, PromptHistoryItem, PromptPreset, ProviderBalance,
-    ProviderProfile, ProviderProtocol, SdWebUiResources, SelectionBounds, TaskStatus,
+    ApiConfigImportResult, AppSettings, BackupCleanupResult, BridgeStatus, CapturedImage,
+    ComfyModelCatalog, ComfyWorkflowInspectResult, ComfyWorkflowItem, DockMode, FetchModelsResult,
+    GenerateRequest, GeneratedImage, GenerationSlot, GenerationTask, LaunchPsResult,
+    PhotoshopInstallation, PromptHistoryItem, PromptPreset, ProviderBalance, ProviderProfile,
+    ProviderProtocol, SdWebUiResources, SelectionBounds, TaskStatus,
 };
 use crate::storage::AppStorage;
+
+const MAX_WORKFLOW_FILE_BYTES: usize = 32 * 1024 * 1024;
+
+struct ComfyTaskRuns {
+    cancel_flag: Arc<AtomicBool>,
+    runs: Vec<(String, String, String)>,
+}
+
+#[derive(Default)]
+struct ComfyRunTracker {
+    tasks: HashMap<String, ComfyTaskRuns>,
+}
+
+impl ComfyRunTracker {
+    fn register_task(&mut self, task_id: &str) -> Arc<AtomicBool> {
+        let entry = self
+            .tasks
+            .entry(task_id.to_string())
+            .or_insert_with(|| ComfyTaskRuns {
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                runs: Vec::new(),
+            });
+        entry.cancel_flag.clone()
+    }
+
+    /// 同步注册已提交到 ComfyUI 的 prompt；若任务已被取消或条目已移除则返回 true 让调用方立即中断
+    fn register_run(&mut self, task_id: &str, run: (String, String, String)) -> bool {
+        let Some(entry) = self.tasks.get_mut(task_id) else {
+            return true;
+        };
+        if entry.cancel_flag.load(Ordering::Acquire) {
+            return true;
+        }
+        entry.runs.push(run);
+        false
+    }
+
+    fn cancel_task(&mut self, task_id: &str) -> Vec<(String, String, String)> {
+        if let Some(entry) = self.tasks.remove(task_id) {
+            entry.cancel_flag.store(true, Ordering::Release);
+            entry.runs
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn remove_task(&mut self, task_id: &str) {
+        self.tasks.remove(task_id);
+    }
+}
 
 struct SharedState {
     storage: AppStorage,
@@ -37,9 +90,56 @@ struct SharedState {
     presets: RwLock<Vec<PromptPreset>>,
     prompt_history: Mutex<Vec<PromptHistoryItem>>,
     tasks: Mutex<Vec<GenerationTask>>,
-    running_handles: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    running_handles: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    comfy_runs: std::sync::Mutex<ComfyRunTracker>,
     backed_up_docs: Mutex<HashSet<String>>,
     ps_window_found: RwLock<bool>,
+}
+
+struct ComfyTaskCleanup {
+    shared: Arc<SharedState>,
+    task_id: String,
+}
+
+impl Drop for ComfyTaskCleanup {
+    fn drop(&mut self) {
+        self.shared
+            .comfy_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_task(&self.task_id);
+    }
+}
+
+async fn interrupt_comfy_runs(state: &Arc<SharedState>, runs: Vec<(String, String, String)>) {
+    if runs.is_empty() {
+        return;
+    }
+    let settings = state.settings.read().await.clone();
+    let (proxy_client, _) = state.http_pool.client_for(&settings).await;
+    for (base_url, api_key, prompt_id) in runs {
+        let client = proxy_client.clone();
+        tokio::spawn(async move {
+            providers::interrupt_comfyui_run(&base_url, &api_key, &prompt_id, Some(client)).await;
+        });
+    }
+}
+
+/// 同步标记任务已取消并取走已登记 run，然后中止外层生成任务
+async fn abort_task_and_take_comfy_runs(
+    state: &Arc<SharedState>,
+    task_id: &str,
+) -> Vec<(String, String, String)> {
+    let handle = state.running_handles.lock().await.remove(task_id);
+    let runs = {
+        let mut tracker = state.comfy_runs.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.cancel_task(task_id)
+    };
+    if let Some(handle) = handle {
+        handle.abort();
+        let _ = handle.await;
+    }
+    runs
 }
 
 #[tauri::command]
@@ -362,7 +462,11 @@ async fn set_task_favorite(
 
     let _ = app.emit("task:updated", &updated);
     logger::info(
-        if favorite { "已收藏生成记录" } else { "已取消收藏" },
+        if favorite {
+            "已收藏生成记录"
+        } else {
+            "已取消收藏"
+        },
         Some(&format!(
             "task={} · model={} · group={}",
             updated.id,
@@ -386,10 +490,7 @@ async fn create_favorite_group(
     ensure_default_group(&mut s.favorite_groups);
     if !s.favorite_groups.iter().any(|g| g == &trimmed) {
         s.favorite_groups.push(trimmed);
-        state
-            .storage
-            .save_settings(&s)
-            .map_err(|e| e.to_string())?;
+        state.storage.save_settings(&s).map_err(|e| e.to_string())?;
     }
     Ok(s.favorite_groups.clone())
 }
@@ -419,15 +520,16 @@ async fn rename_favorite_group(
         if s.favorite_groups.iter().any(|g| g == &new_trimmed) {
             return Err(format!("分组「{}」已存在", new_trimmed));
         }
-        if let Some(slot) = s.favorite_groups.iter_mut().find(|g| g.as_str() == old_trimmed) {
+        if let Some(slot) = s
+            .favorite_groups
+            .iter_mut()
+            .find(|g| g.as_str() == old_trimmed)
+        {
             *slot = new_trimmed.clone();
         } else {
             s.favorite_groups.push(new_trimmed.clone());
         }
-        state
-            .storage
-            .save_settings(&s)
-            .map_err(|e| e.to_string())?;
+        state.storage.save_settings(&s).map_err(|e| e.to_string())?;
         s.favorite_groups.clone()
     };
 
@@ -462,10 +564,7 @@ async fn delete_favorite_group(
         let mut s = state.settings.write().await;
         s.favorite_groups.retain(|g| g != trimmed);
         ensure_default_group(&mut s.favorite_groups);
-        state
-            .storage
-            .save_settings(&s)
-            .map_err(|e| e.to_string())?;
+        state.storage.save_settings(&s).map_err(|e| e.to_string())?;
         s.favorite_groups.clone()
     };
 
@@ -488,9 +587,8 @@ async fn delete_favorite_group(
 
 #[tauri::command]
 async fn delete_task(state: State<'_, Arc<SharedState>>, task_id: String) -> Result<(), String> {
-    if let Some(abort) = state.running_handles.lock().await.remove(&task_id) {
-        abort.abort();
-    }
+    let comfy_runs = abort_task_and_take_comfy_runs(state.inner(), &task_id).await;
+    interrupt_comfy_runs(state.inner(), comfy_runs).await;
     let mut guard = state.tasks.lock().await;
     let Some(idx) = guard.iter().position(|t| t.id == task_id) else {
         return Ok(());
@@ -626,7 +724,10 @@ async fn reset_bridge_connection(
     app: AppHandle,
     state: State<'_, Arc<SharedState>>,
 ) -> Result<BridgeStatus, String> {
-    logger::warn("重置桥接连接", Some("清空排队/挂起的桥接命令并重置文档状态"));
+    logger::warn(
+        "重置桥接连接",
+        Some("清空排队/挂起的桥接命令并重置文档状态"),
+    );
     state.bridge.reset().await;
     let ps_found = *state.ps_window_found.read().await;
     let status = state.bridge.status(ps_found).await;
@@ -636,7 +737,8 @@ async fn reset_bridge_connection(
 
 #[tauri::command]
 async fn open_logs_dir() -> Result<(), String> {
-    let dir = logger::current_dir().unwrap_or_else(|| std::env::temp_dir().join("CanvasBridgePS-logs"));
+    let dir =
+        logger::current_dir().unwrap_or_else(|| std::env::temp_dir().join("CanvasBridgePS-logs"));
     let _ = std::fs::create_dir_all(&dir);
     reveal_in_file_manager(&dir)
 }
@@ -711,10 +813,11 @@ async fn install_bridge_plugin(
         Some(manual)
     };
     logger::info("开始安装桥接插件", manual.as_deref());
-    let result =
-        tokio::task::spawn_blocking(move || plugin_install::install_bridge_plugin(manual.as_deref()))
-            .await
-            .map_err(|e| format!("安装桥接插件任务异常: {}", e))?;
+    let result = tokio::task::spawn_blocking(move || {
+        plugin_install::install_bridge_plugin(manual.as_deref())
+    })
+    .await
+    .map_err(|e| format!("安装桥接插件任务异常: {}", e))?;
     match result {
         Ok(status) => {
             logger::ok(
@@ -797,22 +900,17 @@ async fn capture_from_ps(
     );
     let val = state
         .bridge
-        .call_ps(
-            "capture",
-            json!({ "mode": mode, "maxEdge": edge }),
-            45,
-        )
+        .call_ps("capture", json!({ "mode": mode, "maxEdge": edge }), 45)
         .await
         .map_err(|e| {
             logger::error("捕获画布失败", Some(&format!("mode={} · {}", mode, e)));
             e.to_string()
         })?;
-    let mut captured =
-        serde_json::from_value::<CapturedImage>(val).map_err(|e| {
-            let msg = format!("解析捕获结果失败: {}", e);
-            logger::error("捕获结果解析失败", Some(&msg));
-            msg
-        })?;
+    let mut captured = serde_json::from_value::<CapturedImage>(val).map_err(|e| {
+        let msg = format!("解析捕获结果失败: {}", e);
+        logger::error("捕获结果解析失败", Some(&msg));
+        msg
+    })?;
     if captured.preview_data_url.is_empty() {
         captured.preview_data_url = AppStorage::image_protocol_url(&captured.id, None);
     }
@@ -836,7 +934,11 @@ async fn capture_from_ps(
                     tokio::time::sleep(Duration::from_millis(2500)).await;
                     match shared
                         .bridge
-                        .call_ps("capture", json!({ "mode": "document", "maxEdge": 4096 }), 45)
+                        .call_ps(
+                            "capture",
+                            json!({ "mode": "document", "maxEdge": 4096 }),
+                            45,
+                        )
                         .await
                     {
                         Ok(v) => {
@@ -844,7 +946,10 @@ async fn capture_from_ps(
                                 let st = shared.storage.clone();
                                 let _ = tokio::task::spawn_blocking(move || {
                                     if let Err(e) = st.backup_capture_image(&backup_dir, &orig) {
-                                        logger::warn("保存 original.png 失败", Some(&e.to_string()));
+                                        logger::warn(
+                                            "保存 original.png 失败",
+                                            Some(&e.to_string()),
+                                        );
                                     }
                                     st.remove_image(&orig.id);
                                 })
@@ -876,7 +981,11 @@ async fn capture_from_ps(
         Some(&format!(
             "id={} · {} {}×{} · 来源={} · 耗时={}ms",
             captured.id,
-            if captured.is_selection { "选区" } else { "整图" },
+            if captured.is_selection {
+                "选区"
+            } else {
+                "整图"
+            },
             captured.width,
             captured.height,
             captured.doc_title,
@@ -984,7 +1093,12 @@ async fn place_image_to_ps(
         .map_err(|e| {
             logger::error(
                 "回贴 PS 失败",
-                Some(&format!("image={} · task={} · {}", image_id, task_id.as_deref().unwrap_or("-"), e)),
+                Some(&format!(
+                    "image={} · task={} · {}",
+                    image_id,
+                    task_id.as_deref().unwrap_or("-"),
+                    e
+                )),
             );
             e.to_string()
         })?;
@@ -1011,8 +1125,9 @@ async fn place_image_to_ps(
 
     // 历史写盘与备份归档下沉到后台阻塞线程，让回贴操作零延迟返回
     let st_bg = state.storage.clone();
-    let keep_placed_backup =
-        settings.save_ai_images && settings.keep_placed_only && !settings.backup_dir.trim().is_empty();
+    let keep_placed_backup = settings.save_ai_images
+        && settings.keep_placed_only
+        && !settings.backup_dir.trim().is_empty();
     let backup_dir_bg = settings.backup_dir.clone();
     let keep_latest_bg = settings.keep_latest_only;
     let save_crop_bg = settings.save_selection_crop;
@@ -1084,10 +1199,7 @@ async fn fetch_provider_models(
     let started = Instant::now();
     let settings = state.settings.read().await.clone();
     let (client, proxy_st) = state.http_pool.client_for(&settings).await;
-    let proxy_label = proxy_st
-        .effective_proxy
-        .as_deref()
-        .unwrap_or("直连");
+    let proxy_label = proxy_st.effective_proxy.as_deref().unwrap_or("直连");
     logger::info(
         "开始拉取模型列表",
         Some(&format!(
@@ -1096,7 +1208,19 @@ async fn fetch_provider_models(
         )),
     );
     match providers::fetch_models(&client, &profile).await {
-        Ok(res) => {
+        Ok(mut res) => {
+            if profile.protocol == ProviderProtocol::ComfyUi {
+                let wfs = state.storage.load_comfy_workflows();
+                let wf_names: Vec<String> = wfs.into_iter().map(|w| w.name).collect();
+                res.image_models = wf_names.clone();
+                res.all_models = wf_names;
+                res.total = res.all_models.len();
+                if res.total == 0 {
+                    res.warning = Some(
+                        "ComfyUI 服务已连通！请点击下方「导入工作流」添加 ComfyUI Export (API) JSON 或 ComfyUI 生成的 PNG 原图。".to_string(),
+                    );
+                }
+            }
             if let Some(ref w) = res.warning {
                 logger::warn("拉取模型列表提示", Some(w));
             }
@@ -1115,7 +1239,10 @@ async fn fetch_provider_models(
         Err(e) => {
             logger::error(
                 "拉取模型列表失败",
-                Some(&format!("provider={} · {} · {}", profile.name, profile.base_url, e)),
+                Some(&format!(
+                    "provider={} · {} · {}",
+                    profile.name, profile.base_url, e
+                )),
             );
             Err(e.to_string())
         }
@@ -1123,9 +1250,143 @@ async fn fetch_provider_models(
 }
 
 #[tauri::command]
-async fn fetch_sd_webui_resources(
+async fn list_comfy_workflows(
+    state: State<'_, Arc<SharedState>>,
+) -> Result<Vec<ComfyWorkflowItem>, String> {
+    Ok(state.storage.load_comfy_workflows())
+}
+
+#[tauri::command]
+async fn list_comfy_workflow_templates() -> Result<Vec<ComfyWorkflowItem>, String> {
+    Ok(providers::builtin_comfy_workflow_templates())
+}
+
+#[tauri::command]
+async fn fetch_comfy_catalog(
+    state: State<'_, Arc<SharedState>>,
     profile: ProviderProfile,
-) -> Result<SdWebUiResources, String> {
+) -> Result<ComfyModelCatalog, String> {
+    let settings = state.settings.read().await.clone();
+    let (client, _) = state.http_pool.client_for(&settings).await;
+    providers::fetch_comfy_catalog(&client, &profile)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn inspect_comfy_workflow(
+    raw_json: String,
+    suggested_name: Option<String>,
+) -> Result<ComfyWorkflowInspectResult, String> {
+    providers::inspect_workflow_json(&raw_json, suggested_name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn inspect_comfy_workflow_file(path: String) -> Result<ComfyWorkflowInspectResult, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("请选择工作流文件（.json 或 ComfyUI 生成的 .png）".to_string());
+    }
+    let p = std::path::Path::new(trimmed);
+    let mut file = std::fs::File::open(p).map_err(|e| format!("读取工作流文件失败: {}", e))?;
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take(MAX_WORKFLOW_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取工作流文件失败: {}", e))?;
+    if buf.len() > MAX_WORKFLOW_FILE_BYTES {
+        return Err(
+            "工作流文件过大（超过 32 MB 限制），请确认选择了正确的 .json 或 .png 文件".to_string(),
+        );
+    }
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let raw_json = if ext == "png" {
+        providers::extract_prompt_json_from_png(&buf).ok_or_else(|| {
+            "该 PNG 未包含 ComfyUI API 工作流元数据（tEXt/iTXt:prompt），请改用 ComfyUI 菜单「Workflow → Export (API)」导出的 .json 文件".to_string()
+        })?
+    } else {
+        String::from_utf8(buf).map_err(|_| "工作流 JSON 不是有效的 UTF-8 文本".to_string())?
+    };
+    providers::inspect_workflow_json(&raw_json, stem).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn inspect_comfy_workflow_content(
+    filename: String,
+    content_base64: String,
+) -> Result<ComfyWorkflowInspectResult, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(content_base64.trim())
+        .map_err(|e| format!("读取拖入的工作流文件失败: {}", e))?;
+    if bytes.len() > MAX_WORKFLOW_FILE_BYTES {
+        return Err("工作流文件过大（超过 32 MB 限制）".to_string());
+    }
+    let path = std::path::Path::new(&filename);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_string);
+    let is_png = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("png"))
+        .unwrap_or(false);
+    let raw_json = if is_png {
+        providers::extract_prompt_json_from_png(&bytes).ok_or_else(|| {
+            "该 PNG 未包含 ComfyUI 工作流元数据，请选择 ComfyUI 输出原图或 API JSON。".to_string()
+        })?
+    } else {
+        String::from_utf8(bytes).map_err(|_| "工作流 JSON 不是有效的 UTF-8 文本".to_string())?
+    };
+    providers::inspect_workflow_json(&raw_json, stem).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_comfy_workflow(
+    state: State<'_, Arc<SharedState>>,
+    item: ComfyWorkflowItem,
+) -> Result<Vec<ComfyWorkflowItem>, String> {
+    if item.name.trim().is_empty() {
+        return Err("请填写工作流名称".to_string());
+    }
+    let list = state
+        .storage
+        .upsert_comfy_workflow(item.clone())
+        .map_err(|e| e.to_string())?;
+    logger::ok(
+        "已保存 ComfyUI 工作流",
+        Some(&format!("name={} · 总数={}", item.name, list.len())),
+    );
+    Ok(list)
+}
+
+#[tauri::command]
+async fn delete_comfy_workflow(
+    state: State<'_, Arc<SharedState>>,
+    workflow_id: String,
+) -> Result<Vec<ComfyWorkflowItem>, String> {
+    let list = state
+        .storage
+        .delete_comfy_workflow(&workflow_id)
+        .map_err(|e| e.to_string())?;
+    logger::info(
+        "已删除 ComfyUI 工作流",
+        Some(&format!("id={} · 剩余={}", workflow_id, list.len())),
+    );
+    Ok(list)
+}
+
+#[tauri::command]
+async fn fetch_sd_webui_resources(profile: ProviderProfile) -> Result<SdWebUiResources, String> {
     let started = Instant::now();
     match providers::fetch_sd_webui_resources(&profile).await {
         Ok(res) => {
@@ -1241,11 +1502,29 @@ async fn polish_prompt(
         Err(e) => {
             logger::error(
                 "AI 润饰失败",
-                Some(&format!("provider={} · model={} · {}", profile.name, polish_model, e)),
+                Some(&format!(
+                    "provider={} · model={} · {}",
+                    profile.name, polish_model, e
+                )),
             );
             Err(e.to_string())
         }
     }
+}
+
+const STALE_CAPTURE_MESSAGE: &str =
+    "当前 PS 选区图像缓存已失效，请在 Photoshop 中重新捕获选区后再试";
+
+fn resolve_capture_image(
+    capture_id: Option<&str>,
+    read_png: impl FnOnce(&str) -> anyhow::Result<Vec<u8>>,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(capture_id) = capture_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    read_png(capture_id)
+        .map(Some)
+        .map_err(|_| STALE_CAPTURE_MESSAGE.to_string())
 }
 
 #[tauri::command]
@@ -1254,6 +1533,9 @@ async fn submit_generation(
     state: State<'_, Arc<SharedState>>,
     req: GenerateRequest,
 ) -> Result<GenerationTask, String> {
+    let capture_bytes = resolve_capture_image(req.capture_id.as_deref(), |capture_id| {
+        state.storage.read_png(capture_id)
+    })?;
     let settings = state.settings.read().await.clone();
     let profile = settings
         .profiles
@@ -1323,20 +1605,58 @@ async fn submit_generation(
             .cloned()
             .ok_or_else(|| format!("第 {} 张：未找到供应商配置", idx + 1))?;
         if prof.base_url.trim().is_empty() && prof.protocol != ProviderProtocol::RunningHub {
-            return Err(format!("第 {} 张：供应商「{}」未填写 Base URL", idx + 1, prof.name));
+            return Err(format!(
+                "第 {} 张：供应商「{}」未填写 Base URL",
+                idx + 1,
+                prof.name
+            ));
         }
-        if prof.api_key.trim().is_empty() && prof.protocol != ProviderProtocol::SdWebUi {
-            return Err(format!("第 {} 张：供应商「{}」未填写 API Key", idx + 1, prof.name));
+        if prof.api_key.trim().is_empty()
+            && !matches!(
+                prof.protocol,
+                ProviderProtocol::SdWebUi | ProviderProtocol::ComfyUi
+            )
+        {
+            return Err(format!(
+                "第 {} 张：供应商「{}」未填写 API Key",
+                idx + 1,
+                prof.name
+            ));
         }
         if !prof.supports_image {
-            return Err(format!("第 {} 张：供应商「{}」未开启支持图像能力", idx + 1, prof.name));
+            return Err(format!(
+                "第 {} 张：供应商「{}」未开启支持图像能力",
+                idx + 1,
+                prof.name
+            ));
         }
         let allow_empty_model = prof.protocol == ProviderProtocol::SdWebUi
+            || prof.protocol == ProviderProtocol::ComfyUi
             || (prof.protocol == ProviderProtocol::RunningHub && !prof.auth_code.trim().is_empty());
         if slot.model.trim().is_empty() && !allow_empty_model {
             return Err(format!("第 {} 张：未选择模型", idx + 1));
         }
-        let slot_model = if slot.model.trim().is_empty() && prof.protocol == ProviderProtocol::SdWebUi {
+        let slot_model = if prof.protocol == ProviderProtocol::ComfyUi {
+            let lookup = if !slot.model.trim().is_empty() {
+                slot.model.trim().to_string()
+            } else if let Some(ref wid) = req.comfy_workflow_id {
+                wid.trim().to_string()
+            } else {
+                String::new()
+            };
+            let wf = if !lookup.is_empty() {
+                state.storage.get_comfy_workflow(&lookup)
+            } else {
+                state.storage.load_comfy_workflows().into_iter().next()
+            };
+            let Some(wf) = wf else {
+                return Err(format!(
+                    "第 {} 张：未找到可用的 ComfyUI 工作流，请先点击「工作流管理」导入 ComfyUI Export (API) JSON 或 PNG",
+                    idx + 1
+                ));
+            };
+            wf.name
+        } else if slot.model.trim().is_empty() && prof.protocol == ProviderProtocol::SdWebUi {
             "本地当前模型".to_string()
         } else {
             slot.model.clone()
@@ -1440,16 +1760,20 @@ async fn submit_generation(
     let shared = state.inner().clone();
     let app_clone = app.clone();
     let tid = task_id.clone();
+    let cancel_flag = {
+        let mut tracker = shared.comfy_runs.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.register_task(&tid)
+    };
 
     let handle = tokio::spawn(async move {
+        let _comfy_cleanup = ComfyTaskCleanup {
+            shared: shared.clone(),
+            task_id: tid.clone(),
+        };
         let started = Instant::now();
-        let mut input_images: Vec<(String, String, Vec<u8>)> = Vec::new();
-
-        if let Some(ref cid) = req.capture_id {
-            if let Ok(bytes) = shared.storage.read_png(cid) {
-                input_images.push(("canvas.png".to_string(), "image/png".to_string(), bytes));
-            }
-        }
+        let mut primary_image =
+            capture_bytes.map(|bytes| ("canvas.png".to_string(), "image/png".to_string(), bytes));
+        let mut reference_images: Vec<(String, String, Vec<u8>)> = Vec::new();
         for (idx, r) in req.reference_images.iter().enumerate() {
             let clean: String = r.base64.chars().filter(|c| !c.is_whitespace()).collect();
             let payload = match clean.find("base64,") {
@@ -1467,17 +1791,22 @@ async fn submit_generation(
                 } else {
                     r.mime.clone()
                 };
-                input_images.push((name, mime, bytes));
+                reference_images.push((name, mime, bytes));
             }
         }
 
         // 部分生图模型要求输入图片短边不小于 240px，过小的选区裁图会被上游直接拒绝
-        for item in input_images.iter_mut() {
+        for item in primary_image.iter_mut().chain(reference_images.iter_mut()) {
             if let Some(big) = upscale_if_too_small(&item.2) {
                 item.2 = big;
                 item.1 = "image/png".to_string();
             }
         }
+        let mut input_images = Vec::new();
+        if let Some(image) = &primary_image {
+            input_images.push(image.clone());
+        }
+        input_images.extend(reference_images.iter().cloned());
 
         let slot_count = resolved.len();
 
@@ -1513,8 +1842,12 @@ async fn submit_generation(
             shared.http_pool.client_for(&cur_settings).await
         };
         if let Some(ref p) = gen_proxy.effective_proxy {
-            logger::info("生图网络通道", Some(&format!("{} ({})", gen_proxy.source, p)));
+            logger::info(
+                "生图网络通道",
+                Some(&format!("{} ({})", gen_proxy.source, p)),
+            );
         }
+        let proxy_active = gen_proxy.effective_proxy.is_some();
         let mut join_set = tokio::task::JoinSet::new();
         for group in groups {
             let client = gen_client.clone();
@@ -1528,8 +1861,105 @@ async fn submit_generation(
             group_req.count = indices.len().clamp(1, 4) as u8;
             group_req.slots = Vec::new();
             let images = input_images.clone();
+            let primary = primary_image.clone();
+            let references = reference_images.clone();
+            let shared_for_group = shared.clone();
+            let app_for_group = app_clone.clone();
+            let tid_for_group = tid.clone();
+            let cancel_flag_for_group = cancel_flag.clone();
             join_set.spawn(async move {
-                let res = providers::generate_images(&client, &profile, &group_req, images).await;
+                let res = if profile.protocol == ProviderProtocol::ComfyUi {
+                    let wf = shared_for_group
+                        .storage
+                        .get_comfy_workflow(&model)
+                        .or_else(|| {
+                            group_req
+                                .comfy_workflow_id
+                                .as_deref()
+                                .and_then(|id| shared_for_group.storage.get_comfy_workflow(id))
+                        });
+                    match wf {
+                        Some(wf_item) => {
+                            let shared_prog = shared_for_group.clone();
+                            let app_prog = app_for_group.clone();
+                            let tid_prog = tid_for_group.clone();
+                            let on_progress: providers::comfyui::ProgressCallback =
+                                Arc::new(move |status_msg: String| {
+                                    let sh = shared_prog.clone();
+                                    let ap = app_prog.clone();
+                                    let t_id = tid_prog.clone();
+                                    tokio::spawn(async move {
+                                        let snap = {
+                                            let mut guard = sh.tasks.lock().await;
+                                            if let Some(t) = guard.iter_mut().find(|x| x.id == t_id)
+                                            {
+                                                if t.status == TaskStatus::Running {
+                                                    t.status_text = status_msg;
+                                                    Some(t.clone())
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        if let Some(t) = snap {
+                                            let _ = ap.emit("task:updated", &t);
+                                        }
+                                    });
+                                });
+                            let shared_sub = shared_for_group.clone();
+                            let tid_sub = tid_for_group.clone();
+                            let proxy_for_sub = client.clone();
+                            let cancel_flag_sub = cancel_flag_for_group.clone();
+                            let on_submitted: providers::comfyui::PromptSubmittedCallback =
+                                Arc::new(move |base_u, api_k, pid| {
+                                    let sh = shared_sub.clone();
+                                    let t_id = tid_sub.clone();
+                                    let proxy_client = proxy_for_sub.clone();
+                                    let task_cancel_flag = cancel_flag_sub.clone();
+                                    let should_interrupt = {
+                                        let mut tracker =
+                                            sh.comfy_runs.lock().unwrap_or_else(|e| e.into_inner());
+                                        task_cancel_flag.load(Ordering::Acquire)
+                                            || tracker.register_run(
+                                                &t_id,
+                                                (base_u.clone(), api_k.clone(), pid.clone()),
+                                            )
+                                    };
+                                    if should_interrupt {
+                                        tokio::spawn(async move {
+                                            providers::interrupt_comfyui_run(
+                                                &base_u,
+                                                &api_k,
+                                                &pid,
+                                                Some(proxy_client),
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                });
+                            providers::generate_comfyui(
+                                &client,
+                                proxy_active,
+                                &profile,
+                                &wf_item,
+                                &group_req,
+                                primary,
+                                references,
+                                Some(on_progress),
+                                Some(on_submitted),
+                            )
+                            .await
+                        }
+                        None => Err(anyhow::anyhow!(
+                            "未找到 ComfyUI 工作流「{}」，请检查是否已被删除",
+                            model
+                        )),
+                    }
+                } else {
+                    providers::generate_images(&client, &profile, &group_req, images).await
+                };
                 (indices, model, provider_name, res)
             });
         }
@@ -1627,7 +2057,10 @@ async fn submit_generation(
                                     logger::ok(
                                         "自动回贴 PS 完成",
                                         Some(&if verify.is_empty() {
-                                            format!("task={} · image={} · fit={}", tid, first_id, req.fit_mode)
+                                            format!(
+                                                "task={} · image={} · fit={}",
+                                                tid, first_id, req.fit_mode
+                                            )
                                         } else {
                                             format!(
                                                 "task={} · image={} · fit={} · {}",
@@ -1719,7 +2152,10 @@ async fn submit_generation(
                 if errors.is_empty() {
                     format!("已生成并回贴 PS ({:.1}s)", elapsed as f64 / 1000.0)
                 } else {
-                    format!("已生成并回贴 PS（部分失败 · {:.1}s）", elapsed as f64 / 1000.0)
+                    format!(
+                        "已生成并回贴 PS（部分失败 · {:.1}s）",
+                        elapsed as f64 / 1000.0
+                    )
                 }
             } else if req.auto_place && auto_place_attempted {
                 format!("已生成（自动回贴失败 · {:.1}s）", elapsed as f64 / 1000.0)
@@ -1845,6 +2281,11 @@ async fn submit_generation(
         }
 
         shared.running_handles.lock().await.remove(&tid);
+        shared
+            .comfy_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_task(&tid);
         if let Some(t) = updated_task {
             if t.status != TaskStatus::Succeeded {
                 let _ = app_clone.emit("task:updated", &t);
@@ -1852,11 +2293,7 @@ async fn submit_generation(
         }
     });
 
-    state
-        .running_handles
-        .lock()
-        .await
-        .insert(task_id, handle.abort_handle());
+    state.running_handles.lock().await.insert(task_id, handle);
 
     Ok(task)
 }
@@ -1867,9 +2304,8 @@ async fn cancel_task(
     state: State<'_, Arc<SharedState>>,
     task_id: String,
 ) -> Result<(), String> {
-    if let Some(abort) = state.running_handles.lock().await.remove(&task_id) {
-        abort.abort();
-    }
+    let comfy_runs = abort_task_and_take_comfy_runs(state.inner(), &task_id).await;
+    interrupt_comfy_runs(state.inner(), comfy_runs).await;
     let mut updated = None;
     {
         let mut guard = state.tasks.lock().await;
@@ -1952,9 +2388,7 @@ async fn lock_ps_position(
 }
 
 #[tauri::command]
-async fn unlock_ps_position(
-    state: State<'_, Arc<SharedState>>,
-) -> Result<AppSettings, String> {
+async fn unlock_ps_position(state: State<'_, Arc<SharedState>>) -> Result<AppSettings, String> {
     let mut next = state.settings.read().await.clone();
     next.follow_ps_anchor = false;
     state
@@ -2010,10 +2444,9 @@ async fn launch_photoshop(
             settings.preferred_ps_path.clone()
         } else {
             let list = ps_launcher::list_installations(&settings);
-            list.into_iter()
-                .next()
-                .map(|x| x.path)
-                .ok_or_else(|| "未自动检测到 Photoshop，请手动选择启动程序（.exe / .lnk / .bat）".to_string())?
+            list.into_iter().next().map(|x| x.path).ok_or_else(|| {
+                "未自动检测到 Photoshop，请手动选择启动程序（.exe / .lnk / .bat）".to_string()
+            })?
         };
         ps_launcher::launch_photoshop(&target, force).map_err(|e| e.to_string())
     })
@@ -2067,7 +2500,12 @@ async fn check_update(
         Ok(Some(meta)) => {
             logger::ok(
                 "发现新版本",
-                Some(&format!("v{} → v{} · {}", meta.current_version, meta.version, parsed.label())),
+                Some(&format!(
+                    "v{} → v{} · {}",
+                    meta.current_version,
+                    meta.version,
+                    parsed.label()
+                )),
             );
         }
         Ok(None) => {
@@ -2076,7 +2514,10 @@ async fn check_update(
             }
         }
         Err(e) => {
-            logger::warn("检查软件更新失败", Some(&format!("{} · {}", parsed.label(), e)));
+            logger::warn(
+                "检查软件更新失败",
+                Some(&format!("{} · {}", parsed.label(), e)),
+            );
         }
     }
     res
@@ -2097,10 +2538,7 @@ fn upscale_if_too_small(bytes: &[u8]) -> Option<Vec<u8>> {
     let resized = img.resize_exact(width, height, image::imageops::FilterType::Lanczos3);
     let mut out = Vec::new();
     resized
-        .write_to(
-            &mut std::io::Cursor::new(&mut out),
-            image::ImageFormat::Png,
-        )
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
         .ok()?;
     Some(out)
 }
@@ -2133,11 +2571,7 @@ pub fn run() {
     let history = storage.load_history();
     let port = settings.bridge_port;
 
-    let bridge = PsBridgeHub::new(
-        port,
-        storage.clone(),
-        capture_upload_limit_bytes(&settings),
-    );
+    let bridge = PsBridgeHub::new(port, storage.clone(), capture_upload_limit_bytes(&settings));
     let http_pool = net_proxy::DynamicHttpPool::new(&settings);
     let init_proxy = net_proxy::resolve_proxy_status(&settings.proxy_mode, &settings.proxy_url);
     let init_proxy_desc = format!(
@@ -2163,6 +2597,7 @@ pub fn run() {
         prompt_history: Mutex::new(prompt_history),
         tasks: Mutex::new(history),
         running_handles: Mutex::new(HashMap::new()),
+        comfy_runs: std::sync::Mutex::new(ComfyRunTracker::default()),
         backed_up_docs: Mutex::new(HashSet::new()),
         ps_window_found: RwLock::new(false),
     });
@@ -2432,6 +2867,14 @@ pub fn run() {
             place_image_to_ps,
             get_proxy_status,
             fetch_provider_models,
+            list_comfy_workflows,
+            list_comfy_workflow_templates,
+            fetch_comfy_catalog,
+            inspect_comfy_workflow,
+            inspect_comfy_workflow_file,
+            inspect_comfy_workflow_content,
+            save_comfy_workflow,
+            delete_comfy_workflow,
             fetch_sd_webui_resources,
             query_provider_balance,
             polish_prompt,
@@ -2453,6 +2896,25 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_or_empty_capture_ids_are_allowed_but_stale_ids_are_rejected() {
+        assert_eq!(
+            resolve_capture_image(None, |_| anyhow::bail!("should not read")),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_capture_image(Some("  "), |_| anyhow::bail!("should not read")),
+            Ok(None)
+        );
+        let error = resolve_capture_image(Some("capture_expired"), |_| anyhow::bail!("not found"))
+            .unwrap_err();
+        assert_eq!(error, STALE_CAPTURE_MESSAGE);
+        assert_eq!(
+            resolve_capture_image(Some("capture_live"), |id| Ok(id.as_bytes().to_vec())).unwrap(),
+            Some(b"capture_live".to_vec())
+        );
+    }
 
     fn dummy_task(id: &str, favorite: bool, status: TaskStatus) -> GenerationTask {
         GenerationTask {
@@ -2512,5 +2974,48 @@ mod tests {
         assert!(validate_external_url("file:///C:/Windows/win.ini").is_err());
         assert!(validate_external_url("javascript:alert(1)").is_err());
         assert!(validate_external_url("").is_err());
+    }
+
+    #[test]
+    fn test_comfy_run_tracker_registration_race() {
+        let run = || {
+            (
+                "http://127.0.0.1:8188".to_string(),
+                String::new(),
+                "pid-1".to_string(),
+            )
+        };
+        let mut tracker = ComfyRunTracker::default();
+
+        // 任务创建时生成独立 cancel_flag，并克隆给 on_submitted 闭包使用
+        let flag = tracker.register_task("task_a");
+        assert!(!flag.load(Ordering::Acquire));
+
+        // 取消先于 on_submitted：cancel_task 置位 flag 并取走已登记 runs
+        let cancelled_runs = tracker.cancel_task("task_a");
+        assert!(cancelled_runs.is_empty());
+        assert!(flag.load(Ordering::Acquire));
+        assert!(tracker.register_run("task_a", run()));
+        assert!(tracker.tasks.is_empty());
+
+        // 重新注册任务后正常登记 run
+        let flag2 = tracker.register_task("task_a");
+        assert!(!flag2.load(Ordering::Acquire));
+        assert!(!tracker.register_run("task_a", run()));
+        assert_eq!(tracker.tasks.get("task_a").map(|e| e.runs.len()), Some(1));
+
+        // 先注册后取消：cancel_task 设置 flag 并返回已登记 run
+        let runs = tracker.cancel_task("task_a");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].2, "pid-1");
+        assert!(flag2.load(Ordering::Acquire));
+        assert!(!tracker.tasks.contains_key("task_a"));
+
+        // 外层任务结束/清理只移除条目；已克隆的 flag 仍保持 true 供未收尾子任务判断
+        let flag3 = tracker.register_task("task_b");
+        tracker.cancel_task("task_b");
+        tracker.remove_task("task_b");
+        assert!(flag3.load(Ordering::Acquire));
+        assert!(tracker.register_run("task_b", run())); // 条目已移除 => 立即中断
     }
 }

@@ -12,20 +12,21 @@ use image::ImageEncoder;
 use crate::models::{
     builtin_domestic_profiles, default_backup_dir, default_website_url_for_preset,
     is_legacy_unconfigured_seed, ApiConfigExport, ApiConfigImportResult, AppSettings,
-    BackupCleanupResult, CapturedImage, GenerationTask, PromptHistoryItem, PromptPreset,
-    ProviderProfile, BUILTIN_SEED_VERSION,
+    BackupCleanupResult, CapturedImage, ComfyWorkflowItem, GenerationTask, PromptHistoryItem,
+    PromptPreset, ProviderProfile, BUILTIN_SEED_VERSION,
 };
 
 const HISTORY_LIMIT: usize = 80;
 const PROMPT_HISTORY_LIMIT: usize = 50;
 const DATA_POINTER_NAME: &str = "canvas-bridge-ps.data-dir";
 const DPAPI_PREFIX: &str = "dpapi:";
-const DATA_FILES: [&str; 5] = [
+const DATA_FILES: [&str; 6] = [
     "settings.json",
     "history.json",
     "presets.json",
     "prompt_history.json",
     "image_index.json",
+    "comfy_workflows.json",
 ];
 
 /// 原子写文件：先写同目录临时文件，再 rename 替换，避免崩溃/断电导致 JSON 损坏
@@ -33,10 +34,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp_name = format!(
         ".{}.tmp.{}.{}",
         file_name,
@@ -58,7 +56,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 mod secret {
     use anyhow::{anyhow, Result};
     use base64::Engine;
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
@@ -227,7 +225,8 @@ fn sanitize_image_id(id: &str) -> String {
 fn paths_equal(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
-        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
     }
     #[cfg(not(windows))]
     {
@@ -296,7 +295,10 @@ fn find_file_in_tree(
 }
 
 fn is_cargo_build_dir(dir: &Path) -> bool {
-    let norm = dir.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let norm = dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
     norm.ends_with("\\target\\debug")
         || norm.ends_with("\\target\\release")
         || norm.contains("\\target\\debug\\")
@@ -792,6 +794,78 @@ impl AppStorage {
         self.root_dir().join("prompt_history.json")
     }
 
+    fn comfy_workflows_path(&self) -> PathBuf {
+        self.root_dir().join("comfy_workflows.json")
+    }
+
+    pub fn load_comfy_workflows(&self) -> Vec<ComfyWorkflowItem> {
+        let path = self.comfy_workflows_path();
+        if !path.exists() {
+            let seeded = crate::providers::comfyui::builtin_comfy_workflows();
+            let _ = self.save_comfy_workflows(&seeded);
+            return seeded;
+        }
+        let Some(mut workflows) = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<ComfyWorkflowItem>>(&raw).ok())
+        else {
+            return Vec::new();
+        };
+        let mut migrated = false;
+        for workflow in &mut workflows {
+            migrated |= crate::providers::comfyui::backfill_comfy_workflow_mapping(workflow);
+        }
+        if migrated {
+            let _ = self.save_comfy_workflows(&workflows);
+        }
+        workflows
+    }
+
+    pub fn save_comfy_workflows(&self, list: &[ComfyWorkflowItem]) -> Result<()> {
+        let json = serde_json::to_string_pretty(list)?;
+        atomic_write(&self.comfy_workflows_path(), json.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn upsert_comfy_workflow(
+        &self,
+        mut item: ComfyWorkflowItem,
+    ) -> Result<Vec<ComfyWorkflowItem>> {
+        let mut list = self.load_comfy_workflows();
+        item.updated_at = Utc::now().to_rfc3339();
+        if item.id.trim().is_empty() {
+            item.id = format!("wf_{}", uuid::Uuid::new_v4().simple());
+        }
+        item.name = item.name.trim().to_string();
+        let name_key = item.name.to_lowercase();
+        if list
+            .iter()
+            .any(|w| w.id != item.id && w.name.trim().to_lowercase() == name_key)
+        {
+            return Err(anyhow!("已存在同名工作流「{}」，请换一个名称", item.name));
+        }
+        if let Some(existing) = list.iter_mut().find(|w| w.id == item.id) {
+            *existing = item;
+        } else {
+            list.insert(0, item);
+        }
+        self.save_comfy_workflows(&list)?;
+        Ok(list)
+    }
+
+    pub fn delete_comfy_workflow(&self, workflow_id: &str) -> Result<Vec<ComfyWorkflowItem>> {
+        let mut list = self.load_comfy_workflows();
+        list.retain(|w| w.id != workflow_id);
+        self.save_comfy_workflows(&list)?;
+        Ok(list)
+    }
+
+    pub fn get_comfy_workflow(&self, workflow_id: &str) -> Option<ComfyWorkflowItem> {
+        self.load_comfy_workflows()
+            .into_iter()
+            .find(|w| w.id == workflow_id || w.name == workflow_id)
+    }
+
     pub fn load_settings(&self) -> AppSettings {
         let path = self.settings_path();
         if let Ok(raw) = fs::read_to_string(&path) {
@@ -807,7 +881,8 @@ impl AppStorage {
                 if parsed.builtin_seed_version < BUILTIN_SEED_VERSION {
                     let presets = builtin_domestic_profiles();
                     for existing in &mut parsed.profiles {
-                        if existing.preset_tag == "runninghub" && !existing.api_key.trim().is_empty()
+                        if existing.preset_tag == "runninghub"
+                            && !existing.api_key.trim().is_empty()
                         {
                             if let Some(preset) =
                                 presets.iter().find(|p| p.preset_tag == "runninghub")
@@ -1023,7 +1098,11 @@ impl AppStorage {
         }
 
         if let Some(aid) = imported_active {
-            if next.profiles.iter().any(|p| p.id == aid && p.supports_image) {
+            if next
+                .profiles
+                .iter()
+                .any(|p| p.id == aid && p.supports_image)
+            {
                 next.active_profile_id = aid;
             }
         }
@@ -1132,7 +1211,9 @@ impl AppStorage {
     }
 
     pub fn save_prompt_history(&self, items: &[PromptHistoryItem]) -> Result<()> {
-        let json = serde_json::to_string_pretty(&items.iter().take(PROMPT_HISTORY_LIMIT).collect::<Vec<_>>())?;
+        let json = serde_json::to_string_pretty(
+            &items.iter().take(PROMPT_HISTORY_LIMIT).collect::<Vec<_>>(),
+        )?;
         atomic_write(&self.prompt_history_path(), json.as_bytes())?;
         Ok(())
     }
@@ -1224,7 +1305,8 @@ impl AppStorage {
         }
         let legacy = self.images_dir.join(format!("{}.png", safe));
         if legacy.is_file() {
-            let bytes = fs::read(&legacy).with_context(|| format!("Image not found: {:?}", legacy))?;
+            let bytes =
+                fs::read(&legacy).with_context(|| format!("Image not found: {:?}", legacy))?;
             self.register_path(id, &legacy);
             return Ok(bytes);
         }
@@ -1232,7 +1314,8 @@ impl AppStorage {
             let filename = format!("{}.png", safe);
             let mut visited = 0usize;
             if let Some(found) = find_file_in_tree(&root, &filename, 4, &mut visited) {
-                let bytes = fs::read(&found).with_context(|| format!("Image not found: {:?}", found))?;
+                let bytes =
+                    fs::read(&found).with_context(|| format!("Image not found: {:?}", found))?;
                 self.register_path(id, &found);
                 return Ok(bytes);
             }
@@ -1334,9 +1417,9 @@ impl AppStorage {
             }
             let dir = self.task_backup_dir(&base, task);
             for img in &task.results {
-                result_targets.entry(img.id.clone()).or_insert_with(|| {
-                    dir.join(format!("{}.png", sanitize_image_id(&img.id)))
-                });
+                result_targets
+                    .entry(img.id.clone())
+                    .or_insert_with(|| dir.join(format!("{}.png", sanitize_image_id(&img.id))));
             }
         }
         let Ok(entries) = fs::read_dir(&self.images_dir) else {
@@ -1425,84 +1508,84 @@ impl AppStorage {
         Ok(dir)
     }
 
-/// 把模型 ID 规范化为适合做文件名的清晰标签（支持 RunningHub 中文名、自定义「中文 | 路径」、本地 SD 去后缀）
-fn friendly_model_filename_label(raw_model: &str) -> String {
-    let trimmed = raw_model.trim();
-    if trimmed.is_empty() {
-        return "AI生图".to_string();
-    }
-    if let Some((left, _)) = trimmed.split_once('|') {
-        let l = left.trim();
-        if !l.is_empty() {
-            return sanitize_component(l);
+    /// 把模型 ID 规范化为适合做文件名的清晰标签（支持 RunningHub 中文名、自定义「中文 | 路径」、本地 SD 去后缀）
+    fn friendly_model_filename_label(raw_model: &str) -> String {
+        let trimmed = raw_model.trim();
+        if trimmed.is_empty() {
+            return "AI生图".to_string();
         }
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let rh_friendly = match lower.as_str() {
-        "rhart-image-n-pro-official/edit" => Some("全能图片PRO-图生图"),
-        "rhart-image-n-pro-official/text-to-image" => Some("全能图片PRO-文生图"),
-        "rhart-image-n-g31-flash-official/image-to-image" => Some("全能图片2-图生图"),
-        "rhart-image-n-g31-flash-official/text-to-image" => Some("全能图片2-文生图"),
-        "rhart-image-n-g31-flash/image-to-image" => Some("全能图片2通用-图生图"),
-        "rhart-image-n-g31-flash/text-to-image" => Some("全能图片2通用-文生图"),
-        "rhart-image-v1-official/text-to-image" => Some("全能图片1.5-文生图"),
-        "rhart-image/f-2-dev/edit" => Some("Flux2-图生图"),
-        "rhart-image-g-2-official/image-to-image" => Some("全能图片G2-图生图"),
-        "rhart-image-g-2-official/text-to-image" => Some("全能图片G2-文生图"),
-        "qwen-image-edit" => Some("千问图像编辑"),
-        "seedream-v4" => Some("即梦Seedream-V4"),
-        _ => None,
-    };
-    if let Some(zh) = rh_friendly {
-        return zh.to_string();
+        if let Some((left, _)) = trimmed.split_once('|') {
+            let l = left.trim();
+            if !l.is_empty() {
+                return sanitize_component(l);
+            }
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let rh_friendly = match lower.as_str() {
+            "rhart-image-n-pro-official/edit" => Some("全能图片PRO-图生图"),
+            "rhart-image-n-pro-official/text-to-image" => Some("全能图片PRO-文生图"),
+            "rhart-image-n-g31-flash-official/image-to-image" => Some("全能图片2-图生图"),
+            "rhart-image-n-g31-flash-official/text-to-image" => Some("全能图片2-文生图"),
+            "rhart-image-n-g31-flash/image-to-image" => Some("全能图片2通用-图生图"),
+            "rhart-image-n-g31-flash/text-to-image" => Some("全能图片2通用-文生图"),
+            "rhart-image-v1-official/text-to-image" => Some("全能图片1.5-文生图"),
+            "rhart-image/f-2-dev/edit" => Some("Flux2-图生图"),
+            "rhart-image-g-2-official/image-to-image" => Some("全能图片G2-图生图"),
+            "rhart-image-g-2-official/text-to-image" => Some("全能图片G2-文生图"),
+            "qwen-image-edit" => Some("千问图像编辑"),
+            "seedream-v4" => Some("即梦Seedream-V4"),
+            _ => None,
+        };
+        if let Some(zh) = rh_friendly {
+            return zh.to_string();
+        }
+
+        // 本地 SD 模型名去掉 "[hash]" 与 ".safetensors" / ".ckpt" 后缀
+        let mut base = trimmed;
+        if let Some(pos) = base.find(" [") {
+            base = base[..pos].trim();
+        }
+        for ext in [".safetensors", ".ckpt", ".pt"] {
+            if base.to_ascii_lowercase().ends_with(ext) {
+                base = &base[..base.len() - ext.len()];
+                break;
+            }
+        }
+        // 去掉厂商前缀（如 "black-forest-labs/FLUX-1.1-pro" → "FLUX-1.1-pro"）
+        if let Some((_, tail)) = base.rsplit_once('/') {
+            if !tail.trim().is_empty() {
+                base = tail.trim();
+            }
+        }
+        let cleaned: String = base
+            .chars()
+            .map(|c| match c {
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '-',
+                c if c.is_control() => '-',
+                c => c,
+            })
+            .collect();
+        let cleaned = cleaned.trim().trim_matches(['.', '-', '_']).trim();
+        if cleaned.is_empty() {
+            "AI生图".to_string()
+        } else if cleaned.chars().count() > 48 {
+            cleaned.chars().take(48).collect()
+        } else {
+            cleaned.to_string()
+        }
     }
 
-    // 本地 SD 模型名去掉 "[hash]" 与 ".safetensors" / ".ckpt" 后缀
-    let mut base = trimmed;
-    if let Some(pos) = base.find(" [") {
-        base = base[..pos].trim();
-    }
-    for ext in [".safetensors", ".ckpt", ".pt"] {
-        if base.to_ascii_lowercase().ends_with(ext) {
-            base = &base[..base.len() - ext.len()];
-            break;
+    /// 解析文件夹中已有的序号前缀（如 `001_模型名.png` → Some(1)）
+    fn parse_numbered_png_seq(file_name: &str) -> Option<u32> {
+        if !file_name.to_ascii_lowercase().ends_with(".png") {
+            return None;
         }
-    }
-    // 去掉厂商前缀（如 "black-forest-labs/FLUX-1.1-pro" → "FLUX-1.1-pro"）
-    if let Some((_, tail)) = base.rsplit_once('/') {
-        if !tail.trim().is_empty() {
-            base = tail.trim();
+        let (prefix, _) = file_name.split_once('_')?;
+        if prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_digit()) {
+            return None;
         }
+        prefix.parse::<u32>().ok()
     }
-    let cleaned: String = base
-        .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '-',
-            c if c.is_control() => '-',
-            c => c,
-        })
-        .collect();
-    let cleaned = cleaned.trim().trim_matches(['.', '-', '_']).trim();
-    if cleaned.is_empty() {
-        "AI生图".to_string()
-    } else if cleaned.chars().count() > 48 {
-        cleaned.chars().take(48).collect()
-    } else {
-        cleaned.to_string()
-    }
-}
-
-/// 解析文件夹中已有的序号前缀（如 `001_模型名.png` → Some(1)）
-fn parse_numbered_png_seq(file_name: &str) -> Option<u32> {
-    if !file_name.to_ascii_lowercase().ends_with(".png") {
-        return None;
-    }
-    let (prefix, _) = file_name.split_once('_')?;
-    if prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    prefix.parse::<u32>().ok()
-}
 
     fn format_resolution_suffix(tier: &str) -> String {
         let upper = tier.trim().to_ascii_uppercase();
@@ -1529,8 +1612,10 @@ fn parse_numbered_png_seq(file_name: &str) -> Option<u32> {
         let mut seq = max_seq.saturating_add(1).max(1);
         loop {
             let candidate = dir.join(format!("{:03}_{}{}.png", seq, model_label, tier_suffix));
-            let crop_candidate =
-                dir.join(format!("{:03}_{}{}_选区.png", seq, model_label, tier_suffix));
+            let crop_candidate = dir.join(format!(
+                "{:03}_{}{}_选区.png",
+                seq, model_label, tier_suffix
+            ));
             if !candidate.exists() && !crop_candidate.exists() {
                 return candidate;
             }
@@ -1573,7 +1658,11 @@ fn parse_numbered_png_seq(file_name: &str) -> Option<u32> {
                 {
                     let ps = p.to_string_lossy().to_ascii_lowercase();
                     let ds = removed_dir.to_string_lossy().to_ascii_lowercase();
-                    let prefix = if ds.ends_with('\\') { ds } else { format!("{}\\", ds) };
+                    let prefix = if ds.ends_with('\\') {
+                        ds
+                    } else {
+                        format!("{}\\", ds)
+                    };
                     !ps.starts_with(&prefix) && ps != prefix.trim_end_matches('\\')
                 }
                 #[cfg(not(windows))]
@@ -1698,8 +1787,12 @@ fn parse_numbered_png_seq(file_name: &str) -> Option<u32> {
         Ok(res)
     }
 
-/// 备份完整的 P 图原图到 <root>/<日期>/<原图名>/000_原图.png
-    pub fn backup_capture_image(&self, backup_dir: &str, captured: &CapturedImage) -> Result<PathBuf> {
+    /// 备份完整的 P 图原图到 <root>/<日期>/<原图名>/000_原图.png
+    pub fn backup_capture_image(
+        &self,
+        backup_dir: &str,
+        captured: &CapturedImage,
+    ) -> Result<PathBuf> {
         let date = Local::now().format("%Y-%m-%d").to_string();
         let dir = self.backup_folder(backup_dir, &date, &captured.doc_title)?;
         let bytes = self.read_png(&captured.id)?;
@@ -1712,7 +1805,9 @@ fn parse_numbered_png_seq(file_name: &str) -> Option<u32> {
                 let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if (name == "original.png" || name.starts_with("original_")) && name.ends_with(".png") {
+                if (name == "original.png" || name.starts_with("original_"))
+                    && name.ends_with(".png")
+                {
                     let _ = fs::remove_file(&path);
                 }
             }
@@ -1827,10 +1922,7 @@ fn parse_numbered_png_seq(file_name: &str) -> Option<u32> {
                 crop_files.push(cn.clone());
             }
         }
-        let prev_placed = doc
-            .get("placed")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let prev_placed = doc.get("placed").and_then(|v| v.as_bool()).unwrap_or(false);
         let record = serde_json::json!({
             "taskId": task.id,
             "sourceName": source,
@@ -1902,11 +1994,14 @@ fn parse_numbered_png_seq(file_name: &str) -> Option<u32> {
                     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                         continue;
                     };
-                    if name == current_record || name == "000_原图.png" || name == "original.png" {
+                    if name == current_record || name == "000_原图.png" || name == "original.png"
+                    {
                         continue;
                     }
                     let is_generated_png = (name.starts_with("gen_") && name.ends_with(".png"))
-                        || Self::parse_numbered_png_seq(name).map(|s| s >= 1).unwrap_or(false);
+                        || Self::parse_numbered_png_seq(name)
+                            .map(|s| s >= 1)
+                            .unwrap_or(false);
                     if name.starts_with("task_") && name.ends_with(".json") {
                         let _ = fs::remove_file(&path);
                     } else if is_generated_png
@@ -1953,7 +2048,12 @@ fn parse_numbered_png_seq(file_name: &str) -> Option<u32> {
     }
 
     /// 高速 PNG 编码（CompressionType::Fast + FilterType::Sub），较默认 zlib L6 + Adaptive 快 8~15 倍
-    pub fn encode_pixels_fast_png(width: u32, height: u32, channels: u8, raw: &[u8]) -> Result<Vec<u8>> {
+    pub fn encode_pixels_fast_png(
+        width: u32,
+        height: u32,
+        channels: u8,
+        raw: &[u8],
+    ) -> Result<Vec<u8>> {
         let expected = (width as usize) * (height as usize) * (channels as usize);
         if raw.len() < expected {
             return Err(anyhow!(
@@ -2090,6 +2190,147 @@ mod tests {
     }
 
     #[test]
+    fn test_upsert_comfy_workflow_rejects_duplicate_names() {
+        let base = std::env::temp_dir().join(format!("cb_comfy_wf_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let storage = AppStorage::from_root(base.clone());
+        let make_wf = |id: &str, name: &str| ComfyWorkflowItem {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            updated_at: String::new(),
+            workflow_json: serde_json::json!({
+                "1": { "class_type": "LoadImage", "inputs": { "image": "a.png" } }
+            }),
+            mapping: Default::default(),
+        };
+
+        let created = storage
+            .upsert_comfy_workflow(make_wf("wf_a", "  Flux 修图  "))
+            .unwrap();
+        assert_eq!(created.len(), 5);
+        assert_eq!(created[0].name, "Flux 修图");
+
+        // 同一工作流 ID 使用同名更新应成功
+        let updated = storage
+            .upsert_comfy_workflow(make_wf("wf_a", "Flux 修图"))
+            .unwrap();
+        assert_eq!(updated.len(), 5);
+        assert_eq!(updated[0].id, "wf_a");
+
+        // 不同 ID 使用同名（忽略大小写）应被拒绝
+        let err = storage
+            .upsert_comfy_workflow(make_wf("wf_b", "flux 修图"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("已存在同名工作流"), "got error: {}", err);
+        assert_eq!(storage.load_comfy_workflows().len(), 5);
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn comfy_workflow_seed_is_persisted_once_and_deleted_items_stay_deleted() {
+        let base =
+            std::env::temp_dir().join(format!("cb_comfy_seed_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let storage = AppStorage::from_root(base.clone());
+
+        let first_read = storage.load_comfy_workflows();
+        assert_eq!(first_read.len(), 4);
+        assert_eq!(first_read[0].id, "builtin-flux2-klein-edit");
+        assert_eq!(first_read[1].id, "builtin-flux2-klein-txt2img");
+        assert!(storage.comfy_workflows_path().is_file());
+        let removed_id = first_read[0].id.clone();
+
+        let after_delete = storage.delete_comfy_workflow(&removed_id).unwrap();
+        assert_eq!(after_delete.len(), first_read.len() - 1);
+        let second_read = storage.load_comfy_workflows();
+        assert_eq!(second_read.len(), first_read.len() - 1);
+        assert!(!second_read.iter().any(|workflow| workflow.id == removed_id));
+        storage.save_comfy_workflows(&[]).unwrap();
+        assert!(storage.load_comfy_workflows().is_empty());
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn old_comfy_workflow_mapping_is_backfilled_without_replacing_custom_mappings() {
+        let base =
+            std::env::temp_dir().join(format!("cb_comfy_migrate_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let storage = AppStorage::from_root(base.clone());
+        let prompt_ref = crate::models::ComfyNodeFieldRef {
+            node_id: "3".into(),
+            field: "text".into(),
+        };
+        let image_ref = crate::models::ComfyNodeFieldRef {
+            node_id: "99".into(),
+            field: "image".into(),
+        };
+        let steps_ref = crate::models::ComfyNodeFieldRef {
+            node_id: "99".into(),
+            field: "manual_steps".into(),
+        };
+        let workflow = ComfyWorkflowItem {
+            id: "old_workflow".into(),
+            name: "Old workflow".into(),
+            description: String::new(),
+            updated_at: String::new(),
+            workflow_json: serde_json::json!({
+                "1": {"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"base.safetensors"}},
+                "2": {"class_type":"KSampler","inputs":{"model":["1",0],"steps":24,"cfg":7.0,"seed":42,"denoise":1.0}},
+                "3": {"class_type":"CLIPTextEncode","inputs":{"text":"workflow prompt"}}
+            }),
+            mapping: crate::models::ComfyWorkflowMapping {
+                positive_prompt: Some(prompt_ref.clone()),
+                input_image: Some(image_ref.clone()),
+                steps: Some(steps_ref.clone()),
+                ..Default::default()
+            },
+        };
+        let mut old_json = serde_json::to_value(vec![workflow]).unwrap();
+        let old_mapping = old_json[0]["mapping"].as_object_mut().unwrap();
+        old_mapping.remove("primaryModel");
+        old_mapping.remove("primaryModelType");
+        old_mapping.remove("modelLoaders");
+        fs::write(
+            storage.comfy_workflows_path(),
+            serde_json::to_vec_pretty(&old_json).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = storage.load_comfy_workflows();
+        assert_eq!(loaded.len(), 1);
+        let mapping = &loaded[0].mapping;
+        assert_eq!(mapping.primary_model_type.as_deref(), Some("checkpoint"));
+        assert_eq!(
+            mapping
+                .primary_model
+                .as_ref()
+                .map(|reference| reference.node_id.as_str()),
+            Some("1")
+        );
+        assert_eq!(mapping.model_loaders.len(), 1);
+        assert_eq!(mapping.model_loaders[0].model_name, "base.safetensors");
+        assert_eq!(mapping.positive_prompt.as_ref(), Some(&prompt_ref));
+        assert_eq!(mapping.input_image.as_ref(), Some(&image_ref));
+        assert_eq!(mapping.steps.as_ref(), Some(&steps_ref));
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(storage.comfy_workflows_path()).unwrap()).unwrap();
+        assert!(persisted[0]["mapping"]["primaryModel"].is_object());
+        assert_eq!(
+            persisted[0]["mapping"]["modelLoaders"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn test_store_cache_under_backup_and_archive() {
         let base = std::env::temp_dir().join(format!("cb_storage_test_{}", uuid::Uuid::new_v4()));
         let appdata = base.join("appdata");
@@ -2182,22 +2423,34 @@ mod tests {
         fs::write(backup.join(".cache").join("cap_x.png"), b"CACHE").unwrap();
         fs::write(backup.join("not-a-date").join("keep.txt"), b"KEEP").unwrap();
         fs::write(
-            backup.join("2025-01-01").join("old_normal").join("001_a_1K.png"),
+            backup
+                .join("2025-01-01")
+                .join("old_normal")
+                .join("001_a_1K.png"),
             b"OLD1",
         )
         .unwrap();
         fs::write(
-            backup.join("2025-01-02").join("old_fav").join("001_b_2K.png"),
+            backup
+                .join("2025-01-02")
+                .join("old_fav")
+                .join("001_b_2K.png"),
             b"FAV1",
         )
         .unwrap();
         fs::write(
-            backup.join("2025-01-02").join("old_other").join("001_c_2K.png"),
+            backup
+                .join("2025-01-02")
+                .join("old_other")
+                .join("001_c_2K.png"),
             b"OLD2",
         )
         .unwrap();
         fs::write(
-            backup.join("2026-12-27").join("recent").join("001_d_4K.png"),
+            backup
+                .join("2026-12-27")
+                .join("recent")
+                .join("001_d_4K.png"),
             b"NEW1",
         )
         .unwrap();
@@ -2220,8 +2473,16 @@ mod tests {
         assert_eq!(res.skipped_favorite_folders, 1);
         assert!(!backup.join("2025-01-01").exists());
         assert!(!backup.join("2025-01-02").join("old_other").exists());
-        assert!(backup.join("2025-01-02").join("old_fav").join("001_b_2K.png").is_file());
-        assert!(backup.join("2026-12-27").join("recent").join("001_d_4K.png").is_file());
+        assert!(backup
+            .join("2025-01-02")
+            .join("old_fav")
+            .join("001_b_2K.png")
+            .is_file());
+        assert!(backup
+            .join("2026-12-27")
+            .join("recent")
+            .join("001_d_4K.png")
+            .is_file());
         assert!(backup.join(".cache").join("cap_x.png").is_file());
         assert!(backup.join("not-a-date").join("keep.txt").is_file());
 
@@ -2362,7 +2623,11 @@ mod tests {
         assert_eq!(moved, 2);
         storage.set_backup_dir(new_img.to_str().unwrap());
         assert!(new_img.join(".cache").join("cap_1.png").is_file());
-        assert!(new_img.join("2026-12-25").join("demo").join("gen_1.png").is_file());
+        assert!(new_img
+            .join("2026-12-25")
+            .join("demo")
+            .join("gen_1.png")
+            .is_file());
         assert_eq!(storage.read_png("cap_1").unwrap(), b"CAP1");
         assert_eq!(storage.read_png("gen_1").unwrap(), b"GEN1");
 
