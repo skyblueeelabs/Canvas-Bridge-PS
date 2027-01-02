@@ -1,4 +1,9 @@
-export type ProviderProtocol = "open-ai-compat" | "gemini" | "running-hub" | "sd-web-ui";
+export type ProviderProtocol =
+  | "open-ai-compat"
+  | "gemini"
+  | "running-hub"
+  | "sd-web-ui"
+  | "comfy-ui";
 
 export interface ProviderProfile {
   id: string;
@@ -84,6 +89,9 @@ export interface AppSettings {
   preferredPsPath?: string;
   customPsPaths?: string[];
   autoLaunchPs?: boolean;
+  contextPaddingPct?: number;
+  autoApplySelectionMask?: boolean;
+  maskFeatherPx?: number;
 }
 
 export interface PhotoshopInstallation {
@@ -156,6 +164,9 @@ export interface CapturedImage {
   docTitle: string;
   docId?: number | null;
   previewDataUrl: string;
+  selectionBounds?: SelectionBounds | null;
+  contextPaddingPct?: number;
+  maskImageId?: string | null;
 }
 
 export interface ReferenceImageItem {
@@ -221,6 +232,12 @@ export interface GenerateRequest {
   sdHiresScale?: number;
   sdHiresUpscaler?: string;
   sdHiresDenoising?: number;
+  comfyWorkflowId?: string | null;
+  comfyModelOverride?: string | null;
+  selectionBounds?: SelectionBounds | null;
+  maskImageId?: string | null;
+  applyMask?: boolean;
+  maskFeatherPx?: number;
 }
 
 export type TaskStatus = "pending" | "running" | "succeeded" | "failed" | "cancelled";
@@ -260,6 +277,8 @@ export interface GenerationTask {
   durationMs?: number | null;
   favorite?: boolean;
   favoriteGroup?: string;
+  selectionBounds?: SelectionBounds | null;
+  maskImageId?: string | null;
 }
 
 export interface ApiConfigImportResult {
@@ -311,4 +330,83 @@ export interface LogEntry {
   level: LogLevel;
   text: string;
   detail?: string;
+}
+
+export interface ComfyNodeFieldRef {
+  nodeId: string;
+  field: string;
+}
+
+export interface ComfyWorkflowMapping {
+  positivePrompt?: ComfyNodeFieldRef | null;
+  negativePrompt?: ComfyNodeFieldRef | null;
+  inputImage?: ComfyNodeFieldRef | null;
+  referenceImage?: ComfyNodeFieldRef | null;
+  maskImage?: ComfyNodeFieldRef | null;
+  supportsMultiReference?: boolean;
+  sampler?: ComfyNodeFieldRef | null;
+  seed?: ComfyNodeFieldRef | null;
+  steps?: ComfyNodeFieldRef | null;
+  cfg?: ComfyNodeFieldRef | null;
+  /** Absent when an image edit uses ReferenceLatent context rather than classical denoise. */
+  denoise?: ComfyNodeFieldRef | null;
+  width?: ComfyNodeFieldRef | null;
+  height?: ComfyNodeFieldRef | null;
+  outputNodeId?: string | null;
+  checkpoint?: ComfyNodeFieldRef | null;
+  unet?: ComfyNodeFieldRef | null;
+  vae?: ComfyNodeFieldRef | null;
+  clip1?: ComfyNodeFieldRef | null;
+  clip2?: ComfyNodeFieldRef | null;
+  primaryModel?: ComfyNodeFieldRef | null;
+  primaryModelType?: "checkpoint" | "unet" | null;
+  modelLoaders?: ComfyModelLoaderRef[];
+}
+
+export interface ComfyModelLoaderRef {
+  nodeId: string;
+  classType: string;
+  field: string;
+  modelType: "checkpoint" | "unet" | "vae" | "clip";
+  modelName: string;
+}
+
+export interface ComfyModelCatalog {
+  checkpoints: string[];
+  unets: string[];
+  vaes: string[];
+  clips: string[];
+  samplers: string[];
+  schedulers: string[];
+}
+
+export interface ComfyWorkflowFieldInfo {
+  name: string;
+  valueType: string;
+  preview: string;
+}
+
+export interface ComfyWorkflowNodeSummary {
+  nodeId: string;
+  classType: string;
+  title: string;
+  fields: ComfyWorkflowFieldInfo[];
+  isOutput: boolean;
+}
+
+export interface ComfyWorkflowItem {
+  id: string;
+  name: string;
+  description: string;
+  updatedAt: string;
+  workflowJson: Record<string, unknown>;
+  mapping: ComfyWorkflowMapping;
+}
+
+export interface ComfyWorkflowInspectResult {
+  nodeCount: number;
+  nodes: ComfyWorkflowNodeSummary[];
+  detectedMapping: ComfyWorkflowMapping;
+  normalizedJson: Record<string, unknown>;
+  suggestedName?: string | null;
 }

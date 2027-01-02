@@ -53,6 +53,24 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
     keywords: ["custom", "自定义", "中转", "newapi", "oneapi", "relay", "聚合"]
   },
   {
+    templateId: "tpl-comfyui",
+    name: "本地 ComfyUI",
+    presetTag: "comfyui",
+    protocol: "comfy-ui",
+    baseUrl: "http://127.0.0.1:8188",
+    websiteUrl: "http://127.0.0.1:8188",
+    supportsImage: true,
+    supportsText: false,
+    defaultModel: "",
+    imageModels: [],
+    allModels: [],
+    polishModel: "",
+    group: "recommended",
+    origin: "local",
+    note: "零侵入本地工作流：无需安装 ComfyUI 自定义节点，导入任意 Export (API) JSON 或 PNG 即刻驱动 PS 选区修图与实时进度",
+    keywords: ["comfy", "comfyui", "workflow", "工作流", "flux", "kontext", "本地", "local"]
+  },
+  {
     templateId: "tpl-sdwebui",
     name: "本地 SD WebUI / Forge",
     presetTag: "sdwebui",

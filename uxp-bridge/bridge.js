@@ -185,18 +185,40 @@
     const mode = (payload && payload.mode) || "auto";
     const maxEdge = Math.max(256, Math.min(4096, Number((payload && payload.maxEdge) || 1536)));
     const snap = getDocSnapshot();
+    const contextPaddingPct = Math.max(
+      0,
+      Math.min(60, Math.round(Number(payload?.contextPaddingPct) || 0))
+    );
 
     let useSelection = false;
+    let rawSelBounds = null;
     let srcBounds = { left: 0, top: 0, right: snap.width, bottom: snap.height };
     if (mode === "selection") {
       if (!snap.selectionBounds) {
         throw new Error("当前文档没有活动选区，请先框选区域或切换为整图捕获");
       }
       useSelection = true;
-      srcBounds = clampBoundsToDoc(snap.selectionBounds, snap.width, snap.height);
+      rawSelBounds = clampBoundsToDoc(snap.selectionBounds, snap.width, snap.height);
+      srcBounds = rawSelBounds;
     } else if (mode === "auto" && snap.selectionBounds) {
       useSelection = true;
-      srcBounds = clampBoundsToDoc(snap.selectionBounds, snap.width, snap.height);
+      rawSelBounds = clampBoundsToDoc(snap.selectionBounds, snap.width, snap.height);
+      srcBounds = rawSelBounds;
+    }
+    if (useSelection && rawSelBounds && contextPaddingPct > 0) {
+      const pad = Math.round(
+        (Math.max(rawSelBounds.width, rawSelBounds.height) * contextPaddingPct) / 100
+      );
+      srcBounds = clampBoundsToDoc(
+        {
+          left: rawSelBounds.left - pad,
+          top: rawSelBounds.top - pad,
+          right: rawSelBounds.right + pad,
+          bottom: rawSelBounds.bottom + pad
+        },
+        snap.width,
+        snap.height
+      );
     }
 
     const srcW = Math.max(1, srcBounds.right - srcBounds.left);
@@ -214,6 +236,11 @@
     let outW = targetW;
     let outH = targetH;
     let components = 4;
+    let selectionBytes = null;
+    let maskW = 0;
+    let maskH = 0;
+    let maskComp = 1;
+    let maskImageId = null;
 
     await core.executeAsModal(async () => {
       const res = await imaging.getPixels({
@@ -234,7 +261,74 @@
       } finally {
         if (typeof imgData.dispose === "function") imgData.dispose();
       }
+
+      if (useSelection) {
+        let selImg = null;
+        try {
+          if (typeof imaging.getSelection === "function") {
+            const selRes = await imaging.getSelection({
+              documentID: doc.id,
+              sourceBounds: srcBounds,
+              targetSize: { width: outW, height: outH }
+            });
+            selImg = selRes && selRes.imageData ? selRes.imageData : selRes;
+            if (selImg && typeof selImg.getData === "function") {
+              const raw = await selImg.getData({ chunky: true });
+              maskW = Number(selImg.width) || outW;
+              maskH = Number(selImg.height) || outH;
+              maskComp = Number(selImg.components) || 1;
+              const rawBytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+              selectionBytes = rawBytes.slice();
+            }
+          }
+        } catch (_) {
+          selectionBytes = null;
+        } finally {
+          if (selImg && typeof selImg.dispose === "function") {
+            try { selImg.dispose(); } catch (_) {}
+          }
+        }
+      }
     }, { commandName: "Canvas Bridge 捕获画布" });
+
+    // 模态锁外再上传选区蒙版，失败只降级跳过，不阻塞主捕获
+    if (useSelection && selectionBytes && maskW > 0 && maskH > 0) {
+      try {
+        const comp = maskComp || 1;
+        let uploadBytes = selectionBytes;
+        let uploadChannels = comp;
+        if (comp !== 1 && comp !== 4) {
+          const count = Math.floor(selectionBytes.length / comp);
+          const gray = new Uint8Array(count);
+          for (let i = 0; i < count; i++) {
+            gray[i] = selectionBytes[i * comp];
+          }
+          uploadBytes = gray;
+          uploadChannels = 1;
+        }
+        const maskUp = await fetchWithTimeout(
+          `${BRIDGE_BASE}/bridge/upload-mask?width=${maskW}&height=${maskH}&channels=${uploadChannels}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/octet-stream" },
+            body: uploadBytes
+          },
+          30000,
+          "上传选区蒙版"
+        );
+        if (maskUp.ok) {
+          const maskJson = await maskUp.json();
+          if (maskJson && maskJson.maskImageId) {
+            maskImageId = String(maskJson.maskImageId);
+          }
+        } else {
+          setLog(`选区蒙版上传失败（HTTP ${maskUp.status}），已跳过蒙版`);
+        }
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        setLog(`选区蒙版上传失败：${msg}，已跳过蒙版`);
+      }
+    }
 
     const qs = new URLSearchParams({
       cmdId: String(cmdId),
@@ -249,8 +343,18 @@
       bottom: String(srcBounds.bottom),
       isSelection: useSelection ? "1" : "0",
       docTitle: snap.title,
-      docId: snap.documentId != null ? String(snap.documentId) : ""
+      docId: snap.documentId != null ? String(snap.documentId) : "",
+      contextPaddingPct: String(contextPaddingPct)
     });
+    if (rawSelBounds) {
+      qs.set("selLeft", String(rawSelBounds.left));
+      qs.set("selTop", String(rawSelBounds.top));
+      qs.set("selRight", String(rawSelBounds.right));
+      qs.set("selBottom", String(rawSelBounds.bottom));
+    }
+    if (maskImageId) {
+      qs.set("maskImageId", maskImageId);
+    }
 
     const uploadUrl = `${BRIDGE_BASE}/bridge/upload-capture?${qs.toString()}`;
     let meta = null;
@@ -316,6 +420,40 @@
     const preserveAspect = !!(payload && payload.preserveAspect);
     const replaceLayerId =
       payload && typeof payload.replaceLayerId === "number" ? payload.replaceLayerId : null;
+    const applyMask = !!(payload && payload.applyMask);
+    const maskFeatherPx = Math.max(
+      0,
+      Math.min(64, Number(payload?.maskFeatherPx ?? 0) || 0)
+    );
+    const maskImageId = (payload && payload.maskImageId) || null;
+    const selectionBounds = (payload && payload.selectionBounds) || null;
+
+    function readBoundsRect(b) {
+      if (!b) return null;
+      const left = Number(b.left);
+      const top = Number(b.top);
+      const right = Number(b.right);
+      const bottom = Number(b.bottom);
+      if (![left, top, right, bottom].every((n) => Number.isFinite(n))) return null;
+      if (right <= left || bottom <= top) return null;
+      return {
+        left: Math.round(left),
+        top: Math.round(top),
+        right: Math.round(right),
+        bottom: Math.round(bottom)
+      };
+    }
+
+    function boundsMatchWithin(a, b, tol) {
+      return !!(
+        a &&
+        b &&
+        Math.abs(a.left - b.left) <= tol &&
+        Math.abs(a.top - b.top) <= tol &&
+        Math.abs(a.right - b.right) <= tol &&
+        Math.abs(a.bottom - b.bottom) <= tol
+      );
+    }
 
     if (expectedDocId !== null && doc.id !== expectedDocId) {
       let matched = null;
@@ -363,6 +501,48 @@
     let targetBox = null;
     let deltaInfo = null;
     let placedAboveLayerName = null;
+    let maskApplied = false;
+    let maskMode = "none";
+    let maskError = null;
+
+    // 预取兜底蒙版原始字节，避免在 executeAsModal 内阻塞等待网络 I/O
+    let maskRawBuf = null;
+    let maskFetchError = null;
+    let maskOrigW = 0;
+    let maskOrigH = 0;
+    if (
+      applyMask &&
+      maskImageId &&
+      fitMode === "selection" &&
+      targetBounds &&
+      targetBounds.right > targetBounds.left &&
+      targetBounds.bottom > targetBounds.top
+    ) {
+      const preDesired = clampBoundsToDoc(targetBounds, docW, docH);
+      const preW = preDesired.right - preDesired.left;
+      const preH = preDesired.bottom - preDesired.top;
+      if (preW > 0 && preH > 0) {
+        try {
+          const maskRes = await fetchWithTimeout(
+            `${BRIDGE_BASE}/bridge/mask-raw/${encodeURIComponent(maskImageId)}?w=${preW}&h=${preH}`,
+            {},
+            15000,
+            "拉取选区蒙版"
+          );
+          if (maskRes.ok) {
+            maskRawBuf = await maskRes.arrayBuffer();
+            const ow = Number(maskRes.headers.get("X-CB-Mask-Orig-Width"));
+            const oh = Number(maskRes.headers.get("X-CB-Mask-Orig-Height"));
+            maskOrigW = Number.isFinite(ow) ? ow : 0;
+            maskOrigH = Number.isFinite(oh) ? oh : 0;
+          } else {
+            maskFetchError = `HTTP ${maskRes.status}`;
+          }
+        } catch (err) {
+          maskFetchError = err && err.message ? err.message : String(err);
+        }
+      }
+    }
 
     function findLayerInTree(targetId, container) {
       const list = container && container.layers ? container.layers : [];
@@ -467,28 +647,50 @@
 
       // 若当前存在活动选区，先暂存到临时通道并取消选区，防止 placeEvent 受选区蒙版/中心偏移干扰，结束后原样恢复
       const tmpChanName = `__cb_sel_${Date.now()}`;
+      const hadPreSelection = !!(doc.selection && doc.selection.bounds);
       let savedSelection = false;
-      try {
-        if (doc.selection && doc.selection.bounds) {
+      let createdTempChannel = false;
+      let preSelBounds = null;
+      if (hadPreSelection) {
+        const preB = readBounds(doc.selection.bounds, docRes);
+        if (preB) {
+          preSelBounds = {
+            left: Math.round(preB.left),
+            top: Math.round(preB.top),
+            right: Math.round(preB.right),
+            bottom: Math.round(preB.bottom)
+          };
+        }
+        try {
           await action.batchPlay(
             [
               {
                 _obj: "duplicate",
                 _target: [{ _ref: "channel", _property: "selection" }],
                 name: tmpChanName
-              },
-              {
-                _obj: "set",
-                _target: [{ _ref: "channel", _property: "selection" }],
-                to: { _enum: "ordinal", _value: "none" }
               }
             ],
             {}
           );
+          createdTempChannel = true;
           savedSelection = true;
+        } catch (_) {
+          savedSelection = false;
         }
-      } catch (_) {
-        savedSelection = false;
+        if (createdTempChannel) {
+          try {
+            await action.batchPlay(
+              [
+                {
+                  _obj: "set",
+                  _target: [{ _ref: "channel", _property: "selection" }],
+                  to: { _enum: "ordinal", _value: "none" }
+                }
+              ],
+              {}
+            );
+          } catch (_) {}
+        }
       }
 
       try {
@@ -623,6 +825,236 @@
             } catch (_) {}
           }
 
+          // 非破坏性选区蒙版：完全不影响上方 0px 精准缩放/平移与图层层级
+          if (applyMask) {
+            try {
+              const expectedSel =
+                readBoundsRect(selectionBounds) || readBoundsRect(targetBounds);
+              const activeSelectionMatches = !!(
+                savedSelection &&
+                preSelBounds &&
+                boundsMatchWithin(preSelBounds, expectedSel, 2)
+              );
+              let fastPathError = null;
+              let savedMaskError = null;
+              let activeSelectionTried = false;
+
+              const tryActiveSelectionMask = async () => {
+                if (activeSelectionTried || !activeSelectionMatches) return;
+                activeSelectionTried = true;
+                try {
+                  await action.batchPlay(
+                    [
+                      {
+                        _obj: "select",
+                        _target: [{ _ref: "layer", _id: layer.id }],
+                        makeVisible: false
+                      },
+                      {
+                        _obj: "set",
+                        _target: [{ _ref: "channel", _property: "selection" }],
+                        to: { _ref: "channel", _name: tmpChanName }
+                      }
+                    ],
+                    {}
+                  );
+                  await action.batchPlay(
+                    [
+                      {
+                        _obj: "make",
+                        _target: [
+                          { _ref: "channel", _enum: "channel", _value: "mask" }
+                        ],
+                        using: {
+                          _enum: "userMaskEnabled",
+                          _value: "revealSelection"
+                        }
+                      }
+                    ],
+                    {}
+                  );
+                  maskApplied = true;
+                  maskMode = "active-selection";
+                } catch (fastErr) {
+                  fastPathError = fastErr;
+                }
+              };
+
+              const savedMaskUsable = !!(
+                maskImageId &&
+                maskRawBuf &&
+                maskRawBuf.byteLength >= wantW * wantH &&
+                typeof imaging.createImageDataFromBuffer === "function" &&
+                typeof imaging.putLayerMask === "function"
+              );
+              const maskWasDownscaled =
+                maskOrigW > 0 &&
+                maskOrigH > 0 &&
+                (maskOrigW < wantW || maskOrigH < wantH);
+              const preferActiveSelection =
+                activeSelectionMatches && (!savedMaskUsable || maskWasDownscaled);
+
+              if (preferActiveSelection) {
+                await tryActiveSelectionMask();
+              }
+
+              if (!maskApplied && savedMaskUsable) {
+                let savedMaskCreated = false;
+                let maskImgData = null;
+                try {
+                  await action.batchPlay(
+                    [
+                      {
+                        _obj: "select",
+                        _target: [{ _ref: "layer", _id: layer.id }],
+                        makeVisible: false
+                      },
+                      {
+                        _obj: "make",
+                        _target: [
+                          { _ref: "channel", _enum: "channel", _value: "mask" }
+                        ],
+                        using: { _enum: "userMaskEnabled", _value: "hideAll" }
+                      }
+                    ],
+                    {}
+                  );
+                  savedMaskCreated = true;
+                  maskImgData = await imaging.createImageDataFromBuffer(
+                    new Uint8Array(maskRawBuf),
+                    {
+                      width: wantW,
+                      height: wantH,
+                      components: 1,
+                      colorSpace: "Grayscale",
+                      colorProfile: "Gray Gamma 2.2"
+                    }
+                  );
+                  await imaging.putLayerMask({
+                    documentID: doc.id,
+                    layerID: layer.id,
+                    imageData: maskImgData,
+                    targetBounds: { left: desired.left, top: desired.top },
+                    replace: false
+                  });
+                  maskApplied = true;
+                  maskMode = "saved-mask";
+                } catch (savedErr) {
+                  savedMaskError = savedErr;
+                  if (savedMaskCreated) {
+                    try {
+                      await action.batchPlay(
+                        [
+                          {
+                            _obj: "delete",
+                            _target: [
+                              { _ref: "channel", _enum: "channel", _value: "mask" }
+                            ]
+                          }
+                        ],
+                        {}
+                      );
+                    } catch (_) {}
+                  }
+                } finally {
+                  if (maskImgData && typeof maskImgData.dispose === "function") {
+                    try { maskImgData.dispose(); } catch (_) {}
+                  }
+                }
+              }
+
+              if (!maskApplied) {
+                await tryActiveSelectionMask();
+              }
+
+              if (!maskApplied) {
+                const rect = readBoundsRect(selectionBounds);
+                if (rect && hadPreSelection && !savedSelection) {
+                  // 原有选区未能成功暂存到临时通道：保留用户当前选区，绝不覆盖或取消
+                } else if (rect) {
+                  await action.batchPlay(
+                    [
+                      {
+                        _obj: "select",
+                        _target: [{ _ref: "layer", _id: layer.id }],
+                        makeVisible: false
+                      },
+                      {
+                        _obj: "set",
+                        _target: [{ _ref: "channel", _property: "selection" }],
+                        to: {
+                          _obj: "rectangle",
+                          top: { _unit: "pixelsUnit", _value: rect.top },
+                          left: { _unit: "pixelsUnit", _value: rect.left },
+                          bottom: { _unit: "pixelsUnit", _value: rect.bottom },
+                          right: { _unit: "pixelsUnit", _value: rect.right }
+                        }
+                      },
+                      {
+                        _obj: "make",
+                        _target: [
+                          { _ref: "channel", _enum: "channel", _value: "mask" }
+                        ],
+                        using: {
+                          _enum: "userMaskEnabled",
+                          _value: "revealSelection"
+                        }
+                      }
+                    ],
+                    {}
+                  );
+                  maskApplied = true;
+                  maskMode = "bounds-rect";
+                  if (!hadPreSelection) {
+                    try {
+                      await action.batchPlay(
+                        [
+                          {
+                            _obj: "set",
+                            _target: [{ _ref: "channel", _property: "selection" }],
+                            to: { _enum: "ordinal", _value: "none" }
+                          }
+                        ],
+                        {}
+                      );
+                    } catch (_) {}
+                  }
+                } else if (fastPathError) {
+                  maskError = fastPathError && fastPathError.message
+                    ? fastPathError.message
+                    : String(fastPathError);
+                } else if (savedMaskError) {
+                  maskError = savedMaskError && savedMaskError.message
+                    ? savedMaskError.message
+                    : String(savedMaskError);
+                } else if (maskFetchError) {
+                  maskError = `蒙版拉取失败: ${maskFetchError}`;
+                }
+              }
+
+              if (maskApplied && maskFeatherPx > 0) {
+                await action.batchPlay(
+                  [
+                    {
+                      _obj: "set",
+                      _target: [
+                        { _ref: "layer", _enum: "ordinal", _value: "targetEnum" }
+                      ],
+                      to: {
+                        _obj: "layer",
+                        userMaskFeather: { _unit: "pixelsUnit", _value: maskFeatherPx }
+                      }
+                    }
+                  ],
+                  {}
+                );
+              }
+            } catch (err) {
+              maskError = err && err.message ? err.message : String(err);
+              setLog(`蒙版应用失败（图层回贴不受影响）：${maskError}`);
+            }
+          }
+
           const finalB = readBounds(layer.boundsNoEffects || layer.bounds, docRes);
           if (finalB) {
             placedBounds = {
@@ -664,7 +1096,16 @@
                   _obj: "set",
                   _target: [{ _ref: "channel", _property: "selection" }],
                   to: { _ref: "channel", _name: tmpChanName }
-                },
+                }
+              ],
+              {}
+            );
+          } catch (_) {}
+        }
+        if (createdTempChannel) {
+          try {
+            await action.batchPlay(
+              [
                 {
                   _obj: "delete",
                   _target: [{ _ref: "channel", _name: tmpChanName }]
@@ -687,7 +1128,11 @@
       docResolution: docRes,
       targetBounds: targetBox,
       actualBounds: placedBounds,
-      delta: deltaInfo
+      delta: deltaInfo,
+      maskApplied,
+      maskMode,
+      maskFeatherPx,
+      maskError: maskError || null
     };
   }
 

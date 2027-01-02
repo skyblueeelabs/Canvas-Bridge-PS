@@ -7,6 +7,9 @@ import type {
   BridgePluginStatus,
   BridgeStatus,
   CapturedImage,
+  ComfyWorkflowInspectResult,
+  ComfyWorkflowItem,
+  ComfyModelCatalog,
   FetchModelsResult,
   GenerateRequest,
   GenerationTask,
@@ -58,8 +61,12 @@ export const api = {
   getBridgePluginStatus: () => invoke<BridgePluginStatus>("get_bridge_plugin_status"),
   installBridgePlugin: () => invoke<BridgePluginStatus>("install_bridge_plugin"),
   resolveUxpDir: (path: string) => invoke<string>("resolve_uxp_dir", { path }),
-  captureFromPs: (mode: "auto" | "selection" | "document", maxEdge?: number) =>
-    invoke<CapturedImage>("capture_from_ps", { mode, maxEdge }),
+  captureFromPs: (
+    mode: "auto" | "selection" | "document",
+    maxEdge?: number,
+    contextPaddingPct?: number
+  ) =>
+    invoke<CapturedImage>("capture_from_ps", { mode, maxEdge, contextPaddingPct }),
   getCapturePreview: (captureId: string) =>
     invoke<string>("get_capture_preview", { captureId }),
   getImagePreview: (imageId: string) =>
@@ -73,6 +80,10 @@ export const api = {
     expectedDocId?: number | null;
     preserveAspect?: boolean;
     replaceLayerId?: number | null;
+    applyMask?: boolean;
+    maskFeatherPx?: number;
+    maskImageId?: string | null;
+    selectionBounds?: SelectionBounds | null;
   }) =>
     invoke<{ ok: boolean; layerId?: number; layerName?: string }>("place_image_to_ps", {
       imageId: params.imageId,
@@ -82,11 +93,32 @@ export const api = {
       taskId: params.taskId,
       expectedDocId: params.expectedDocId ?? null,
       preserveAspect: params.preserveAspect ?? false,
-      replaceLayerId: params.replaceLayerId ?? null
+      replaceLayerId: params.replaceLayerId ?? null,
+      applyMask: params.applyMask,
+      maskFeatherPx: params.maskFeatherPx,
+      maskImageId: params.maskImageId ?? null,
+      selectionBounds: params.selectionBounds ?? null
     }),
   getProxyStatus: () => invoke<ProxyStatus>("get_proxy_status"),
   fetchProviderModels: (profile: ProviderProfile) =>
     invoke<FetchModelsResult>("fetch_provider_models", { profile }),
+  listComfyWorkflows: () => invoke<ComfyWorkflowItem[]>("list_comfy_workflows"),
+  listComfyWorkflowTemplates: () => invoke<ComfyWorkflowItem[]>("list_comfy_workflow_templates"),
+  fetchComfyCatalog: (profile: ProviderProfile) =>
+    invoke<ComfyModelCatalog>("fetch_comfy_catalog", { profile }),
+  inspectComfyWorkflow: (rawJson: string, suggestedName?: string | null) =>
+    invoke<ComfyWorkflowInspectResult>("inspect_comfy_workflow", {
+      rawJson,
+      suggestedName: suggestedName ?? null
+    }),
+  inspectComfyWorkflowFile: (path: string) =>
+    invoke<ComfyWorkflowInspectResult>("inspect_comfy_workflow_file", { path }),
+  inspectComfyWorkflowContent: (filename: string, contentBase64: string) =>
+    invoke<ComfyWorkflowInspectResult>("inspect_comfy_workflow_content", { filename, contentBase64 }),
+  saveComfyWorkflow: (item: ComfyWorkflowItem) =>
+    invoke<ComfyWorkflowItem[]>("save_comfy_workflow", { item }),
+  deleteComfyWorkflow: (workflowId: string) =>
+    invoke<ComfyWorkflowItem[]>("delete_comfy_workflow", { workflowId }),
   fetchSdWebUiResources: (profile: ProviderProfile) =>
     invoke<SdWebUiResources>("fetch_sd_webui_resources", { profile }),
   queryProviderBalance: (profile: ProviderProfile) =>

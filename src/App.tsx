@@ -15,6 +15,7 @@ import {
 import { LogPanel } from "./components/LogPanel";
 import { OutputWorkbench } from "./components/OutputWorkbench";
 import { UpdateModal } from "./components/UpdateModal";
+import { ComfyWorkflowModal } from "./components/ComfyWorkflowModal";
 import {
   loadCachedBalances,
   logsStore,
@@ -29,6 +30,8 @@ import type {
   BridgePluginStatus,
   BridgeStatus,
   CapturedImage,
+  ComfyModelCatalog,
+  ComfyWorkflowItem,
   DockMode,
   GeneratedImage,
   GenerationTask,
@@ -56,6 +59,31 @@ const SITE_URL_CN = "https://1j8rgqux2ygtj.space.mcode.cn";
 const SITE_URL_GLOBAL = "https://skyblueeelabs.github.io/Canvas-Bridge-PS/";
 const GITHUB_REPO_URL = "https://github.com/skyblueeelabs/Canvas-Bridge-PS";
 
+function comfyMappedString(workflow: ComfyWorkflowItem | null, ref?: { nodeId: string; field: string } | null): string {
+  if (!workflow || !ref) return "";
+  const node = workflow.workflowJson[ref.nodeId] as { inputs?: Record<string, unknown> } | undefined;
+  const value = node?.inputs?.[ref.field];
+  return typeof value === "string" ? value : "";
+}
+
+function comfyMappedNumber(workflow: ComfyWorkflowItem | null, ref?: { nodeId: string; field: string } | null): number | null {
+  if (!workflow || !ref) return null;
+  const node = workflow.workflowJson[ref.nodeId] as { inputs?: Record<string, unknown> } | undefined;
+  const value = node?.inputs?.[ref.field];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function comfyPrimaryModelType(workflow: ComfyWorkflowItem | null): "checkpoint" | "unet" | null {
+  if (!workflow) return null;
+  return workflow.mapping.primaryModelType || (workflow.mapping.checkpoint ? "checkpoint" : workflow.mapping.unet ? "unet" : null);
+}
+
+function comfyPrimaryModelRef(workflow: ComfyWorkflowItem | null) {
+  if (!workflow) return null;
+  const type = comfyPrimaryModelType(workflow);
+  return workflow.mapping.primaryModel || (type === "unet" ? workflow.mapping.unet : workflow.mapping.checkpoint || workflow.mapping.unet) || null;
+}
+
 function dockLabel(mode: DockMode): string {
   if (mode === "smart-ps-top") return "智能置顶PS";
   if (mode === "always-on-top") return "全局置顶";
@@ -70,7 +98,7 @@ function nextDockMode(mode: DockMode): DockMode {
 
 function maySupportBalance(p?: ProviderProfile | null): boolean {
   if (!p) return false;
-  if (p.protocol === "sd-web-ui" || p.protocol === "running-hub") return true;
+  if (p.protocol === "sd-web-ui" || p.protocol === "comfy-ui" || p.protocol === "running-hub") return true;
   if (p.protocol === "gemini") return false;
   const tag = (p.presetTag || "").trim().toLowerCase();
   const url = (p.baseUrl || "").trim().toLowerCase();
@@ -192,6 +220,9 @@ export const App: React.FC = () => {
   const [fitMode, setFitMode] = useState<"selection" | "canvas" | "center">("selection");
   const [autoPlace, setAutoPlace] = useState(true);
   const [lockShapeOnEdit, setLockShapeOnEdit] = useState(false);
+  const [contextPaddingPct, setContextPaddingPct] = useState(0);
+  const [applySelectionMask, setApplySelectionMask] = useState(true);
+  const [maskFeatherPx, setMaskFeatherPx] = useState(8);
   const [sdDenoising, setSdDenoising] = useState(0.45);
   const [sdSteps, setSdSteps] = useState(24);
   const [sdCfgScale, setSdCfgScale] = useState(7.0);
@@ -211,9 +242,28 @@ export const App: React.FC = () => {
   const [sdAdvancedOpen, setSdAdvancedOpen] = useState(false);
   const [sdResources, setSdResources] = useState<SdWebUiResources | null>(null);
   const [sdResourcesLoading, setSdResourcesLoading] = useState(false);
+  const [comfyWorkflows, setComfyWorkflows] = useState<ComfyWorkflowItem[]>([]);
+  const [comfyModalOpen, setComfyModalOpen] = useState(false);
+  const [comfyCatalog, setComfyCatalog] = useState<ComfyModelCatalog | null>(null);
+  const [comfyCatalogLoading, setComfyCatalogLoading] = useState(false);
+  const [comfyModelOverride, setComfyModelOverride] = useState("");
+  const [comfyStepsTouched, setComfyStepsTouched] = useState(false);
+  const [comfyCfgTouched, setComfyCfgTouched] = useState(false);
+
+  useEffect(() => {
+    if (!settings) return;
+    setContextPaddingPct(settings.contextPaddingPct ?? 0);
+    setApplySelectionMask(settings.autoApplySelectionMask ?? true);
+    setMaskFeatherPx(settings.maskFeatherPx ?? 8);
+  }, [
+    settings?.contextPaddingPct,
+    settings?.autoApplySelectionMask,
+    settings?.maskFeatherPx
+  ]);
 
   // UI feedback states
   const [busyCapture, setBusyCapture] = useState(false);
+  const [autoCaptureRetryTick, setAutoCaptureRetryTick] = useState(0);
   const [busyModelIds, setBusyModelIds] = useState<string[]>([]);
   const [balances, setBalances] = useState<Record<string, ProviderBalance>>(() =>
     loadCachedBalances()
@@ -321,10 +371,15 @@ export const App: React.FC = () => {
   const previewInFlightRef = useRef<Set<string>>(new Set());
   const fullImageInFlightRef = useRef<Set<string>>(new Set());
   const activeProfileRef = useRef<ProviderProfile | null>(null);
+  const comfyCatalogRequestIdRef = useRef(0);
   const queriedBalanceKeyRef = useRef<Record<string, string>>({});
   const fetchedSdResKeyRef = useRef<string>("");
   const taskStatusRef = useRef<Record<string, string>>({});
   const lastAutoCapSigRef = useRef<string>("");
+  const captureSeqRef = useRef(0);
+  const captureInFlightRef = useRef(false);
+  const captureInFlightSeqRef = useRef(0);
+  const pendingAutoCaptureRef = useRef<{ sig: string; docId?: number } | null>(null);
 
   const pushLog = (level: LogLevel, text: string, detail?: string) => {
     logsStore.push(level, text, detail);
@@ -347,7 +402,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     (async () => {
       try {
-        const [s, p, ph, t, st, pluginSt, dataInfo, ver, proxySt, installs] = await Promise.all([
+        const [s, p, ph, t, st, pluginSt, dataInfo, ver, proxySt, installs, comfyWfs] = await Promise.all([
           api.getSettings(),
           api.getPresets(),
           api.getPromptHistory(),
@@ -357,9 +412,11 @@ export const App: React.FC = () => {
           api.getAppDataInfo().catch(() => null),
           api.getAppVersion().catch(() => "0.1.0"),
           api.getProxyStatus().catch(() => null),
-          api.listPhotoshopInstallations().catch(() => [] as PhotoshopInstallation[])
+          api.listPhotoshopInstallations().catch(() => [] as PhotoshopInstallation[]),
+          api.listComfyWorkflows().catch(() => [] as ComfyWorkflowItem[])
         ]);
         setSettings(s);
+        setComfyWorkflows(comfyWfs);
         setPsInstalls(installs);
         setBackupDirDraft(s.backupDir || "");
         setProxyUrlDraft(s.proxyUrl || "");
@@ -389,6 +446,9 @@ export const App: React.FC = () => {
         }
         setAutoPlace(s.autoPlaceAfterGen);
         setLockShapeOnEdit(s.lockShapeOnEdit ?? false);
+        setContextPaddingPct(s.contextPaddingPct ?? 0);
+        setApplySelectionMask(s.autoApplySelectionMask ?? true);
+        setMaskFeatherPx(s.maskFeatherPx ?? 8);
         setFitMode(s.defaultFitMode || "selection");
         const active = s.profiles.find((x) => x.id === s.activeProfileId) || s.profiles[0];
         const polish = s.profiles.find((x) => x.id === s.activePolishProfileId) || active;
@@ -467,7 +527,12 @@ export const App: React.FC = () => {
           recordModelDuration(updated.model, updated.durationMs);
         }
         const cur = activeProfileRef.current;
-        if (cur && cur.protocol !== "sd-web-ui" && maySupportBalance(cur) && cur.apiKey.trim()) {
+        if (
+          cur &&
+          cur.protocol !== "sd-web-ui" &&
+          maySupportBalance(cur) &&
+          (cur.protocol === "comfy-ui" || cur.apiKey.trim())
+        ) {
           handleQueryBalance(cur, true);
         }
       }
@@ -688,6 +753,97 @@ export const App: React.FC = () => {
     );
   }, [settings]);
 
+  const activeComfyWorkflow = useMemo(
+    () =>
+      comfyWorkflows.find((w) => w.name === selectedModel.trim() || w.id === selectedModel.trim()) ||
+      comfyWorkflows[0] ||
+      null,
+    [comfyWorkflows, selectedModel]
+  );
+  const comfySupportsReferences = Boolean(
+    activeComfyWorkflow?.mapping.referenceImage ||
+      activeComfyWorkflow?.mapping.supportsMultiReference
+  );
+  const comfyReferenceUploadDisabled =
+    activeProfile?.protocol === "comfy-ui" && !comfySupportsReferences;
+  const comfyReferenceUploadDisabledRef = useRef(comfyReferenceUploadDisabled);
+  comfyReferenceUploadDisabledRef.current = comfyReferenceUploadDisabled;
+  const isComfyReferenceWorkflow =
+    activeProfile?.protocol === "comfy-ui" && comfySupportsReferences;
+
+  useEffect(() => {
+    activeProfileRef.current = activeProfile;
+  }, [activeProfile]);
+
+  const requestComfyCatalog = async (profile: ProviderProfile, showError = true) => {
+    const requestId = ++comfyCatalogRequestIdRef.current;
+    const isCurrent = () => {
+      const current = activeProfileRef.current;
+      return requestId === comfyCatalogRequestIdRef.current && current?.id === profile.id && current.baseUrl === profile.baseUrl && current.protocol === profile.protocol;
+    };
+    setComfyCatalogLoading(true);
+    try {
+      const catalog = await api.fetchComfyCatalog(profile);
+      if (isCurrent()) setComfyCatalog(catalog);
+    } catch (error) {
+      if (isCurrent()) {
+        setComfyCatalog(null);
+        if (showError) showToast(`读取 ComfyUI 模型目录失败：${String(error)}`, "err");
+      }
+    } finally {
+      if (isCurrent()) setComfyCatalogLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeProfile?.protocol !== "comfy-ui") {
+      comfyCatalogRequestIdRef.current += 1;
+      setComfyCatalog(null);
+      setComfyModelOverride("");
+      return;
+    }
+    void requestComfyCatalog(activeProfile);
+    return () => {
+      comfyCatalogRequestIdRef.current += 1;
+    };
+  }, [activeProfile?.id, activeProfile?.baseUrl, activeProfile?.protocol]);
+
+  useEffect(() => {
+    if (activeProfile?.protocol !== "comfy-ui" || !activeComfyWorkflow || !comfyCatalog) return;
+    const primaryType = comfyPrimaryModelType(activeComfyWorkflow);
+    const primaryRef = comfyPrimaryModelRef(activeComfyWorkflow);
+    const choices = primaryType === "unet" ? comfyCatalog.unets : comfyCatalog.checkpoints;
+    const original = comfyMappedString(activeComfyWorkflow, primaryRef);
+    const nextModel = choices.includes(original) ? original : choices[0] || "";
+    setComfyModelOverride(nextModel);
+  }, [activeProfile?.protocol, activeComfyWorkflow, comfyCatalog]);
+
+  useEffect(() => {
+    if (activeProfile?.protocol !== "comfy-ui" || !activeComfyWorkflow) return;
+    const mapping = activeComfyWorkflow.mapping;
+    const defaults = {
+      steps: comfyMappedNumber(activeComfyWorkflow, mapping.steps) ?? 24,
+      cfg: comfyMappedNumber(activeComfyWorkflow, mapping.cfg) ?? 7,
+      denoise: comfyMappedNumber(activeComfyWorkflow, mapping.denoise) ?? 0.45,
+      seed: comfyMappedNumber(activeComfyWorkflow, mapping.seed) ?? -1
+    };
+    setComfyStepsTouched(false);
+    setComfyCfgTouched(false);
+    setSdSteps(defaults.steps);
+    setSdCfgScale(defaults.cfg);
+    setSdDenoising(defaults.denoise);
+    setSdSeed(defaults.seed);
+  }, [activeProfile?.protocol, activeComfyWorkflow]);
+
+  useEffect(() => {
+    if (activeProfile?.protocol !== "comfy-ui" || !activeComfyWorkflow) return;
+    const fastModel = /lightning|turbo|lcm|schnell/i.test(comfyModelOverride);
+    const defaultSteps = comfyMappedNumber(activeComfyWorkflow, activeComfyWorkflow.mapping.steps) ?? 24;
+    const defaultCfg = comfyMappedNumber(activeComfyWorkflow, activeComfyWorkflow.mapping.cfg) ?? 7;
+    if (!comfyStepsTouched) setSdSteps(fastModel ? 6 : defaultSteps);
+    if (!comfyCfgTouched) setSdCfgScale(fastModel ? 2 : defaultCfg);
+  }, [activeProfile?.protocol, activeComfyWorkflow, comfyModelOverride, comfyStepsTouched, comfyCfgTouched]);
+
   const polishProfile = useMemo(() => {
     if (!settings) return null;
     const found = settings.profiles.find((p) => p.id === settings.activePolishProfileId);
@@ -704,14 +860,10 @@ export const App: React.FC = () => {
   const imageBusy = !!activeProfile && busyModelIds.includes(activeProfile.id);
   const polishBusy = !!polishProfile && busyModelIds.includes(polishProfile.id);
 
-  useEffect(() => {
-    activeProfileRef.current = activeProfile;
-  }, [activeProfile]);
-
   const handleQueryBalance = async (targetProfile?: ProviderProfile | null, silent = false) => {
     const prof = targetProfile || activeProfileRef.current;
     if (!prof) return;
-    if (prof.protocol !== "sd-web-ui" && !maySupportBalance(prof)) {
+    if (prof.protocol !== "sd-web-ui" && prof.protocol !== "comfy-ui" && !maySupportBalance(prof)) {
       setBalances((prev) => ({
         ...prev,
         [prof.id]: {
@@ -723,7 +875,7 @@ export const App: React.FC = () => {
       }));
       return;
     }
-    if (prof.protocol !== "sd-web-ui" && !prof.apiKey.trim()) {
+    if (prof.protocol !== "sd-web-ui" && prof.protocol !== "comfy-ui" && !prof.apiKey.trim()) {
       if (!silent) showToast("请先填写 API Key 再查询余额", "err");
       return;
     }
@@ -821,7 +973,7 @@ export const App: React.FC = () => {
     );
     for (const prof of targets) {
       const sig = `${prof.protocol}|${prof.baseUrl}|${prof.apiKey}`;
-      if (prof.protocol === "sd-web-ui") {
+      if (prof.protocol === "sd-web-ui" || prof.protocol === "comfy-ui") {
         if (queriedBalanceKeyRef.current[prof.id] !== sig) {
           queriedBalanceKeyRef.current[prof.id] = sig;
           handleQueryBalance(prof, true);
@@ -853,6 +1005,29 @@ export const App: React.FC = () => {
     } catch (e) {
       showToast(`保存失败: ${String(e)}`, "err");
       return false;
+    }
+  };
+
+  const applyContextPaddingPct = (pct: number, persist = true) => {
+    const clamped = Math.max(0, Math.min(60, Math.round(Number.isFinite(pct) ? pct : 0)));
+    setContextPaddingPct(clamped);
+    if (persist && settings) {
+      void persistSettings({ ...settings, contextPaddingPct: clamped }, true);
+    }
+  };
+
+  const applySelectionMaskSetting = (enabled: boolean, persist = true) => {
+    setApplySelectionMask(enabled);
+    if (persist && settings) {
+      void persistSettings({ ...settings, autoApplySelectionMask: enabled }, true);
+    }
+  };
+
+  const applyMaskFeatherPx = (px: number, persist = true) => {
+    const clamped = Math.max(0, Math.min(64, Math.round(Number.isFinite(px) ? px : 8)));
+    setMaskFeatherPx(clamped);
+    if (persist && settings) {
+      void persistSettings({ ...settings, maskFeatherPx: clamped }, true);
     }
   };
 
@@ -1067,25 +1242,47 @@ export const App: React.FC = () => {
 
   const handleCapture = async (mode: "auto" | "selection" | "document") => {
     const maxEdge = settings?.captureMaxEdge;
+    const seq = ++captureSeqRef.current;
+    captureInFlightRef.current = true;
+    captureInFlightSeqRef.current = seq;
     setBusyCapture(true);
     try {
-      const res = await api.captureFromPs(mode, maxEdge);
-      setCapture(res);
-      setFitMode(res.isSelection ? "selection" : "canvas");
-      showToast(
-        `已捕获${res.isSelection ? "选区" : "整图"} ${res.width}×${res.height}`,
-        "ok",
-        undefined,
-        false
+      const res = await api.captureFromPs(
+        mode,
+        maxEdge,
+        mode === "document" ? 0 : contextPaddingPct
       );
+      if (seq === captureSeqRef.current) {
+        setCapture(res);
+        setFitMode(res.isSelection ? "selection" : "canvas");
+        showToast(
+          `已捕获${res.isSelection ? "选区" : "整图"} ${res.width}×${res.height}`,
+          "ok",
+          undefined,
+          false
+        );
+      }
     } catch (e) {
-      showToast(String(e), "err", undefined, false);
+      if (seq === captureSeqRef.current) {
+        showToast(String(e), "err", undefined, false);
+      }
     } finally {
-      setBusyCapture(false);
+      if (captureInFlightSeqRef.current === seq) {
+        captureInFlightRef.current = false;
+        setBusyCapture(false);
+      }
+      if (pendingAutoCaptureRef.current) {
+        setAutoCaptureRetryTick((n) => n + 1);
+      }
     }
   };
 
   const addReferenceFile = (file: File) => {
+    if (comfyReferenceUploadDisabledRef.current) return;
+    if (!file.type.startsWith("image/")) {
+      showToast("参考文件必须是图片", "info");
+      return;
+    }
     if (file.size > 20 * 1024 * 1024) {
       showToast(`参考图「${file.name || "剪贴板图片"}」超过 20 MB，请压缩后再添加`, "err");
       return;
@@ -1152,12 +1349,28 @@ export const App: React.FC = () => {
       showToast("请输入提示词", "err");
       return;
     }
+    if (activeProfile.protocol === "comfy-ui" && activeComfyWorkflow?.mapping.inputImage && !capture) {
+      showToast("当前是图生图工作流，请先捕获 Photoshop 选区或画布；也可以切换到文生图工作流", "err");
+      return;
+    }
     if (count <= 1) {
       if (activeProfile.protocol === "sd-web-ui") {
         if (!activeProfile.baseUrl.trim()) {
           showToast("本地 SD 尚未填写接口地址（如 http://127.0.0.1:7860）", "err");
           setEditingProfileId(activeProfile.id);
           setTab("suppliers");
+          return;
+        }
+      } else if (activeProfile.protocol === "comfy-ui") {
+        if (!activeProfile.baseUrl.trim()) {
+          showToast("本地 ComfyUI 尚未填写接口地址（如 http://127.0.0.1:8188）", "err");
+          setEditingProfileId(activeProfile.id);
+          setTab("suppliers");
+          return;
+        }
+        if (comfyWorkflows.length === 0) {
+          showToast("没有可用的 ComfyUI 工作流，请从内置模板或文件导入", "err");
+          setComfyModalOpen(true);
           return;
         }
       } else {
@@ -1189,6 +1402,20 @@ export const App: React.FC = () => {
         }
         continue;
       }
+      if (prof.protocol === "comfy-ui") {
+        if (!prof.baseUrl.trim()) {
+          showToast(`第 ${i + 1} 张：本地 ComfyUI「${prof.name}」未填写接口地址`, "err");
+          setEditingProfileId(prof.id);
+          setTab("suppliers");
+          return;
+        }
+        if (comfyWorkflows.length === 0) {
+          showToast(`第 ${i + 1} 张：没有可用的 ComfyUI 工作流`, "err");
+          setComfyModalOpen(true);
+          return;
+        }
+        continue;
+      }
       if (!prof.apiKey.trim()) {
         showToast(`第 ${i + 1} 张：供应商「${prof.name}」未填写 API Key`, "err");
         setEditingProfileId(prof.id);
@@ -1202,6 +1429,10 @@ export const App: React.FC = () => {
       }
     }
 
+    const hasSelectionCapture = Boolean(
+      capture?.isSelection &&
+        (capture.selectionBounds || capture.maskImageId || capture.bounds)
+    );
     try {
       const created = await api.submitGeneration({
         profileId: activeProfile.id,
@@ -1214,8 +1445,13 @@ export const App: React.FC = () => {
         captureId: capture?.id ?? null,
         captureBounds: capture?.bounds ?? null,
         captureDocId: capture?.docId ?? null,
-        referenceImages: refs.map((r) => ({ name: r.name, mime: r.mime, base64: r.base64 })),
-        sourceName: capture?.docTitle || (refs.length > 0 ? refs[0].name : null),
+        selectionBounds: capture?.selectionBounds ?? null,
+        maskImageId: capture?.maskImageId ?? null,
+        applyMask:
+          applySelectionMask && fitMode === "selection" && hasSelectionCapture,
+        maskFeatherPx,
+        referenceImages: (comfyReferenceUploadDisabled ? [] : refs).map((r) => ({ name: r.name, mime: r.mime, base64: r.base64 })),
+        sourceName: capture?.docTitle || (!comfyReferenceUploadDisabled && refs.length > 0 ? refs[0].name : null),
         slots: count > 1 ? effectiveSlots : undefined,
         autoPlace,
         fitMode,
@@ -1234,7 +1470,15 @@ export const App: React.FC = () => {
         sdHiresFix,
         sdHiresScale,
         sdHiresUpscaler,
-        sdHiresDenoising
+        sdHiresDenoising,
+        comfyWorkflowId:
+          activeProfile.protocol === "comfy-ui"
+            ? comfyWorkflows.find((w) => w.name === selectedModel.trim() || w.id === selectedModel.trim())?.id ||
+              comfyWorkflows[0]?.id ||
+              null
+            : null,
+        comfyModelOverride:
+          activeProfile.protocol === "comfy-ui" ? comfyModelOverride || null : null
       });
       setSelectedOutputTaskId(created.id);
       const trimmedPrompt = prompt.trim();
@@ -1309,11 +1553,13 @@ export const App: React.FC = () => {
       (t.model.includes(" / ") ? t.model.split(" / ")[0].trim() : t.model) ||
       selectedModel.trim();
     const targetProf = settings?.profiles.find((p) => p.id === profileId);
-    const allowEmptyModel = targetProf?.protocol === "sd-web-ui";
+    const allowEmptyModel =
+      targetProf?.protocol === "sd-web-ui" || targetProf?.protocol === "comfy-ui";
     if (!profileId || (!model && !allowEmptyModel)) {
       showToast("无法重试：缺少原任务的供应商或模型信息", "err");
       return;
     }
+    const hasTaskSelection = Boolean(t.selectionBounds || t.maskImageId);
     try {
       const retried = await api.submitGeneration({
         profileId,
@@ -1326,6 +1572,13 @@ export const App: React.FC = () => {
         captureId: t.captureId ?? null,
         captureBounds: t.captureBounds ?? null,
         captureDocId: t.captureDocId ?? null,
+        selectionBounds: t.selectionBounds ?? null,
+        maskImageId: t.maskImageId ?? null,
+        applyMask:
+          applySelectionMask &&
+          (t.fitMode || fitMode) === "selection" &&
+          hasTaskSelection,
+        maskFeatherPx,
         referenceImages: [],
         sourceName: t.sourceName ?? null,
         slots: taskSlots.length > 1 ? taskSlots : undefined,
@@ -1346,7 +1599,15 @@ export const App: React.FC = () => {
         sdHiresFix,
         sdHiresScale,
         sdHiresUpscaler,
-        sdHiresDenoising
+        sdHiresDenoising,
+        comfyWorkflowId:
+          targetProf?.protocol === "comfy-ui"
+            ? comfyWorkflows.find((w) => w.name === model || w.id === model)?.id ||
+              comfyWorkflows[0]?.id ||
+              null
+            : null,
+        comfyModelOverride:
+          targetProf?.protocol === "comfy-ui" ? comfyModelOverride || null : null
       });
       setSelectedOutputTaskId(retried.id);
       showToast("已重新提交生成任务", "info", undefined, false);
@@ -1819,6 +2080,7 @@ export const App: React.FC = () => {
     replaceLastLayer = false
   ) => {
     const targetFit = overrideFit || task.fitMode || fitMode;
+    const hasTaskSelection = Boolean(task.selectionBounds || task.maskImageId);
     const targetReplaceId = replaceLastLayer
       ? task.placedLayerId ??
         (lastPlacedLayer &&
@@ -1837,7 +2099,12 @@ export const App: React.FC = () => {
         taskId: task.id,
         expectedDocId: task.captureDocId ?? null,
         preserveAspect,
-        replaceLayerId: targetReplaceId
+        replaceLayerId: targetReplaceId,
+        applyMask:
+          applySelectionMask && targetFit === "selection" && hasTaskSelection,
+        maskFeatherPx,
+        maskImageId: task.maskImageId ?? null,
+        selectionBounds: task.selectionBounds ?? null
       });
       const newLayerId = typeof res?.layerId === "number" ? res.layerId : null;
       if (newLayerId != null) {
@@ -1877,22 +2144,56 @@ export const App: React.FC = () => {
       return;
     }
     const b = bridge.doc.selectionBounds;
-    const sig = `${bridge.doc.documentId ?? ""}|${b.left},${b.top},${b.right},${b.bottom}`;
-    if (sig === lastAutoCapSigRef.current) return;
+    const docId = bridge.doc.documentId;
+    const sig = `${docId ?? ""}|${b.left},${b.top},${b.right},${b.bottom}|${contextPaddingPct}`;
+    if (sig === lastAutoCapSigRef.current) {
+      if (captureInFlightRef.current) {
+        captureSeqRef.current = captureInFlightSeqRef.current;
+      }
+      pendingAutoCaptureRef.current = null;
+      return;
+    }
+    if (captureInFlightRef.current) {
+      // 捕获进行中选区再次变化：立即作废旧响应，并记录最新选区等待重试
+      captureSeqRef.current += 1;
+      pendingAutoCaptureRef.current = { sig, docId };
+      return;
+    }
     const timer = window.setTimeout(async () => {
+      if (captureInFlightRef.current || busyCapture) return;
       lastAutoCapSigRef.current = sig;
+      pendingAutoCaptureRef.current = null;
+      const seq = ++captureSeqRef.current;
+      captureInFlightRef.current = true;
+      captureInFlightSeqRef.current = seq;
       try {
-        const res = await api.captureFromPs("selection", settings.captureMaxEdge);
-        setCapture(res);
-        setFitMode("selection");
+        const res = await api.captureFromPs(
+          "selection",
+          settings.captureMaxEdge,
+          contextPaddingPct
+        );
+        if (seq === captureSeqRef.current) {
+          setCapture(res);
+          setFitMode("selection");
+        }
       } catch {
         // 静默预捕获失败不打扰用户
+      } finally {
+        if (captureInFlightSeqRef.current === seq) {
+          captureInFlightRef.current = false;
+        }
+        if (pendingAutoCaptureRef.current) {
+          setAutoCaptureRetryTick((n) => n + 1);
+        }
       }
     }, 400);
     return () => window.clearTimeout(timer);
   }, [
     settings?.autoCaptureOnSelection,
     settings?.captureMaxEdge,
+    contextPaddingPct,
+    busyCapture,
+    autoCaptureRetryTick,
     bridge.connected,
     bridge.doc.hasDocument,
     bridge.doc.hasSelection,
@@ -1918,7 +2219,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [tab, tasks, selectedOutputTaskId, fitMode, lastPlacedLayer]);
+  }, [tab, tasks, selectedOutputTaskId, fitMode, lastPlacedLayer, applySelectionMask, maskFeatherPx]);
 
   const handleDeleteTask = async (task: GenerationTask) => {
     try {
@@ -2725,7 +3026,9 @@ export const App: React.FC = () => {
                     {capsules.map(({ key, roleName, tone, profile: prof }) => {
                       const canQuery = maySupportBalance(prof);
                       const hasKeyOrLocal =
-                        prof.protocol === "sd-web-ui" || prof.apiKey.trim() !== "";
+                        prof.protocol === "sd-web-ui" ||
+                        prof.protocol === "comfy-ui" ||
+                        prof.apiKey.trim() !== "";
                       const busy = busyBalanceIds.includes(prof.id);
                       const bal = balances[prof.id];
                       const err = balanceErrors[prof.id];
@@ -2816,33 +3119,41 @@ export const App: React.FC = () => {
                   onSelect={handleSelectProfile}
                   onManage={() => setTab("suppliers")}
                 />
-                <ModelPicker
-                  selectedModel={selectedModel}
-                  enabledModels={activeProfile?.enabledImageModels}
-                  customModels={activeProfile?.customModels}
-                  imageModels={activeProfile?.imageModels || []}
-                  allModels={activeProfile?.allModels || []}
-                  loading={imageBusy}
-                  placeholder={
-                    activeProfile?.protocol === "sd-web-ui"
-                      ? "默认用 SD 当前模型（点 ↻ 拉取）"
-                      : undefined
-                  }
-                  onSelect={(m) => handleSelectModel(m, activeProfile?.id)}
-                  onManualAdd={(m) =>
-                    activeProfile && handleAddManualModel(activeProfile.id, m, "image", true)
-                  }
-                  onRefresh={() => handleRefreshModels()}
-                />
-                <button
-                  type="button"
-                  className="btn btn-sm btn-icon"
-                  title="刷新生图供应商模型列表"
-                  disabled={imageBusy || !activeProfile}
-                  onClick={() => handleRefreshModels()}
-                >
-                  {imageBusy ? "…" : "↻"}
-                </button>
+                {activeProfile?.protocol === "comfy-ui" ? (
+                  <div className="comfy-provider-summary">
+                    <span className="status-dot is-online" />
+                    <span>本机工作流与模型在下方工作台选择</span>
+                    <span className="comfy-provider-count">
+                      {comfyCatalogLoading ? "读取模型…" : `${comfyCatalog?.checkpoints.length || 0} Checkpoint`}
+                    </span>
+                  </div>
+                ) : (
+                  <>
+                    <ModelPicker
+                      selectedModel={selectedModel}
+                      enabledModels={activeProfile?.enabledImageModels}
+                      customModels={activeProfile?.customModels}
+                      imageModels={activeProfile?.imageModels || []}
+                      allModels={activeProfile?.allModels || []}
+                      loading={imageBusy}
+                      placeholder={activeProfile?.protocol === "sd-web-ui" ? "默认用 SD 当前模型（点 ↻ 拉取）" : undefined}
+                      onSelect={(m) => handleSelectModel(m, activeProfile?.id)}
+                      onManualAdd={(m) =>
+                        activeProfile && handleAddManualModel(activeProfile.id, m, "image", true)
+                      }
+                      onRefresh={() => handleRefreshModels()}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-icon"
+                      title="刷新生图供应商模型列表"
+                      disabled={imageBusy || !activeProfile}
+                      onClick={() => handleRefreshModels()}
+                    >
+                      {imageBusy ? "…" : "↻"}
+                    </button>
+                  </>
+                )}
               </div>
               <div className="ai-bar-row polish-bar">
                 <span className="bar-label">润饰</span>
@@ -2880,10 +3191,22 @@ export const App: React.FC = () => {
             </section>
 
             {/* 2. PS Capture & Reference Images */}
-            <section className="card">
+            <section
+              className="card"
+              onDragOver={(event) => {
+                if (!comfyReferenceUploadDisabled && Array.from(event.dataTransfer.types).includes("Files")) {
+                  event.preventDefault();
+                }
+              }}
+              onDrop={(event) => {
+                if (comfyReferenceUploadDisabled || !event.dataTransfer.files.length) return;
+                event.preventDefault();
+                for (const file of Array.from(event.dataTransfer.files)) addReferenceFile(file);
+              }}
+            >
               <div className="row between mb-6">
                 <span className="label">
-                  画布输入 {capture ? `(${capture.isSelection ? "选区" : "整图"} ${capture.width}×${capture.height})` : "（可选，不抓则为文生图）"}
+                  {isComfyReferenceWorkflow ? "图1 · PS 主图" : "画布输入"} {capture ? `(${capture.isSelection ? "选区" : "整图"} ${capture.width}×${capture.height})` : "（可选，不抓则为文生图）"}
                 </span>
                 <div className="row gap-4">
                   <input
@@ -2892,6 +3215,7 @@ export const App: React.FC = () => {
                     accept="image/*"
                     multiple
                     hidden
+                    disabled={comfyReferenceUploadDisabled}
                     onChange={(e) => {
                       for (const f of Array.from(e.target.files || [])) addReferenceFile(f);
                       e.target.value = "";
@@ -2900,10 +3224,11 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="btn btn-xs"
+                    disabled={comfyReferenceUploadDisabled}
                     onClick={() => fileInputRef.current?.click()}
-                    title="添加本地参考图（最多 5 张），或直接按 Ctrl+V 粘贴剪贴板图片"
+                    title={comfyReferenceUploadDisabled ? "当前 ComfyUI 工作流不支持参考图合成" : "添加本地参考图（最多 5 张），或直接按 Ctrl+V 粘贴剪贴板图片"}
                   >
-                    ＋ 参考图
+                    ＋ {isComfyReferenceWorkflow ? "图2+ 参考图" : "参考图"}
                   </button>
                   <button
                     type="button"
@@ -2937,7 +3262,11 @@ export const App: React.FC = () => {
                 <div className="capture-preview-box">
                   <img src={capture.previewDataUrl} alt="Captured from PS" />
                   <span className="capture-badge">
-                    {capture.isSelection ? "选区" : "整图"} · {capture.bounds.width}×{capture.bounds.height}
+                    {capture.isSelection
+                      ? `选区${(capture.contextPaddingPct ?? 0) > 0 ? ` +${capture.contextPaddingPct}% 扩边` : ""}`
+                      : "整图"}{" "}
+                    · {capture.bounds.width}×{capture.bounds.height}
+                    {capture.isSelection && capture.maskImageId ? " · 含蒙版" : ""}
                   </span>
                 </div>
               ) : (
@@ -2952,12 +3281,26 @@ export const App: React.FC = () => {
                 </button>
               )}
 
+              {isComfyReferenceWorkflow && (
+                <div className="comfy-ref-hint">
+                  提示词可用「图1」指代 PS 选区、「图2」指代参考图，例如：让图1人物穿上图2的外套。
+                </div>
+              )}
+              {comfyReferenceUploadDisabled && (
+                <div className="comfy-ref-hint is-muted">
+                  当前工作流不支持参考图合成；请选择支持参考图的 ComfyUI 工作流后再添加。
+                </div>
+              )}
+
               {/* Reference thumbnails */}
-              {refs.length > 0 && (
+              {!comfyReferenceUploadDisabled && refs.length > 0 && (
                 <div className="ref-strip">
-                  {refs.map((r) => (
+                  {refs.map((r, index) => (
                     <div key={r.id} className="ref-thumb">
                       <img src={r.previewUrl} alt={r.name} />
+                      {isComfyReferenceWorkflow && (
+                        <span className="ref-role-badge">图{index + 2}</span>
+                      )}
                       <button
                         type="button"
                         className="ref-del"
@@ -3228,6 +3571,157 @@ export const App: React.FC = () => {
                     </div>
                   </div>
                 </div>
+
+                {activeProfile?.protocol === "comfy-ui" && (() => {
+                  const wf = activeComfyWorkflow;
+                  const mapping = wf?.mapping;
+                  const isImg2Img = !!mapping?.inputImage;
+                  const isContextEdit = isImg2Img && !mapping?.denoise;
+                  const primaryType = comfyPrimaryModelType(wf);
+                  const primaryRef = comfyPrimaryModelRef(wf);
+                  const modelChoices = primaryType === "unet" ? comfyCatalog?.unets || [] : comfyCatalog?.checkpoints || [];
+                  const missing: string[] = [];
+                  const loaders = mapping?.modelLoaders?.length ? mapping.modelLoaders : [
+                    ...(mapping?.checkpoint ? [{ nodeId: mapping.checkpoint.nodeId, field: mapping.checkpoint.field, modelType: "checkpoint" as const, modelName: comfyMappedString(wf, mapping.checkpoint) }] : []),
+                    ...(mapping?.unet ? [{ nodeId: mapping.unet.nodeId, field: mapping.unet.field, modelType: "unet" as const, modelName: comfyMappedString(wf, mapping.unet) }] : []),
+                    ...(mapping?.vae ? [{ nodeId: mapping.vae.nodeId, field: mapping.vae.field, modelType: "vae" as const, modelName: comfyMappedString(wf, mapping.vae) }] : []),
+                    ...(mapping?.clip1 ? [{ nodeId: mapping.clip1.nodeId, field: mapping.clip1.field, modelType: "clip" as const, modelName: comfyMappedString(wf, mapping.clip1) }] : []),
+                    ...(mapping?.clip2 ? [{ nodeId: mapping.clip2.nodeId, field: mapping.clip2.field, modelType: "clip" as const, modelName: comfyMappedString(wf, mapping.clip2) }] : [])
+                  ];
+                  for (const loader of loaders) {
+                    const isPrimary = loader.nodeId === primaryRef?.nodeId && loader.field === primaryRef?.field;
+                    const name = isPrimary ? comfyModelOverride : loader.modelName;
+                    const choices = loader.modelType === "checkpoint" ? comfyCatalog?.checkpoints || [] : loader.modelType === "unet" ? comfyCatalog?.unets || [] : loader.modelType === "vae" ? comfyCatalog?.vaes || [] : comfyCatalog?.clips || [];
+                    if ((name && !choices.includes(name)) || (isPrimary && !name)) {
+                      const label = loader.modelType === "unet" ? "UNET" : loader.modelType === "vae" ? "VAE" : loader.modelType === "clip" ? "CLIP" : "Checkpoint";
+                      missing.push(`${label} (${name || "未选择"})`);
+                    }
+                  }
+                  const lightning = /lightning|turbo|lcm|schnell/i.test(comfyModelOverride);
+                  const canApplyFast = lightning && (sdSteps !== 6 || sdCfgScale !== 2);
+                  const txt2imgTarget = isImg2Img
+                    ? null
+                    : comfyWorkflows.find((item) => !!item.mapping.inputImage);
+                  return (
+                    <section className="comfy-console-card">
+                      <div className="comfy-console-head">
+                        <div>
+                          <div className="comfy-console-eyebrow">本机生成引擎</div>
+                          <strong>ComfyUI 工作台</strong>
+                          <span className="comfy-console-count">{comfyWorkflows.length} 个工作流</span>
+                        </div>
+                        <div className="row gap-4">
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ghost"
+                            title="刷新本机已安装模型"
+                            disabled={comfyCatalogLoading}
+                            onClick={() => void requestComfyCatalog(activeProfile)}
+                          >
+                            {comfyCatalogLoading ? "读取中…" : "↻ 刷新模型"}
+                          </button>
+                          <button type="button" className="btn btn-xs btn-primary" onClick={() => setComfyModalOpen(true)}>
+                            管理工作流
+                          </button>
+                        </div>
+                      </div>
+                      {!wf ? (
+                        <div className="comfy-status-line is-warning">正在初始化内置模板；也可从「管理工作流」导入 API JSON 或 PNG。</div>
+                      ) : (
+                        <>
+                          <div className="comfy-core-grid">
+                            <label className="comfy-control-field">
+                              <span>工作流</span>
+                              <select
+                                className="comfy-select"
+                                value={wf.id}
+                                title={wf.name}
+                                onChange={(event) => {
+                                  const next = comfyWorkflows.find((item) => item.id === event.target.value);
+                                  if (next) handleSelectModel(next.name, activeProfile.id);
+                                }}
+                              >
+                                {comfyWorkflows.map((item) => <option key={item.id} value={item.id} title={item.name}>{item.name}</option>)}
+                              </select>
+                            </label>
+                            <label className="comfy-control-field">
+                              <span>{primaryType === "unet" ? "底座 UNet" : "底座 Checkpoint"}</span>
+                              <select
+                                className="comfy-select"
+                                value={comfyModelOverride}
+                                title={comfyModelOverride || "未选择模型"}
+                                disabled={!modelChoices.length || comfyCatalogLoading}
+                                onChange={(event) => setComfyModelOverride(event.target.value)}
+                              >
+                                {!modelChoices.length && <option value="">本机没有可用模型</option>}
+                                {modelChoices.map((name) => <option key={name} value={name} title={name}>{name}</option>)}
+                              </select>
+                            </label>
+                          </div>
+                          <div className="comfy-workflow-badges">
+                            <span className={`comfy-type-pill ${isImg2Img ? "is-edit" : "is-create"}`}>{isContextEdit ? "指令修图" : isImg2Img ? "图生图" : "文生图"}</span>
+                            {mapping?.positivePrompt && <span className="comfy-mapping-pill">正向提示词已绑定</span>}
+                            {mapping?.negativePrompt && <span className="comfy-mapping-pill">负向提示词已绑定</span>}
+                            {mapping?.steps && <span className="comfy-mapping-pill">步数</span>}
+                            {mapping?.cfg && <span className="comfy-mapping-pill">CFG</span>}
+                            {mapping?.inputImage && <span className="comfy-mapping-pill">PS 图像输入</span>}
+                          </div>
+                          {mapping?.maskImage && (
+                            <div className="comfy-mapping-badges">
+                              <span className="comfy-badge is-on">蒙版 ✓</span>
+                            </div>
+                          )}
+                          {comfyCatalogLoading ? (
+                            <div className="comfy-status-line">正在读取 ComfyUI 模型目录…</div>
+                          ) : !comfyCatalog || !modelChoices.length ? (
+                            <div className="comfy-status-line is-warning">未发现可用的 {primaryType === "unet" ? "UNet" : "Checkpoint"}。请确认 ComfyUI 已启动并安装模型。</div>
+                          ) : missing.length > 0 ? (
+                            <div className="comfy-status-line is-warning" title={missing.join("、")}>当前工作流缺少：{missing.join("、")}。请安装这些文件或切换到 SDXL 工作流。</div>
+                          ) : (
+                            <div className="comfy-status-line is-ready">已连接 · 当前模型可用</div>
+                          )}
+                          {isImg2Img && !capture && (
+                            <div className="comfy-status-line is-warning">先捕获 Photoshop 选区或画布，再运行这套{isContextEdit ? "指令修图" : "图生图"}工作流。</div>
+                          )}
+                          {isContextEdit && (
+                            <div className="comfy-switch-hint">上下文指令修图：直接用中文描述要修改的内容，自动保留主体与构图。</div>
+                          )}
+                          {txt2imgTarget && capture && (
+                            <div className="comfy-switch-hint">
+                              已捕获 PS 选区；当前为文生图工作流。<button type="button" onClick={() => handleSelectModel(txt2imgTarget.name, activeProfile.id)}>切换到「{txt2imgTarget.name}」</button>
+                            </div>
+                          )}
+                          {canApplyFast && (
+                            <button type="button" className="comfy-fast-pill" onClick={() => { setSdSteps(6); setSdCfgScale(2); setComfyStepsTouched(true); setComfyCfgTouched(true); }}>
+                              ⚡ 检测到极速模型：应用 6 步 / CFG 2.0
+                            </button>
+                          )}
+                          <div className="comfy-parameter-grid">
+                            {mapping?.denoise && isImg2Img && capture && (
+                              <label className="comfy-denoise-control">
+                                <span><b>重绘幅度</b><strong>{sdDenoising.toFixed(2)}</strong></span>
+                                <input type="range" min={0.05} max={1} step={0.01} value={sdDenoising} onChange={(event) => setSdDenoising(Number(event.target.value))} />
+                                <small>低值保留原图，数值越高改动越大</small>
+                              </label>
+                            )}
+                            {mapping?.steps && (
+                              <label className="comfy-small-control"><span>步数</span><input className="input input-xs" type="number" min={1} max={150} value={sdSteps} onChange={(event) => { setComfyStepsTouched(true); setSdSteps(Math.max(1, Math.min(150, Number(event.target.value) || 1))); }} /></label>
+                            )}
+                            {mapping?.cfg && (
+                              <label className="comfy-small-control"><span>引导 CFG</span><input className="input input-xs" type="number" min={0} max={30} step={0.1} value={sdCfgScale} onChange={(event) => { setComfyCfgTouched(true); setSdCfgScale(Math.max(0, Math.min(30, Number(event.target.value) || 0))); }} /></label>
+                            )}
+                            {mapping?.seed && (
+                              <label className="comfy-seed-control"><span>随机种子</span><div><input className="input input-xs" type="number" value={sdSeed} onChange={(event) => setSdSeed(Number(event.target.value))} /><button type="button" className="btn btn-xs btn-ghost" title="随机 / 固定切换" onClick={() => setSdSeed(sdSeed < 0 ? Math.floor(Math.random() * 2 ** 32) : -1)}>{sdSeed < 0 ? "⚄ 随机" : "🔒 固定"}</button><button type="button" className="btn btn-xs btn-ghost" title="掷一个新种子" onClick={() => setSdSeed(Math.floor(Math.random() * 2 ** 32))}>🎲</button></div></label>
+                            )}
+                          </div>
+                          {mapping?.negativePrompt && (
+                            <label className="comfy-negative-control"><span>负向提示词</span><input className="input input-xs" value={sdNegativePrompt} placeholder="留空时保留工作流中的默认内容" onChange={(event) => setSdNegativePrompt(event.target.value)} /></label>
+                          )}
+                        </>
+                      )}
+                    </section>
+                  );
+                })()}
 
                 {activeProfile?.protocol === "sd-web-ui" && (() => {
                   const defaultSamplers = [
@@ -3645,6 +4139,81 @@ export const App: React.FC = () => {
                     </div>
                   );
                 })()}
+
+                <div className="route-options-row">
+                  <div
+                    className="route-options-group"
+                    title="扩大选区捕获范围，让 AI 同时看到周边光影与结构；回贴时用蒙版隐藏多余扩边"
+                  >
+                    <span className="route-options-label">扩边</span>
+                    <div className="mini-pills">
+                      {[0, 15, 25, 40].map((pct) => (
+                        <button
+                          key={pct}
+                          type="button"
+                          className={`mini-pill ${contextPaddingPct === pct ? "active" : ""}`}
+                          onClick={() => applyContextPaddingPct(pct)}
+                        >
+                          {pct}%
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="route-options-group">
+                    <label
+                      className="check-label route-mask-toggle"
+                      title="回贴选区生成图时，自动添加非破坏性图层蒙版并按选区羽化边缘"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={applySelectionMask}
+                        onChange={(e) => applySelectionMaskSetting(e.target.checked)}
+                      />
+                      <span>选区蒙版</span>
+                    </label>
+                    {applySelectionMask && (
+                      <div className="route-feather-group">
+                        <span className="route-options-label">羽化</span>
+                        <div className="mini-pills">
+                          {[0, 4, 8, 16, 24].map((px) => (
+                            <button
+                              key={px}
+                              type="button"
+                              className={`mini-pill ${maskFeatherPx === px ? "active" : ""}`}
+                              onClick={() => applyMaskFeatherPx(px)}
+                            >
+                              {px}px
+                            </button>
+                          ))}
+                        </div>
+                        <div className="route-feather-input" title="自定义羽化像素（0–64 px）">
+                          <input
+                            className="input"
+                            type="number"
+                            min={0}
+                            max={64}
+                            step={1}
+                            value={maskFeatherPx}
+                            onChange={(e) => {
+                              const v = Number(e.target.value);
+                              if (Number.isFinite(v)) {
+                                setMaskFeatherPx(Math.max(0, Math.min(64, Math.round(v))));
+                              }
+                            }}
+                            onBlur={(e) => {
+                              const raw = Number(e.target.value);
+                              const clamped = Number.isFinite(raw)
+                                ? Math.max(0, Math.min(64, Math.round(raw)))
+                                : 8;
+                              applyMaskFeatherPx(clamped);
+                            }}
+                          />
+                          <span>px</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
 
                 <div className="row between wrap gap-6">
                   <div className="row wrap gap-8">
@@ -4650,6 +5219,8 @@ export const App: React.FC = () => {
             onExport={handleExportApiConfig}
             onImport={handleImportApiConfig}
             onToast={(text, tone) => showToast(text, tone)}
+            onOpenComfyWorkflows={() => setComfyModalOpen(true)}
+            comfyWorkflowCount={comfyWorkflows.length}
             registerLeaveGuard={(fn) => {
               suppliersLeaveGuardRef.current = fn;
             }}
@@ -5023,6 +5594,113 @@ export const App: React.FC = () => {
                         />
                         <span>px</span>
                       </div>
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <div className="row between gap-6">
+                      <span>默认选区上下文扩边比例</span>
+                      <span className="muted-xs">0 – 60%</span>
+                    </div>
+                    <div className="settings-inline-control">
+                      <div className="mini-pills flex-1">
+                        {[0, 15, 25, 40].map((pct) => (
+                          <button
+                            key={pct}
+                            type="button"
+                            className={`mini-pill ${(settings.contextPaddingPct ?? 0) === pct ? "active" : ""}`}
+                            onClick={() => applyContextPaddingPct(pct)}
+                          >
+                            {pct}%
+                          </button>
+                        ))}
+                      </div>
+                      <div className="settings-num-unit">
+                        <input
+                          className="input input-sm"
+                          type="number"
+                          min={0}
+                          max={60}
+                          step={1}
+                          value={settings.contextPaddingPct ?? 0}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            setSettings((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    contextPaddingPct: Number.isFinite(v)
+                                      ? Math.max(0, Math.min(60, Math.round(v)))
+                                      : 0
+                                  }
+                                : prev
+                            );
+                          }}
+                          onBlur={(e) => {
+                            const raw = Number(e.target.value);
+                            const clamped = Number.isFinite(raw)
+                              ? Math.max(0, Math.min(60, Math.round(raw)))
+                              : 0;
+                            applyContextPaddingPct(clamped);
+                          }}
+                        />
+                        <span>%</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="setting-row">
+                    <div className="setting-row-info">
+                      <span className="setting-row-title">回贴时自动按选区添加非破坏性图层蒙版</span>
+                      <span className="setting-row-desc">
+                        默认开启；回贴选区图时自动隐藏扩边上下文并按选区羽化边缘
+                      </span>
+                    </div>
+                    <label className="switch">
+                      <input
+                        type="checkbox"
+                        checked={settings.autoApplySelectionMask ?? true}
+                        onChange={(e) => applySelectionMaskSetting(e.target.checked)}
+                      />
+                      <span className="switch-track" />
+                    </label>
+                  </div>
+
+                  <div className="setting-row">
+                    <div className="setting-row-info">
+                      <span className="setting-row-title">默认图层蒙版羽化像素</span>
+                      <span className="setting-row-desc">选区蒙版的边缘羽化宽度，范围 0–64 px（默认 8 px）</span>
+                    </div>
+                    <div className="settings-num-unit">
+                      <input
+                        className="input input-sm"
+                        type="number"
+                        min={0}
+                        max={64}
+                        step={1}
+                        value={settings.maskFeatherPx ?? 8}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          setSettings((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  maskFeatherPx: Number.isFinite(v)
+                                    ? Math.max(0, Math.min(64, Math.round(v)))
+                                    : 8
+                                }
+                              : prev
+                          );
+                        }}
+                        onBlur={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped = Number.isFinite(raw)
+                            ? Math.max(0, Math.min(64, Math.round(raw)))
+                            : 8;
+                          applyMaskFeatherPx(clamped);
+                        }}
+                      />
+                      <span>px</span>
                     </div>
                   </div>
 
@@ -6033,6 +6711,39 @@ export const App: React.FC = () => {
           }
         }}
         onClose={() => setCompareState({ open: false, image: null, task: null })}
+      />
+      <ComfyWorkflowModal
+        openModal={comfyModalOpen}
+        workflows={comfyWorkflows}
+        activeWorkflowName={selectedModel}
+        profile={activeProfile?.protocol === "comfy-ui" ? activeProfile : null}
+        catalog={comfyCatalog}
+        onClose={() => setComfyModalOpen(false)}
+        onWorkflowsChanged={(list, selectName) => {
+          setComfyWorkflows(list);
+          if (selectName !== undefined && activeProfile?.protocol === "comfy-ui") {
+            handleSelectModel(selectName, activeProfile.id);
+          }
+          if (settings) {
+            const wfNames = list.map((w) => w.name);
+            const hasComfyProfile = settings.profiles.some((p) => p.protocol === "comfy-ui");
+            if (hasComfyProfile) {
+              const nextProfiles = settings.profiles.map((p) =>
+                p.protocol === "comfy-ui"
+                  ? {
+                      ...p,
+                      imageModels: wfNames,
+                      allModels: wfNames,
+                      defaultModel:
+                        selectName || (wfNames.includes(p.defaultModel) ? p.defaultModel : wfNames[0] || "")
+                    }
+                  : p
+              );
+              persistSettings({ ...settings, profiles: nextProfiles }, true);
+            }
+          }
+        }}
+        onToast={(msg, tone) => showToast(msg, tone)}
       />
       <UpdateModal
         open={updateModalOpen}

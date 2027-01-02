@@ -41,11 +41,14 @@ function cloneProfile(p: ProviderProfile): ProviderProfile {
 }
 
 function isProfileKeyReady(p: ProviderProfile): boolean {
-  return p.protocol === "sd-web-ui" ? !!p.baseUrl.trim() : !!p.apiKey.trim();
+  return p.protocol === "sd-web-ui" || p.protocol === "comfy-ui"
+    ? !!p.baseUrl.trim()
+    : !!p.apiKey.trim();
 }
 
 function templateShortName(tpl: ProviderTemplate): string {
   if (tpl.presetTag === "custom") return "自定义";
+  if (tpl.presetTag === "comfyui") return "ComfyUI";
   if (tpl.presetTag === "sdwebui") return "本地 SD";
   if (tpl.presetTag === "antdigital") return "蚂蚁数科";
   if (tpl.presetTag === "dashscope") return "百炼";
@@ -109,6 +112,7 @@ function protocolLabel(proto: ProviderProtocol): string {
   if (proto === "open-ai-compat") return "OpenAI 兼容";
   if (proto === "gemini") return "Gemini 原生";
   if (proto === "running-hub") return "RunningHub";
+  if (proto === "comfy-ui") return "本地 ComfyUI";
   return "本地 SD WebUI";
 }
 
@@ -140,6 +144,8 @@ interface SuppliersTabProps {
   onExport: () => void;
   onImport: () => void;
   onToast: (text: string, tone?: "info" | "ok" | "err") => void;
+  onOpenComfyWorkflows?: () => void;
+  comfyWorkflowCount?: number;
   registerLeaveGuard?: (guard: ((proceed: () => void) => boolean) | null) => void;
 }
 
@@ -164,6 +170,8 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
   onExport,
   onImport,
   onToast,
+  onOpenComfyWorkflows,
+  comfyWorkflowCount = 0,
   registerLeaveGuard
 }) => {
   const [capFilter, setCapFilter] = useState<"all" | "img" | "txt">("all");
@@ -542,7 +550,7 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
     if (!draft || refreshing) return;
     const cleanUrl = draft.baseUrl.trim();
     const cleanKey = draft.apiKey.trim();
-    if (draft.protocol !== "sd-web-ui" && !cleanKey) {
+    if (draft.protocol !== "sd-web-ui" && draft.protocol !== "comfy-ui" && !cleanKey) {
       setErrors((prev) => ({ ...prev, apiKey: "请先填写 API Key 再测试并拉取模型" }));
       keyInputRef.current?.focus();
       return;
@@ -569,8 +577,13 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
       );
 
       if (res.total === 0) {
-        setTestState({ tone: "ok", text: `连接正常 · 0 模型` });
-        onToast("接口返回模型列表为空，可手动添加模型 ID", "info");
+        if (draft.protocol === "comfy-ui") {
+          setTestState({ tone: "ok", text: `ComfyUI 已连通 · ${elapsed}ms` });
+          onToast(res.warning || "ComfyUI 服务已连通，可直接使用内置工作流模板", "ok");
+        } else {
+          setTestState({ tone: "ok", text: `连接正常 · 0 模型` });
+          onToast("接口返回模型列表为空，可手动添加模型 ID", "info");
+        }
         return;
       }
 
@@ -1061,6 +1074,25 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                   </div>
                 )}
 
+                {draft.protocol === "comfy-ui" && (
+                  <div className="sup-note-strip is-info">
+                    <div className="row between gap-6">
+                      <span>
+                        零侵入直连本机 ComfyUI（默认 <code>http://127.0.0.1:8188</code>，自动绕过代理），无需在 ComfyUI 安装任何自定义节点。
+                      </span>
+                      {onOpenComfyWorkflows && (
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-primary"
+                          onClick={onOpenComfyWorkflows}
+                        >
+                          工作流管理（{comfyWorkflowCount}）
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {activeBalanceError && (
                   <div className="sup-banner is-err">余额查询失败：{activeBalanceError}</div>
                 )}
@@ -1116,7 +1148,9 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                         <span className="sup-hint">
                           {draft.protocol === "sd-web-ui"
                             ? "本地 SD 可留空（--api-auth 填 user:pass）"
-                            : "可先留空保存 · 本机 DPAPI 加密"}
+                            : draft.protocol === "comfy-ui"
+                              ? "本地 ComfyUI 留空即可（远程反代可填 Token 或 user:pass）"
+                              : "可先留空保存 · 本机 DPAPI 加密"}
                         </span>
                       </div>
                       <div className="sup-input-wrap">
@@ -1128,7 +1162,9 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                           autoComplete="off"
                           value={draft.apiKey}
                           placeholder={
-                            draft.protocol === "sd-web-ui" ? "可留空或填 user:pass" : "粘贴 sk-... 密钥"
+                            draft.protocol === "sd-web-ui" || draft.protocol === "comfy-ui"
+                              ? "本地部署可留空（远程可选填鉴权）"
+                              : "粘贴 sk-... 密钥"
                           }
                           onChange={(e) => {
                             patchDraft({ apiKey: e.target.value });
@@ -1172,7 +1208,7 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                         <div className="sup-label-row">
                           <label htmlFor="sup-url-input">接口地址</label>
                           <span className="sup-hint">
-                            {draft.protocol === "sd-web-ui"
+                            {draft.protocol === "sd-web-ui" || draft.protocol === "comfy-ui"
                               ? "本地直连绕过代理"
                               : "OpenAI / 兼容地址"}
                           </span>
@@ -1185,9 +1221,11 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                           placeholder={
                             draft.protocol === "running-hub"
                               ? "https://www.runninghub.cn"
-                              : draft.protocol === "sd-web-ui"
-                                ? "http://127.0.0.1:7860"
-                                : "https://relay.example.com/v1"
+                              : draft.protocol === "comfy-ui"
+                                ? "http://127.0.0.1:8188"
+                                : draft.protocol === "sd-web-ui"
+                                  ? "http://127.0.0.1:7860"
+                                  : "https://relay.example.com/v1"
                           }
                           onChange={(e) => {
                             const val = e.target.value;
@@ -1228,6 +1266,16 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                                     ? "http://127.0.0.1:7860"
                                     : draft.baseUrl
                               });
+                            } else if (proto === "comfy-ui") {
+                              patchDraft({
+                                protocol: proto,
+                                supportsImage: true,
+                                supportsText: false,
+                                baseUrl:
+                                  !draft.baseUrl.trim() || draft.baseUrl.trim() === "https://"
+                                    ? "http://127.0.0.1:8188"
+                                    : draft.baseUrl
+                              });
                             } else {
                               patchDraft({ protocol: proto });
                             }
@@ -1236,6 +1284,7 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                           <option value="open-ai-compat">OpenAI 兼容</option>
                           <option value="gemini">Gemini 原生</option>
                           <option value="running-hub">RunningHub</option>
+                          <option value="comfy-ui">本地 ComfyUI</option>
                           <option value="sd-web-ui">本地 SD WebUI</option>
                         </select>
                       </div>
@@ -1299,6 +1348,7 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                           !canQueryBalance ||
                           !isEditingSaved ||
                           (savedEditingProfile?.protocol !== "sd-web-ui" &&
+                            savedEditingProfile?.protocol !== "comfy-ui" &&
                             !savedEditingProfile?.apiKey.trim())
                         }
                         title={
@@ -1306,9 +1356,11 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                             ? "该平台暂不支持 API 余额查询"
                             : !isEditingSaved
                               ? "请先保存后再查询余额"
-                              : !savedEditingProfile?.apiKey.trim()
-                                ? "请先填写并保存 API Key 后再查余额"
-                                : activeBalance?.detail || "点击刷新账户余额"
+                              : savedEditingProfile?.protocol === "comfy-ui"
+                                ? activeBalance?.detail || "点击刷新 ComfyUI 显存与队列状态"
+                                : !savedEditingProfile?.apiKey.trim()
+                                  ? "请先填写并保存 API Key 后再查余额"
+                                  : activeBalance?.detail || "点击刷新账户余额"
                         }
                         onClick={() => {
                           if (savedEditingProfile) onQueryBalance(savedEditingProfile);
@@ -1319,13 +1371,22 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                           : !canQueryBalance
                             ? "不支持查余额"
                             : activeBalance?.supported
-                              ? `余额 ${activeBalance.summary} ↻`
-                              : "查余额 ↻"}
+                              ? savedEditingProfile?.protocol === "comfy-ui"
+                                ? `${activeBalance.summary} ↻`
+                                : `余额 ${activeBalance.summary} ↻`
+                              : savedEditingProfile?.protocol === "comfy-ui"
+                                ? "查显存 ↻"
+                                : "查余额 ↻"}
                       </button>
                     </div>
 
-                    {/* 用途与默认模型（两行独立块 + 真实 ModelPicker，绝不挤压） */}
-                    <div className="sup-field">
+                    {draft.protocol === "comfy-ui" ? (
+                      <div className="comfy-supplier-summary">
+                        <div><strong>本机工作流模式</strong><span>无需 API Key；底座模型从 ComfyUI 实时读取。</span></div>
+                        <span className="comfy-supplier-count">{comfyWorkflowCount} 套工作流</span>
+                        {onOpenComfyWorkflows && <button type="button" className="btn btn-xs btn-primary" onClick={onOpenComfyWorkflows}>管理工作流</button>}
+                      </div>
+                    ) : <div className="sup-field">
                       <div className="sup-label-row">
                         <span>用途与默认模型</span>
                         <span className="sup-hint">支持搜索与内联手动添加</span>
@@ -1437,10 +1498,9 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                       </div>
 
                       {errors.cap && <div className="sup-err-msg">{errors.cap}</div>}
-                    </div>
+                    </div>}
 
-                    {/* 常用模型管理条 */}
-                    <div className="sup-models-bar">
+                    {draft.protocol !== "comfy-ui" && <div className="sup-models-bar">
                       <span>
                         常用 <strong>{enabledTotal}</strong> · 远端{" "}
                         <strong>{draft.allModels.length}</strong> 个
@@ -1453,7 +1513,7 @@ export const SuppliersTab: React.FC<SuppliersTabProps> = ({
                       >
                         管理常用 / 手动模型
                       </button>
-                    </div>
+                    </div>}
                   </div>
                 </div>
               </section>

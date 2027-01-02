@@ -228,7 +228,7 @@ export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
               className="btn btn-xs btn-tint"
               disabled={
                 loading ||
-                (profile.protocol === "sd-web-ui"
+                (profile.protocol === "sd-web-ui" || profile.protocol === "comfy-ui"
                   ? !profile.baseUrl.trim()
                   : profile.protocol === "running-hub"
                     ? !profile.apiKey.trim()
@@ -236,9 +236,11 @@ export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
               }
               onClick={onRefresh}
               title={
-                profile.protocol === "sd-web-ui"
-                  ? "从本地 SD WebUI / Forge 拉取已安装的模型（Checkpoint）列表"
-                  : "重新向远端接口拉取模型列表（会保留手动模型与已启用勾选）"
+                profile.protocol === "comfy-ui"
+                  ? "测试 ComfyUI 服务并同步已导入的工作流列表"
+                  : profile.protocol === "sd-web-ui"
+                    ? "从本地 SD WebUI / Forge 拉取已安装的模型（Checkpoint）列表"
+                    : "重新向远端接口拉取模型列表（会保留手动模型与已启用勾选）"
               }
             >
               {loading ? "拉取中…" : "↻ 刷新远端"}

@@ -37,7 +37,8 @@ const PRESET_META: Record<string, { short: string; icon?: string }> = {
   runninghub: { short: "RunningHub" },
   tokeness: { short: "Tokeness" },
   antdigital: { short: "蚂蚁数科" },
-  sdwebui: { short: "本地 SD" }
+  sdwebui: { short: "本地 SD" },
+  comfyui: { short: "ComfyUI" }
 };
 
 export function resolveBrandTag(profile?: ProviderProfile | null): string {
@@ -46,8 +47,10 @@ export function resolveBrandTag(profile?: ProviderProfile | null): string {
     return profile.presetTag;
   }
   if (profile.protocol === "running-hub") return "runninghub";
+  if (profile.protocol === "comfy-ui") return "comfyui";
   if (profile.protocol === "sd-web-ui") return "sdwebui";
   const url = (profile.baseUrl || "").toLowerCase();
+  if (url.includes(":8188") || url.includes("comfyui")) return "comfyui";
   if (url.includes(":7860") || url.includes("sdapi")) return "sdwebui";
   if (url.includes("runninghub.cn") || url.includes("runninghub.ai")) return "runninghub";
   if (url.includes("tokeness")) return "tokeness";
@@ -160,6 +163,40 @@ export const ProviderIcon: React.FC<{ profile?: ProviderProfile | null; size?: n
     );
   }
 
+  if (tag === "comfyui") {
+    const gradId = `comfy-grad-${uid}`;
+    return (
+      <span
+        className="prov-badge"
+        style={{ width: size, height: size }}
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#10B981" />
+              <stop offset="55%" stopColor="#0EA5E9" />
+              <stop offset="100%" stopColor="#6366F1" />
+            </linearGradient>
+          </defs>
+          <rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill={`url(#${gradId})`} />
+          <path
+            d="M8 8.2C11.2 8.2 12.6 15.8 16 15.8M8 15.8C11.2 15.8 12.6 8.2 16 8.2"
+            fill="none"
+            stroke="#FFFFFF"
+            strokeWidth="1.9"
+            strokeLinecap="round"
+            opacity="0.92"
+          />
+          <circle cx="7.4" cy="8.2" r="2.1" fill="#FFFFFF" />
+          <circle cx="7.4" cy="15.8" r="2.1" fill="#BAE6FD" />
+          <circle cx="16.6" cy="8.2" r="2.1" fill="#A7F3D0" />
+          <circle cx="16.6" cy="15.8" r="2.1" fill="#FFFFFF" />
+        </svg>
+      </span>
+    );
+  }
+
   if (tag === "sdwebui") {
     const gradId = `sd-grad-${uid}`;
     return (
@@ -245,10 +282,13 @@ export function supplierOriginKind(p: ProviderProfile): SupplierOriginKind {
   const url = (p.baseUrl || "").toLowerCase();
   if (
     p.protocol === "sd-web-ui" ||
+    p.protocol === "comfy-ui" ||
     p.presetTag === "sdwebui" ||
+    p.presetTag === "comfyui" ||
     url.includes("127.0.0.1") ||
     url.includes("localhost") ||
-    url.includes(":7860")
+    url.includes(":7860") ||
+    url.includes(":8188")
   ) {
     return "local";
   }
@@ -285,13 +325,14 @@ export function isSupplierConfigured(
   p: ProviderProfile,
   activeIds?: { imageId?: string; polishId?: string }
 ): boolean {
-  if (p.protocol === "sd-web-ui") {
+  if (p.protocol === "sd-web-ui" || p.protocol === "comfy-ui") {
     const cleanUrl = (p.baseUrl || "").trim().replace(/\/+$/, "");
+    const defaultUrl = p.protocol === "comfy-ui" ? "http://127.0.0.1:8188" : "http://127.0.0.1:7860";
     return Boolean(
       (activeIds?.imageId && p.id === activeIds.imageId) ||
         p.allModels.length > 0 ||
         p.apiKey.trim() !== "" ||
-        (cleanUrl !== "" && cleanUrl !== "http://127.0.0.1:7860")
+        (cleanUrl !== "" && cleanUrl !== defaultUrl)
     );
   }
   return p.apiKey.trim() !== "";
@@ -304,7 +345,7 @@ export function supplierPillName(p: ProviderProfile, _narrow = false): string {
     p.presetTag === "custom" ||
     (customTrim !== "" &&
       PRESET_META[p.presetTag] &&
-      !["OpenAI 官方", "Google Gemini 官方", "阿里云百炼（通义）", "火山方舟（豆包）", "智谱 BigModel", "硅基流动 SiliconFlow", "腾讯混元", "DeepSeek", "月之暗面 Kimi", "MiniMax", "美团 LongCat", "小米 MiMo", "RunningHub", "本地 SD WebUI / Forge", "Maas蚂蚁数科"].includes(customTrim));
+      !["OpenAI 官方", "Google Gemini 官方", "阿里云百炼（通义）", "火山方舟（豆包）", "智谱 BigModel", "硅基流动 SiliconFlow", "腾讯混元", "DeepSeek", "月之暗面 Kimi", "MiniMax", "美团 LongCat", "小米 MiMo", "RunningHub", "本地 SD WebUI / Forge", "本地 ComfyUI", "Maas蚂蚁数科"].includes(customTrim));
   if (isCustomNamed && customTrim) {
     const cleaned = customTrim
       .replace(/^(新)?自定义(中转|供应商)?\s*/u, "")
