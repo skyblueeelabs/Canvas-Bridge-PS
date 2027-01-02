@@ -1,0 +1,27 @@
+name: Bug Report / 问题反馈
+description: Report a bug, crash, or Photoshop bridge issue / 反馈软件异常、报错或 PS 桥接问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 问题描述
+      description: Briefly describe what you did and what went wrong.
+      placeholder: e.g. Clicking Place Layer shifted by 2px on a 300 DPI document...
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment / 运行环境
+      description: Canvas Bridge PS version, Photoshop version, and provider/protocol used.
+      placeholder: "Canvas Bridge PS v0.2.0 · Photoshop 2025 (26.x) · ComfyUI / Tokeness"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / 运行日志（强烈建议粘贴）
+      description: Open the in-app "Logs / 日志" tab and copy the relevant error lines (API keys are never logged).
+      render: text

@@ -1,0 +1,29 @@
+name: Provider Compatibility Report / 渠道实测适配反馈
+description: Report live test results (pass or fail) for any AI provider or local backend
+title: "[Provider]: "
+labels: ["provider-compat"]
+body:
+  - type: input
+    id: provider
+    attributes:
+      label: Provider & Model / 供应商与测试模型
+      placeholder: e.g. Aliyun DashScope · qwen-image-edit / Local ComfyUI · Flux.1
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Test Result / 实测结果
+      options:
+        - "✅ Working / 完全可用"
+        - "⚠️ Partial / 部分可用（如仅文生图或余额异常）"
+        - "❌ Broken / 报错无法使用"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Details & Error Logs / 实测细节与日志
+      placeholder: Paste logs from the Logs tab or describe any parameter quirks.
+    validations:
+      required: true

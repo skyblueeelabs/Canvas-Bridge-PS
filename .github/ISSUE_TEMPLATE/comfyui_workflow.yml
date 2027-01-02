@@ -1,0 +1,27 @@
+name: ComfyUI Workflow Request or Share / ComfyUI 工作流投稿或许愿
+description: Share a working ComfyUI API workflow or request support for a specific node setup
+title: "[ComfyUI]: "
+labels: ["comfyui", "enhancement"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Type / 类型
+      options:
+        - Share a tested workflow / 分享已实测工作流
+        - Node auto-detection issue / 节点自动识别异常
+        - Request a workflow template / 许愿内置工作流模板
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Model & Node Details / 模型与节点说明
+      placeholder: e.g. Flux.1 Kontext Dev / Qwen-Image-Edit / SDXL Inpaint...
+    validations:
+      required: true
+  - type: textarea
+    id: workflow
+    attributes:
+      label: Export (API) JSON (optional) / API 工作流片段（可选）
+      render: json

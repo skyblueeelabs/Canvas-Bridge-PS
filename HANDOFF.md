@@ -17,7 +17,7 @@
 - `storage.rs`：软件数据目录（`AppData`）与图片保存目录（`Images`）管理、DPAPI 加密持久化、原子写盘、过期备份自动清理（保护收藏）与旧版 C 盘历史数据迁移。
 - `bridge.rs`：本机 Axum 桥接服务（WebSocket 实时推送 + HTTP 兼容兜底、UXP Origin 放行、首包即时确认、WS/HTTP 心跳解耦毫秒级断连感知、高速 PNG 捕获编码）。
 - `ps_launcher.rs`：多版本 Photoshop 自动探测（注册表/磁盘/运行中/深层便携外层合并）、自定义启动文件（`.exe/.lnk/.bat/.cmd`）与桌面 `explorer.exe`（`IShellDispatch2`）委托启动。
-- `providers.rs`：OpenAI 兼容（含 Gemini/Banana 原生透传与 1K/2K/4K 尺寸映射）、Gemini 原生、RunningHub OpenAPI v2、本地 SD WebUI / Forge（多 LoRA / 采样器 / 调度器 / VAE / Hires.fix）、动态 `/models` 拉取、AI 润饰与多平台余额查询。
+- `providers/`：模块化协议目录（`mod.rs`、`openai.rs`、`gemini.rs`、`runninghub.rs`、`sd_webui.rs`、`comfyui.rs`、`balance.rs`、`polish.rs`、`tests.rs`），覆盖 OpenAI 兼容、Gemini 原生、RunningHub OpenAPI v2、本地 SD WebUI / Forge 与零侵入 ComfyUI HTTP+WS 工作流引擎。
 - `net_proxy.rs`：实时读取 Windows 注册表系统代理，支持跟随系统代理 / 直连 / 自定义代理热切换与通道检测。
 - `updater.rs`：双源自动更新校验（Gitee 国内镜像 `update/latest-cn.json` 优先 → GitHub 兜底，minisign 签名校验）。
 - `logger.rs`：无锁异步缓冲日志线程，按天落盘 `<AppData>\logs\app-YYYY-MM-DD.log` 并推送前端。
@@ -26,7 +26,8 @@
 
 ### 前端 `src/`
 - `App.tsx`：主界面与 6-Tab 导航（工作台 / 历史 / 供应商 / 设置 / 日志 / 支持）+ 供应商未保存离页守卫。
-- `components/SuppliersTab.tsx`：v2 三段式固定壳层供应商面板（窄窗上下固定 / 宽窗左右双栏、已配置拖拽排序、双击改名、空 Key 占位保存、17 模板搜索抽屉、未保存守卫）。
+- `components/ComfyWorkflowModal.tsx`：ComfyUI 零侵入工作流管理与节点字段可视化映射弹窗（支持导入 `.json` / ComfyUI 产出的 `.png` 与手动覆盖映射）。
+- `components/SuppliersTab.tsx`：v2 三段式固定壳层供应商面板（窄窗上下固定 / 宽窗左右双栏、已配置拖拽排序、双击改名、空 Key 占位保存、18 模板搜索抽屉、未保存守卫）。
 - `components/SupportTab.tsx` & `constants/supportCredits.ts`：「支持」页（免费开源声明、GNU AGPL-3.0 协议与防套皮红线、不提供 API 说明、开放共创入口、微信/支付宝放大灯箱与致谢铭牌墙）。
 - `components/ProviderSelect.tsx`：`ProviderIcon`（12 家官方 SVG + 自定义品牌渐变图标）、`resolveBrandTag` 与平台适配说明。
 - `components/ModelPicker.tsx` / `ModelSelect.tsx` / `ModelManagerModal.tsx`：可搜索/常用置顶/内联手动添加模型选择器与常用模型管理弹窗。

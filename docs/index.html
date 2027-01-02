@@ -6,7 +6,7 @@
   <title>CanvasBridge · PS AI 修图工具 — 多源自由切换 · 0px 精准回贴（AGPL-3.0 开源）</title>
   <meta
     name="description"
-    content="CanvasBridge · PS AI 修图工具（AGPL-3.0 纯本地开源）：多源自由切换 · 0px 精准回贴。不卖 API、不抽水，只为 PS 装上精准的手脚（选区捕获、0px 回贴、帧级跟随、144Hz 对比），大脑由你自带云端 API 或本地 SD 自由接入。"
+    content="CanvasBridge · PS AI 修图工具（AGPL-3.0 纯本地开源）：多源自由切换 · 0px 精准回贴。不卖 API、不抽水，只为 PS 装上精准的手脚（选区捕获、0px 回贴、帧级跟随、144Hz 对比），大脑由你自带云端 API、零自定义节点本地 ComfyUI 或本地 SD 自由接入。"
   />
   <link rel="icon" type="image/png" href="./assets/icon.png" />
   <script>
@@ -69,7 +69,7 @@
       <div class="container hero-inner">
         <div class="eyebrow">
           <span class="dot-live"></span>
-          <span>CanvasBridge · PS AI 修图工具｜多源自由切换 · 0px 精准回贴 · AGPL-3.0 开源不卖 API</span>
+          <span>CanvasBridge · PS AI 修图工具｜多源自由切换 · 0px 精准回贴 · 零自定义节点 ComfyUI · AGPL-3.0 开源不卖 API</span>
         </div>
 
         <h1 class="hero-title">
@@ -77,7 +77,7 @@
         </h1>
 
         <p class="hero-subtitle">
-          Canvas Bridge PS 不做云端中转、不卖积分，只做把 Photoshop 画布与 AI 算力无缝连起来的本地「手脚」——选区捕获、0px 闭环回贴到当前图层上方、帧级跟随与 144Hz 眨眼对比全部本地完成；「大脑」由你自带云端 API（OpenAI / Gemini / 国产大模型 / RunningHub / 兼容中转）或本地 SD WebUI 自由决定。
+          Canvas Bridge PS 不做云端中转、不卖积分，只做把 Photoshop 画布与 AI 算力无缝连起来的本地「手脚」——选区捕获、0px 闭环回贴到当前图层上方、帧级跟随与 144Hz 眨眼对比全部本地完成；「大脑」由你自带云端 API（OpenAI / Gemini / 国产大模型 / RunningHub / 兼容中转）或本地 ComfyUI（零自定义节点工作流）/ 本地 SD WebUI 自由决定。
         </p>
 
         <div class="hero-actions">
@@ -100,9 +100,9 @@
         </div>
 
         <div class="hero-meta">
-          <span>✓ 纯工具不卖 API：支持云端自带 Key / RunningHub / 本地 SD WebUI（实验性）</span>
+          <span>✓ 纯工具不卖 API：支持云端自带 Key / RunningHub / 本地 ComfyUI（零自定义节点）/ 本地 SD WebUI（实验性）</span>
           <span>✓ 支持 Windows Photoshop 2025 / 26.0+（保留 UXP 即可）</span>
-          <span>✓ 部分内置厂商与本地 SD 仍在持续实测完善，欢迎提 Issue 共建</span>
+          <span>✓ 部分内置厂商与本地 ComfyUI / SD 仍在持续实测完善，欢迎提 Issue 共建</span>
         </div>
 
         <!-- Real App Screenshot Hero -->
@@ -248,7 +248,7 @@
             <div class="showcase-frame">
               <div class="frame-chrome">
                 <span class="chrome-dots"><i></i><i></i><i></i></span>
-                <span class="chrome-title">供应商 v2 工作台 · 17 家预设与双列表单</span>
+                <span class="chrome-title">供应商 v2 工作台 · 18 家预设与双列表单</span>
               </div>
               <img
                 src="./assets/real-suppliers.png"
@@ -258,9 +258,9 @@
               />
             </div>
             <div class="shot-caption">
-              <h3>🔌 17 家常见厂商预设，三段式窄窗更好填</h3>
+              <h3>🔌 18 家常见厂商预设，三段式窄窗更好填</h3>
               <p>
-                内置自定义、本地 SD、DeepSeek、小米 MiMo、LongCat、蚂蚁数科、Tokeness、RunningHub 及 9 家官方预设；新版「供应商」页升级为顶部固定胶囊 + 独立滚动表单 + 底部常驻保存栏（宽屏自动双栏），支持拖拽排序、未保存防丢守卫与空 Key 占位保存。除 RunningHub 外默认不写死老旧模型，填好 Key 点「<code>⚡ 测试并拉取模型</code>」实时获取当前可用列表，本机 DPAPI 加密且支持 JSON 跨机迁移。
+                内置自定义、本地 ComfyUI（零自定义节点工作流）、本地 SD、DeepSeek、小米 MiMo、LongCat、蚂蚁数科、Tokeness、RunningHub 及 9 家官方预设；新版「供应商」页升级为顶部固定胶囊 + 独立滚动表单 + 底部常驻保存栏（宽屏自动双栏），支持拖拽排序、未保存防丢守卫与空 Key 占位保存。除 RunningHub 外默认不写死老旧模型，填好 Key 点「<code>⚡ 测试并拉取模型</code>」实时获取当前可用列表，本机 DPAPI 加密且支持 JSON 跨机迁移。
               </p>
             </div>
           </article>
@@ -300,6 +300,19 @@
         </div>
 
         <div class="bento-grid">
+          <article class="bento-card" style="grid-column: 1 / -1">
+            <div class="card-icon icon-cyan">🌀</div>
+            <h3>本地 ComfyUI 零自定义节点工作流</h3>
+            <p>直连 <code>http://127.0.0.1:8188</code>，无需在 ComfyUI 里安装任何 Python 自定义节点：导入 <code>Workflow → Export (API)</code> JSON 或 ComfyUI 生成的 PNG，自动识别正负提示词、<code>LoadImage</code>、<code>FluxGuidance</code>、seed、steps、CFG、denoise 与输出节点，并实时显示采样进度与一键中断。</p>
+            <div class="scene-tags">
+              <span>零自定义节点</span>
+              <span>JSON / PNG 导入</span>
+              <span>FluxGuidance 自动映射</span>
+              <span>实时进度与中断</span>
+              <span>内置 Flux.1 起手工作流</span>
+            </div>
+          </article>
+
           <article class="bento-card">
             <div class="card-icon icon-emerald">📐</div>
             <h3>锁形保边 + 局部专用润饰</h3>
@@ -339,8 +352,9 @@
 
         <!-- Compact Provider Logos Bar -->
         <div class="providers-inline">
-          <span class="providers-inline-label">可自由接入的「大脑」算力（部分内置厂商与本地 SD 尚未逐一真机实测，欢迎实测提 Issue 完善）：</span>
+          <span class="providers-inline-label">可自由接入的「大脑」算力（内置 18 家供应商预设，含零自定义节点本地 ComfyUI；部分内置厂商与本地 SD 尚未逐一真机实测，欢迎实测提 Issue 完善）：</span>
           <div class="providers-grid">
+            <div class="prov-chip"><span class="prov-badge" aria-hidden="true"><svg viewBox="0 0 24 24" style="width:100%;height:100%;display:block"><path d="M6 7h4.2M13.8 7H18M12 7v4.2M8.5 16.2h7" stroke="#64748b" stroke-width="1.8" stroke-linecap="round" fill="none"/><circle cx="6" cy="7" r="2.6" fill="#3b82f6"/><circle cx="18" cy="7" r="2.6" fill="#8b5cf6"/><circle cx="12" cy="17" r="2.6" fill="#06b6d4"/><circle cx="12" cy="11.2" r="1.8" fill="#64748b"/></svg></span><span>本地 ComfyUI</span></div>
             <div class="prov-chip"><span class="prov-badge"><img src="./assets/providers/openai.svg" alt="OpenAI" /></span><span>OpenAI</span></div>
             <div class="prov-chip"><span class="prov-badge"><img src="./assets/providers/gemini.svg" alt="Gemini" /></span><span>Gemini</span></div>
             <div class="prov-chip"><span class="prov-badge"><img src="./assets/providers/dashscope.svg" alt="百炼" /></span><span>百炼</span></div>
@@ -380,7 +394,7 @@
           <div class="step-card">
             <span class="step-num">第 3 步</span>
             <h3>填好 Key，框选开修</h3>
-            <p>切到「供应商」挑选模板并填入自己的 API Key，点「⚡ 测试并拉取模型」选好生图/润饰模型；回到 PS 拿选框/套索框住要改的地方，一键捕获 → 生图 → 0px 贴回。</p>
+            <p>云端模板填入自己的 API Key 后点「⚡ 测试并拉取模型」选好生图/润饰模型；本地则选「本地 ComfyUI」导入工作流（无需安装任何自定义节点）。回到 PS 拿选框/套索框住要改的地方，一键捕获 → 生图 → 0px 贴回。</p>
           </div>
         </div>
       </div>
@@ -495,7 +509,7 @@
                 <strong>严格遵守 AGPL-3.0 协议</strong>：欢迎个人免费使用、学习、二开与提交 PR；任何修改后的再分发、换皮打包或对外提供服务，均须同步公开完整源代码，禁止闭源换皮商业售卖。
               </li>
               <li>
-                <strong>只提供「手脚」，不提供 API</strong>：内置 17 家供应商预设仅方便填写地址，作者不提供、不代购、不售卖任何 API Key 或积分，不设中转服务器也不抽成。
+                <strong>只提供「手脚」，不提供 API</strong>：内置 18 家供应商预设（含零自定义节点本地 ComfyUI）仅方便接入与填写地址，作者不提供、不代购、不售卖任何 API Key 或积分，不设中转服务器也不抽成。
               </li>
             </ul>
             <div class="support-site-links">
