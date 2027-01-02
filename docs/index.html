@@ -31,7 +31,7 @@
         <img src="./assets/icon.png" alt="CanvasBridge · PS AI 修图工具" class="brand-icon" />
         <span class="brand-text">
           <strong>CanvasBridge</strong>
-          <span class="ver-badge" id="navVersion">v0.2.0</span>
+          <span class="ver-badge" id="navVersion">v0.3.0</span>
         </span>
       </a>
       <nav class="nav-links" aria-label="主导航">
@@ -54,7 +54,7 @@
         </button>
         <a
           id="navDownloadBtn"
-          href="https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases/download/v0.2.0/Canvas-Bridge-PS_0.2.0_x64-setup.exe"
+          href="https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases/download/v0.3.0/Canvas-Bridge-PS_0.3.0_x64-setup.exe"
           class="btn btn-primary btn-sm"
         >
           免费下载
@@ -83,15 +83,15 @@
         <div class="hero-actions">
           <a
             id="btnGiteeDownload"
-            href="https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases/download/v0.2.0/Canvas-Bridge-PS_0.2.0_x64-setup.exe"
+            href="https://gitee.com/skyblueee_1024/Canvas-Bridge-PS-Releases/releases/download/v0.3.0/Canvas-Bridge-PS_0.3.0_x64-setup.exe"
             class="btn btn-primary btn-lg"
           >
             <span>⚡ 国内直连下载（Gitee）</span>
-            <span class="btn-sub" id="giteeVerLabel">v0.2.0 · ~5.5 MB</span>
+            <span class="btn-sub" id="giteeVerLabel">v0.3.0 · ~5.8 MB</span>
           </a>
           <a
             id="btnGithubDownload"
-            href="https://github.com/skyblueeelabs/Canvas-Bridge-PS/releases/latest/download/Canvas-Bridge-PS_0.2.0_x64-setup.exe"
+            href="https://github.com/skyblueeelabs/Canvas-Bridge-PS/releases/latest/download/Canvas-Bridge-PS_0.3.0_x64-setup.exe"
             class="btn btn-secondary btn-lg"
           >
             <span>↓ GitHub 开源下载</span>
@@ -412,10 +412,25 @@
           <article class="release-card latest">
             <div class="release-head">
               <div class="release-title">
-                <strong id="latestReleaseTag">v0.2.0</strong>
+                <strong id="latestReleaseTag">v0.3.0</strong>
                 <span class="tag-latest">当前最新版</span>
               </div>
-              <span class="release-date" id="latestReleaseDate">2026-12-30</span>
+              <span class="release-date" id="latestReleaseDate">2027-01-02</span>
+            </div>
+            <ul>
+              <li><strong>零侵入 ComfyUI 工作流引擎 &amp; 模板库</strong>：无需安装任何 ComfyUI 自定义节点，支持拖放导入 <code>Export (API)</code> JSON 或 ComfyUI PNG 原图；内置 FLUX.2 Klein 4B 中文修图/文生图、SDXL、Flux.1 共 5 套起步模板，支持动态多参考图合成、WS 实时步数进度与安全中断。</li>
+              <li><strong>Photoshop 选区非破坏性蒙版 &amp; 上下文扩边</strong>：新增 0%–60% 选区上下文扩边捕获与灰度蒙版传输，回贴支持自动添加非破坏性图层蒙版与 <code>0–64px</code> 羽化，并透传至 SD WebUI 与 ComfyUI。</li>
+              <li><strong>本地引擎窄屏工作台重构 &amp; 真实显存探测</strong>：重构 ComfyUI / SD WebUI 窄屏参数卡，顶部状态胶囊统一展示显卡显存占用与任务进度，替代原写死的「本地免费」。</li>
+              <li><strong>后端模块化重构 &amp; 双语社区完善</strong>：拆分为独立协议模块并扩充至 76 项测试，升级中英双语 README、贡献指南与工作流/兼容性 Issue 模板。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-title">
+                <strong>v0.2.0</strong>
+              </div>
+              <span class="release-date">2026-12-30</span>
             </div>
             <ul>
               <li><strong>品牌升级 &amp; 全 6 页宽屏桌面工作台</strong>：升级为「CanvasBridge · PS AI 修图工具」；放大窗口后工作台、历史（左侧分组画廊）、供应商（左侧目录 + 双列表单）、设置（分类导航）、日志（全高过滤控制台）与支持页全面切换为桌面工作台布局。</li>

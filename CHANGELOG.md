@@ -1,5 +1,13 @@
 # 更新日志
 
+## 0.3.0
+
+- **零侵入 ComfyUI 工作流引擎**：无需在 ComfyUI 中安装任何自定义节点，直连本机/局域网或远程 ComfyUI（自动兼容 `/api/*` 与旧版路由回退及可选鉴权）；支持拖放/导入 `Workflow → Export (API)` `.json` 或 ComfyUI 生成的 `.png` 原图（自动提取内嵌 `prompt`），图拓扑自动嗅探正负提示词、采样器（兼容 `KSampler` / `SamplerCustomAdvanced` / `FluxGuidance`）、图像与蒙版输入、Seed/Steps/CFG/Denoise/宽高及模型加载器，并支持手动下拉覆盖映射、模型依赖中文体检、WebSocket 实时节点与步数进度以及安全取消（仅确认运行中时触发 `/interrupt`，排队中仅移出 `/queue`）。
+- **开箱工作流模板库与动态多参考图合成**：内置 **FLUX.2 Klein 4B 中文指令修图 / 文生图**、**SDXL 文生图 / 图生图** 与 **Flux.1 图生图** 共 5 套起步工作流模板（详见 `workflows/`）；原生支持以 Photoshop 选区为主图（图1，锁定输出尺寸）动态拼接 `ReferenceLatent` 链式多参考图（图2、图3…），单图与多图指令修图一套工作流无缝覆盖。
+- **Photoshop 选区非破坏性图层蒙版与上下文扩边闭环**：升级 `uxp-bridge/bridge.js` 与本机桥接协议，新增 **0%–60% 选区上下文扩边捕获** 与灰度选区蒙版采集传输（`/bridge/upload-mask`、`/bridge/mask-raw/{id}`）；回贴生成图时自动添加非破坏性图层蒙版（支持 `0–64px` 羽化），并同步将真实选区蒙版透传给 SD WebUI Inpainting 与 ComfyUI `LoadImageMask`。
+- **ComfyUI / SD WebUI 窄屏工作台重构与本地引擎真实显存探测**：ComfyUI 工作流选择器上移至生图行，参数卡升级为扁平紧凑布局与单条优先级状态提示，工作流管理弹窗接入统一遮罩居中与 `Esc` 关闭；SD WebUI 替代原写死的「本地免费」，新增 `/sdapi/v1/options` + `/sdapi/v1/memory`（兼容标准 A1111/Forge `cuda.system` 与扁平设备键）+ `/sdapi/v1/progress` 真实状态探测，按是否有捕获图或参考图自动切换文生图 / 图生图参数区；顶部状态胶囊统一展示显存占用条与预警色，并清理跨会话旧缓存。
+- **后端模块化重构与开源社区协作升级**：将原单体供应商模块拆分为独立协议子模块（OpenAI / Gemini / RunningHub / SD WebUI / ComfyUI / 余额 / 润饰），单元测试扩充至 76 项且 `cargo clippy` 零告警；同步升级中英双语 README、官网展示、`CONTRIBUTING.md` 与 3 套 GitHub Issue 模板。
+
 ## 0.2.0
 
 - **品牌升级与全 6 页宽屏桌面工作台**：产品展示名统一升级为「CanvasBridge · PS AI 修图工具」；保留窄窗伴侣贴身体验的同时，窗口拉大/最大化后全部 6 个页签自动切为桌面工作台布局——「历史」页升级为左侧固定分组栏 + 右侧吸顶搜索多列资产画廊，「供应商」页升级为左侧整行目录 + 右侧双列平衡表单，「设置」页新增左侧分类导航栏与双列平衡卡片，「日志」页升级为全高控制台（级别计数筛选 + 实时关键词过滤），「支持」页升级为三列声明卡片与宽屏铭牌墙。
