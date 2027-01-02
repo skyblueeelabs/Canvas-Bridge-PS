@@ -32,7 +32,7 @@ Most AI plugins for Photoshop either lock you behind a paid credit middleman, re
   - **19 Built-in Provider Presets**: Custom endpoint, ComfyUI, SD WebUI / Forge, OpenAI-compatible relays (NewAPI / OneAPI / Tokeness), Gemini native, RunningHub OpenAPI v2, DeepSeek, Xiaomi MiMo, Aliyun DashScope, Volcengine Ark, Zhipu BigModel, SiliconFlow, Tencent Hunyuan, Moonshot Kimi, MiniMax, LongCat, Ant Digital, and more.
 
 > [!NOTE]
-> **Transparent Compatibility Status**: Windows x64 + Photoshop 2025 (26.0+), OpenAI-compatible relays, RunningHub, DeepSeek, and Xiaomi MiMo are extensively live-verified. ComfyUI is verified end-to-end via automated HTTP+WebSocket Mock tests and ready for live GPU workflows—see [workflows/README.md](./workflows/README.md) and welcome to open an [Issue](./.github/ISSUE_TEMPLATE/provider_compatibility.yml) with logs from the in-app **Logs** tab!
+> **Transparent Compatibility Status**: Windows x64 + Photoshop 2025 (26.0+), local ComfyUI (FLUX.2 Klein 4B / SDXL workflows), OpenAI-compatible relays, RunningHub, DeepSeek, and Xiaomi MiMo are live-verified. Other built-in presets and SD WebUI / Forge are implemented per official specs—see [workflows/README.md](./workflows/README.md) and welcome to open an [Issue](./.github/ISSUE_TEMPLATE/provider_compatibility.yml) with logs from the in-app **Logs** tab!
 
 ---
 

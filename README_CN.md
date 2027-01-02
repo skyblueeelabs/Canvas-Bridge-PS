@@ -44,7 +44,7 @@ Canvas Bridge PS 是一个**纯本地效率工具**，没有任何官方云端�
 | **云端中转 / 兼容** | OpenAI 兼容中转（如 Tokeness / NewAPI / OneAPI） | ✅ **已高频实测** | 已实测 Banana / Gemini 透传、GPT-Image 1K/2K/4K、人民币汇率余额查询 |
 | **工作流平台** | RunningHub（OpenAPI v2 官方生图端点） | ✅ **已实测** | 已实测官方生图端点、中文名映射与 RH 币/钱包余额查询 |
 | **对话润饰（官方直连）** | DeepSeek / 小米 MiMo / 美团 LongCat 等 | ✅ **已实测全通** | DeepSeek 与小米 MiMo 润饰与余额查询均已真机实测通过 |
-| **本地 ComfyUI** | 本地 / 远程 ComfyUI（零自定义节点） | 🧪 **Mock WS 全链路通过，欢迎真机反馈** | 已完成导入 `.json`/`.png`、节点自动嗅探+手动映射、WS 实时步数进度、显存监控与 `/interrupt` 真正取消 |
+| **ComfyUI** | 本地 / 远程 ComfyUI（零自定义节点） | ✅ **已实测（FLUX.2 Klein 4B / SDXL）** | 已验证导入 `.json`/`.png`、节点自动嗅探+手动映射、动态多参考图、WS 实时步数进度、显存监控与 `/interrupt` 安全取消 |
 | **其他官方直连预设** | OpenAI / Gemini / 百炼 / 火山方舟 / 智谱 / 硅基流动 / 混元 / Kimi / MiniMax | 🧪 **已按文档接入，待逐一实测** | 均按公开 API 协议实现，遇报错欢迎提 Issue 秒修 |
 | **本地 SD WebUI** | Stable Diffusion WebUI / Forge (`--api`) | 🧪 **实验性（仅 Mock 单测）** | 已接入文生图/图生图、多 LoRA、采样器/调度器/VAE/Hires.fix，欢迎 SD 玩家实测反馈 |
 | **其他系统** | macOS / 精简版无 UXP 的 Photoshop | 🚧 **暂未支持** | 当前仅面向 Windows x64 与保留 UXP 运行时的 PS 2025+ |
