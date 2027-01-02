@@ -160,6 +160,8 @@ async fn save_settings(
     settings.capture_upload_limit_mb = settings.capture_upload_limit_mb.clamp(16, 2048);
     settings.capture_max_edge = settings.capture_max_edge.clamp(256, 4096);
     settings.auto_cleanup_days = settings.auto_cleanup_days.clamp(1, 3650);
+    settings.context_padding_pct = settings.context_padding_pct.clamp(0, 60);
+    settings.mask_feather_px = settings.mask_feather_px.clamp(0, 64);
     settings.custom_uxp_dir = settings.custom_uxp_dir.trim().to_string();
     state
         .storage
@@ -399,27 +401,8 @@ async fn clear_history(state: State<'_, Arc<SharedState>>) -> Result<(), String>
     guard.retain(|t| {
         t.favorite || t.status == TaskStatus::Running || t.status == TaskStatus::Pending
     });
-    let mut referenced: HashSet<String> = HashSet::new();
-    for t in guard.iter() {
-        if let Some(ref cid) = t.capture_id {
-            referenced.insert(cid.clone());
-        }
-        for img in &t.results {
-            referenced.insert(img.id.clone());
-        }
-    }
-    for task in &removed {
-        if let Some(ref cid) = task.capture_id {
-            if !referenced.contains(cid) {
-                state.storage.remove_image(cid);
-            }
-        }
-        for img in &task.results {
-            if !referenced.contains(&img.id) {
-                state.storage.remove_image(&img.id);
-            }
-        }
-    }
+    let referenced = referenced_task_image_ids(&guard);
+    remove_unreferenced_task_images(&state.storage, &removed, &referenced);
     let _ = state.storage.save_history(&guard);
     Ok(())
 }
@@ -594,25 +577,8 @@ async fn delete_task(state: State<'_, Arc<SharedState>>, task_id: String) -> Res
         return Ok(());
     };
     let removed = guard.remove(idx);
-    let mut referenced: HashSet<String> = HashSet::new();
-    for t in guard.iter() {
-        if let Some(ref cid) = t.capture_id {
-            referenced.insert(cid.clone());
-        }
-        for img in &t.results {
-            referenced.insert(img.id.clone());
-        }
-    }
-    if let Some(cid) = removed.capture_id {
-        if !referenced.contains(&cid) {
-            state.storage.remove_image(&cid);
-        }
-    }
-    for img in &removed.results {
-        if !referenced.contains(&img.id) {
-            state.storage.remove_image(&img.id);
-        }
-    }
+    let referenced = referenced_task_image_ids(&guard);
+    remove_unreferenced_task_images(&state.storage, std::slice::from_ref(&removed), &referenced);
     let _ = state.storage.save_history(&guard);
     Ok(())
 }
@@ -887,20 +853,36 @@ async fn capture_from_ps(
     state: State<'_, Arc<SharedState>>,
     mode: String,
     max_edge: Option<u32>,
+    context_padding_pct: Option<u32>,
 ) -> Result<CapturedImage, String> {
     let started = Instant::now();
     let settings = state.settings.read().await.clone();
     let edge = max_edge.unwrap_or(settings.capture_max_edge);
+    let padding = context_padding_pct
+        .unwrap_or(if mode == "document" {
+            0
+        } else {
+            settings.context_padding_pct
+        })
+        .min(60);
     logger::info(
         "开始捕获画布",
         Some(&format!(
-            "mode={} · maxEdge={} · 上传上限={}MB · 图片保存目录={}",
-            mode, edge, settings.capture_upload_limit_mb, settings.backup_dir
+            "mode={} · maxEdge={} · contextPaddingPct={} · 上传上限={}MB · 图片保存目录={}",
+            mode,
+            edge,
+            padding,
+            settings.capture_upload_limit_mb,
+            settings.backup_dir
         )),
     );
     let val = state
         .bridge
-        .call_ps("capture", json!({ "mode": mode, "maxEdge": edge }), 45)
+        .call_ps(
+            "capture",
+            json!({ "mode": mode, "maxEdge": edge, "contextPaddingPct": padding }),
+            45,
+        )
         .await
         .map_err(|e| {
             logger::error("捕获画布失败", Some(&format!("mode={} · {}", mode, e)));
@@ -1038,6 +1020,27 @@ fn format_place_verify(res: &serde_json::Value) -> String {
             parts.push(format!("误差=(Δx={},Δy={},Δw={},Δh={})", dx, dy, dw, dh));
         }
     }
+    if let Some(applied) = res.get("maskApplied").and_then(|v| v.as_bool()) {
+        let mode = res
+            .get("maskMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("none");
+        let feather = res
+            .get("maskFeatherPx")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if applied {
+            parts.push(format!("蒙版={}羽化={}px", mode, feather));
+        } else if let Some(err) = res
+            .get("maskError")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            parts.push(format!("蒙版失败={}", err));
+        } else {
+            parts.push(format!("蒙版=未添加({})", mode));
+        }
+    }
     parts.join(" · ")
 }
 
@@ -1053,16 +1056,32 @@ async fn place_image_to_ps(
     expected_doc_id: Option<i64>,
     preserve_aspect: Option<bool>,
     replace_layer_id: Option<i64>,
+    apply_mask: Option<bool>,
+    mask_feather_px: Option<u32>,
+    mask_image_id: Option<String>,
+    selection_bounds: Option<SelectionBounds>,
 ) -> Result<serde_json::Value, String> {
     let started = Instant::now();
     let settings = state.settings.read().await.clone();
     let layer = layer_name.unwrap_or_else(|| "Canvas Bridge AI".to_string());
     let fit = fit_mode.unwrap_or_else(|| settings.default_fit_mode.clone());
     let keep_aspect = preserve_aspect.unwrap_or(false);
+    let mask_id = mask_image_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let effective_apply_mask = fit == "selection"
+        && (selection_bounds.is_some() || mask_id.is_some())
+        && match apply_mask {
+            Some(v) => v,
+            None => settings.auto_apply_selection_mask,
+        };
+    let effective_mask_feather_px = mask_feather_px
+        .unwrap_or(settings.mask_feather_px)
+        .clamp(0, 64);
     logger::info(
         "开始回贴 PS",
         Some(&format!(
-            "image={} · task={} · fit={} · 等比={} · layer={} · bounds={}",
+            "image={} · task={} · fit={} · 等比={} · layer={} · bounds={} · applyMask={} · maskFeatherPx={}",
             image_id,
             task_id.as_deref().unwrap_or("-"),
             fit,
@@ -1071,7 +1090,9 @@ async fn place_image_to_ps(
             bounds
                 .as_ref()
                 .map(|b| format!("{},{},{},{}", b.left, b.top, b.right, b.bottom))
-                .unwrap_or_else(|| "无".to_string())
+                .unwrap_or_else(|| "无".to_string()),
+            effective_apply_mask,
+            effective_mask_feather_px
         )),
     );
     let res = state
@@ -1086,6 +1107,10 @@ async fn place_image_to_ps(
                 "expectedDocId": expected_doc_id,
                 "preserveAspect": keep_aspect,
                 "replaceLayerId": replace_layer_id,
+                "applyMask": effective_apply_mask,
+                "maskFeatherPx": effective_mask_feather_px,
+                "maskImageId": mask_id,
+                "selectionBounds": selection_bounds,
             }),
             30,
         )
@@ -1527,6 +1552,48 @@ fn resolve_capture_image(
         .map_err(|_| STALE_CAPTURE_MESSAGE.to_string())
 }
 
+/// 汇总历史任务仍在引用的图片 ID（捕获图、选区蒙版图、生成结果图）
+fn referenced_task_image_ids(tasks: &[GenerationTask]) -> HashSet<String> {
+    let mut referenced: HashSet<String> = HashSet::new();
+    for task in tasks {
+        if let Some(ref cid) = task.capture_id {
+            referenced.insert(cid.clone());
+        }
+        if let Some(ref mid) = task.mask_image_id {
+            referenced.insert(mid.clone());
+        }
+        for img in &task.results {
+            referenced.insert(img.id.clone());
+        }
+    }
+    referenced
+}
+
+/// 删除任务时清理不再被引用的捕获图、蒙版图与生成图
+fn remove_unreferenced_task_images(
+    storage: &AppStorage,
+    removed: &[GenerationTask],
+    referenced: &HashSet<String>,
+) {
+    for task in removed {
+        if let Some(ref cid) = task.capture_id {
+            if !referenced.contains(cid) {
+                storage.remove_image(cid);
+            }
+        }
+        if let Some(ref mid) = task.mask_image_id {
+            if !referenced.contains(mid) {
+                storage.remove_image(mid);
+            }
+        }
+        for img in &task.results {
+            if !referenced.contains(&img.id) {
+                storage.remove_image(&img.id);
+            }
+        }
+    }
+}
+
 #[tauri::command]
 async fn submit_generation(
     app: AppHandle,
@@ -1547,6 +1614,32 @@ async fn submit_generation(
     if req.prompt.trim().is_empty() {
         return Err("请先输入提示词".to_string());
     }
+
+    let mask_png: Option<Vec<u8>> = match req
+        .mask_image_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(mask_id) => Some(state.storage.read_png(mask_id).map_err(|e| {
+            format!("选区蒙版图已失效，请重新捕获选区后再试: {}", e)
+        })?),
+        None => None,
+    };
+    let effective_mask_feather_px = req
+        .mask_feather_px
+        .unwrap_or(settings.mask_feather_px)
+        .clamp(0, 64);
+    let effective_apply_mask = req.apply_mask.unwrap_or_else(|| {
+        req.fit_mode.trim() == "selection"
+            && settings.auto_apply_selection_mask
+            && (req.selection_bounds.is_some()
+                || req.mask_image_id.is_some()
+                || req.capture_bounds.is_some())
+    });
+    let auto_place_apply_mask = effective_apply_mask
+        && req.fit_mode.trim() == "selection"
+        && (req.selection_bounds.is_some() || req.mask_image_id.is_some());
 
     let task_id = format!("task_{}", Uuid::new_v4().simple());
     let fallback_model = if !req.model.trim().is_empty() {
@@ -1731,6 +1824,8 @@ async fn submit_generation(
         capture_bounds: req.capture_bounds.clone(),
         capture_doc_id: req.capture_doc_id,
         source_name: req.source_name.clone(),
+        selection_bounds: req.selection_bounds.clone(),
+        mask_image_id: req.mask_image_id.clone(),
         profile_id: req.profile_id.clone(),
         slots: slots.clone(),
         aspect_ratio: req.aspect_ratio.clone(),
@@ -1860,9 +1955,12 @@ async fn submit_generation(
             group_req.model = model.clone();
             group_req.count = indices.len().clamp(1, 4) as u8;
             group_req.slots = Vec::new();
+            group_req.apply_mask = Some(effective_apply_mask);
+            group_req.mask_feather_px = Some(effective_mask_feather_px);
             let images = input_images.clone();
             let primary = primary_image.clone();
             let references = reference_images.clone();
+            let mask_png_for_group = mask_png.clone();
             let shared_for_group = shared.clone();
             let app_for_group = app_clone.clone();
             let tid_for_group = tid.clone();
@@ -1947,6 +2045,7 @@ async fn submit_generation(
                                 &group_req,
                                 primary,
                                 references,
+                                mask_png_for_group,
                                 Some(on_progress),
                                 Some(on_submitted),
                             )
@@ -1958,7 +2057,14 @@ async fn submit_generation(
                         )),
                     }
                 } else {
-                    providers::generate_images(&client, &profile, &group_req, images).await
+                    providers::generate_images(
+                        &client,
+                        &profile,
+                        &group_req,
+                        images,
+                        mask_png_for_group.as_deref(),
+                    )
+                    .await
                 };
                 (indices, model, provider_name, res)
             });
@@ -2045,6 +2151,10 @@ async fn submit_generation(
                                         "fitMode": req.fit_mode,
                                         "bounds": req.capture_bounds,
                                         "expectedDocId": req.capture_doc_id,
+                                        "applyMask": auto_place_apply_mask,
+                                        "maskFeatherPx": effective_mask_feather_px,
+                                        "maskImageId": req.mask_image_id,
+                                        "selectionBounds": req.selection_bounds,
                                     }),
                                     30,
                                 )
@@ -2695,15 +2805,7 @@ pub fn run() {
                 let _ = tokio::task::spawn_blocking(move || {
                     storage_for_bg_maint
                         .migrate_legacy_images(&history_for_bg_maint, &backup_dir_for_bg_maint);
-                    let mut referenced: HashSet<String> = HashSet::new();
-                    for task in &history_for_bg_maint {
-                        if let Some(ref cid) = task.capture_id {
-                            referenced.insert(cid.clone());
-                        }
-                        for img in &task.results {
-                            referenced.insert(img.id.clone());
-                        }
-                    }
+                    let referenced = referenced_task_image_ids(&history_for_bg_maint);
                     storage_for_bg_maint.prune_images_except(&referenced);
                     if auto_cleanup_enabled_bg && !backup_dir_for_bg_maint.trim().is_empty() {
                         let favs: Vec<GenerationTask> = history_for_bg_maint
@@ -2931,6 +3033,8 @@ mod tests {
             capture_bounds: None,
             capture_doc_id: None,
             source_name: None,
+            selection_bounds: None,
+            mask_image_id: None,
             profile_id: String::new(),
             slots: vec![],
             aspect_ratio: String::new(),
@@ -2948,6 +3052,60 @@ mod tests {
                 String::new()
             },
         }
+    }
+
+    #[test]
+    fn test_mask_image_retention_and_cleanup() {
+        let base = std::env::temp_dir().join(format!(
+            "cb_mask_cleanup_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&base);
+        let storage = AppStorage::from_root(base.clone());
+        let png = AppStorage::encode_gray8_fast_png(2, 2, &[0, 255, 128, 64]).unwrap();
+        storage.save_png("mask_keep", &png).unwrap();
+        storage.save_png("mask_orphan", &png).unwrap();
+        storage.save_png("cap_orphan", &png).unwrap();
+        storage.save_png("mask_shared", &png).unwrap();
+
+        let mut keep_task = dummy_task("task_keep", true, TaskStatus::Succeeded);
+        keep_task.mask_image_id = Some("mask_keep".to_string());
+        let mut removed_task = dummy_task("task_remove", false, TaskStatus::Succeeded);
+        removed_task.capture_id = Some("cap_orphan".to_string());
+        removed_task.mask_image_id = Some("mask_orphan".to_string());
+
+        let referenced = referenced_task_image_ids(std::slice::from_ref(&keep_task));
+        assert!(referenced.contains("mask_keep"));
+        remove_unreferenced_task_images(
+            &storage,
+            std::slice::from_ref(&removed_task),
+            &referenced,
+        );
+        assert!(storage.has_image("mask_keep"));
+        assert!(!storage.has_image("mask_orphan"));
+        assert!(!storage.has_image("cap_orphan"));
+
+        // 被其他保留任务引用的 mask 不应被误删
+        let mut shared_keep = dummy_task("task_shared_keep", true, TaskStatus::Succeeded);
+        shared_keep.mask_image_id = Some("mask_shared".to_string());
+        let mut shared_removed = dummy_task("task_shared_remove", false, TaskStatus::Succeeded);
+        shared_removed.mask_image_id = Some("mask_shared".to_string());
+        let referenced = referenced_task_image_ids(std::slice::from_ref(&shared_keep));
+        remove_unreferenced_task_images(
+            &storage,
+            std::slice::from_ref(&shared_removed),
+            &referenced,
+        );
+        assert!(storage.has_image("mask_shared"));
+
+        // 启动孤儿缓存清理同样保留 mask_image_id
+        let referenced_for_prune = referenced_task_image_ids(&[keep_task, shared_keep]);
+        storage.prune_images_except(&referenced_for_prune);
+        assert!(storage.has_image("mask_keep"));
+        assert!(storage.has_image("mask_shared"));
+        assert!(!storage.has_image("mask_orphan"));
+
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

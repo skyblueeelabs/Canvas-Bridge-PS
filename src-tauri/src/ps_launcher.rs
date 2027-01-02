@@ -200,7 +200,9 @@ mod win_detect {
         };
         let mut kind = REG_VALUE_TYPE(0);
         let mut len: u32 = 0;
-        let rc = unsafe { RegQueryValueExW(hkey, name_ptr, None, Some(&mut kind), None, Some(&mut len)) };
+        let rc = unsafe {
+            RegQueryValueExW(hkey, name_ptr, None, Some(&mut kind), None, Some(&mut len))
+        };
         if rc.is_err() || len < 2 || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
             return None;
         }
@@ -235,7 +237,17 @@ mod win_detect {
         // 1. HKLM\SOFTWARE\Adobe\Photoshop\* -> ApplicationPath
         let root_sub = to_wide_null("SOFTWARE\\Adobe\\Photoshop");
         let mut hroot = HKEY::default();
-        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(root_sub.as_ptr()), Some(0), KEY_READ, &mut hroot) }.is_ok() {
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(root_sub.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut hroot,
+            )
+        }
+        .is_ok()
+        {
             let mut idx: u32 = 0;
             loop {
                 let mut name_buf = [0u16; 256];
@@ -259,7 +271,11 @@ mod win_detect {
                 let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
                 let sub_w = to_wide_null(&sub_name);
                 let mut hsub = HKEY::default();
-                if unsafe { RegOpenKeyExW(hroot, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut hsub) }.is_ok() {
+                if unsafe {
+                    RegOpenKeyExW(hroot, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut hsub)
+                }
+                .is_ok()
+                {
                     if let Some(app_dir) = query_reg_string(hsub, Some("ApplicationPath")) {
                         let exe = PathBuf::from(clean_user_path(&app_dir)).join("Photoshop.exe");
                         if exe.is_file() {
@@ -277,9 +293,20 @@ mod win_detect {
         }
 
         // 2. HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Photoshop.exe
-        let app_paths = to_wide_null("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Photoshop.exe");
+        let app_paths =
+            to_wide_null("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Photoshop.exe");
         let mut happ = HKEY::default();
-        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(app_paths.as_ptr()), Some(0), KEY_READ, &mut happ) }.is_ok() {
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(app_paths.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut happ,
+            )
+        }
+        .is_ok()
+        {
             if let Some(exe_str) = query_reg_string(happ, None) {
                 let exe = PathBuf::from(clean_user_path(&exe_str));
                 if exe.is_file() {
@@ -305,7 +332,11 @@ mod win_detect {
             }
 
             // 标准 Adobe 目录
-            for pf in ["Program Files\\Adobe", "Program Files (x86)\\Adobe", "Adobe"] {
+            for pf in [
+                "Program Files\\Adobe",
+                "Program Files (x86)\\Adobe",
+                "Adobe",
+            ] {
                 let adobe_dir = root.join(pf);
                 if let Ok(entries) = std::fs::read_dir(&adobe_dir) {
                     for entry in entries.flatten() {
@@ -364,7 +395,14 @@ mod win_detect {
                     }
                     if matches!(
                         name.as_str(),
-                        "software" | "soft" | "tools" | "portable" | "apps" | "app" | "green" | "adobe"
+                        "software"
+                            | "soft"
+                            | "tools"
+                            | "portable"
+                            | "apps"
+                            | "app"
+                            | "green"
+                            | "adobe"
                     ) || name.contains("软件")
                         || name.contains("工具")
                         || name.contains("photoshop")
@@ -437,34 +475,35 @@ pub fn list_installations(settings: &AppSettings) -> Vec<PhotoshopInstallation> 
         .as_deref()
         .map(|s| normalize_key(&prefer_outer_portable_launcher(PathBuf::from(s))));
 
-    let mut push_candidate = |raw_path: PathBuf, source: &str, force_portable: Option<bool>, keep_exact: bool| {
-        let path = if keep_exact {
-            raw_path
-        } else {
-            prefer_outer_portable_launcher(raw_path)
+    let mut push_candidate =
+        |raw_path: PathBuf, source: &str, force_portable: Option<bool>, keep_exact: bool| {
+            let path = if keep_exact {
+                raw_path
+            } else {
+                prefer_outer_portable_launcher(raw_path)
+            };
+            if !path.is_file() {
+                return;
+            }
+            let ext = ext_lower(&path);
+            if !ALLOWED_EXTS.contains(&ext.as_str()) {
+                return;
+            }
+            let key = normalize_key(&path);
+            if !seen.insert(key.clone()) {
+                return;
+            }
+            let is_portable = force_portable.unwrap_or(false) || looks_portable(&path);
+            let is_running = running_norm.as_deref() == Some(key.as_str());
+            let label = derive_label(&path, is_portable);
+            items.push(PhotoshopInstallation {
+                path: path.to_string_lossy().to_string(),
+                label,
+                source: source.to_string(),
+                is_portable,
+                is_running,
+            });
         };
-        if !path.is_file() {
-            return;
-        }
-        let ext = ext_lower(&path);
-        if !ALLOWED_EXTS.contains(&ext.as_str()) {
-            return;
-        }
-        let key = normalize_key(&path);
-        if !seen.insert(key.clone()) {
-            return;
-        }
-        let is_portable = force_portable.unwrap_or(false) || looks_portable(&path);
-        let is_running = running_norm.as_deref() == Some(key.as_str());
-        let label = derive_label(&path, is_portable);
-        items.push(PhotoshopInstallation {
-            path: path.to_string_lossy().to_string(),
-            label,
-            source: source.to_string(),
-            is_portable,
-            is_running,
-        });
-    };
 
     // 1. 用户手动配置/默认的路径（仅自定义列表中的特殊路径 keep_exact=true；自动探测保存的旧内层路径同步归并到外层便携启动器）
     if !settings.preferred_ps_path.trim().is_empty() {
@@ -518,7 +557,8 @@ pub fn launch_photoshop(raw_path: &str, force_new_if_running: bool) -> Result<La
 
     if !force_new_if_running {
         if let Some(running_exe) = crate::win32_dock::photoshop_exe_path() {
-            let running_key = normalize_key(&prefer_outer_portable_launcher(PathBuf::from(&running_exe)));
+            let running_key =
+                normalize_key(&prefer_outer_portable_launcher(PathBuf::from(&running_exe)));
             let target_key = normalize_key(&prefer_outer_portable_launcher(path.clone()));
             if running_key == target_key || crate::win32_dock::find_photoshop_window().is_some() {
                 if running_key == target_key {
@@ -582,8 +622,9 @@ pub fn launch_photoshop(raw_path: &str, force_new_if_running: bool) -> Result<La
             std::thread::spawn(move || unsafe {
                 let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
                 let result = (|| -> std::result::Result<(), String> {
-                    let sw: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)
-                        .map_err(|e| format!("CoCreateInstance(ShellWindows) 失败: {}", e))?;
+                    let sw: IShellWindows =
+                        CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)
+                            .map_err(|e| format!("CoCreateInstance(ShellWindows) 失败: {}", e))?;
                     let loc = VARIANT::from(CSIDL_DESKTOP as i32);
                     let empty = VARIANT::default();
                     let mut hwnd = 0i32;
@@ -829,6 +870,10 @@ mod tests {
         })
         .join()
         .unwrap();
-        assert!(res.is_ok(), "desktop explorer IShellDispatch2 failed: {:?}", res);
+        assert!(
+            res.is_ok(),
+            "desktop explorer IShellDispatch2 failed: {:?}",
+            res
+        );
     }
 }

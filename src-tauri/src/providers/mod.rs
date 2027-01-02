@@ -470,6 +470,7 @@ pub async fn generate_images(
     profile: &ProviderProfile,
     req: &GenerateRequest,
     input_images: Vec<(String, String, Vec<u8>)>, // (filename, mime, bytes)
+    mask_png: Option<&[u8]>,
 ) -> Result<Vec<DecodedImage>> {
     let input_images = input_images.as_slice();
     let effective_protocol = if is_runninghub_profile(profile) {
@@ -518,7 +519,7 @@ pub async fn generate_images(
                 generate_runninghub(client, profile, &model, req, input_images).await
             }
             ProviderProtocol::SdWebUi => {
-                generate_sd_webui(profile, &model, req, input_images).await
+                generate_sd_webui(profile, &model, req, input_images, mask_png).await
             }
             ProviderProtocol::ComfyUi => {
                 return Err(anyhow!("ComfyUI 请通过工作流执行入口调用"));

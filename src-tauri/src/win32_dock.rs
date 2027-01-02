@@ -192,7 +192,9 @@ mod imp {
 
     fn process_exe_name(pid: u32) -> Option<String> {
         process_exe_path(pid).and_then(|full| {
-            full.rsplit(['\\', '/']).next().map(|s| s.to_ascii_lowercase())
+            full.rsplit(['\\', '/'])
+                .next()
+                .map(|s| s.to_ascii_lowercase())
         })
     }
 
@@ -328,7 +330,11 @@ mod imp {
     fn set_topmost(hwnd_raw: isize, topmost: bool) {
         unsafe {
             let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-            let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            let insert_after = if topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
             let _ = SetWindowPos(
                 hwnd,
                 Some(insert_after),
@@ -432,7 +438,8 @@ mod imp {
     }
 
     pub fn snap_to_photoshop(our_hwnd_raw: isize, keep_topmost: bool) -> Result<(), String> {
-        let ps = find_photoshop_window().ok_or_else(|| "未检测到运行中的 Photoshop 窗口".to_string())?;
+        let ps =
+            find_photoshop_window().ok_or_else(|| "未检测到运行中的 Photoshop 窗口".to_string())?;
         if ps.minimized {
             return Err("Photoshop 当前已最小化".to_string());
         }

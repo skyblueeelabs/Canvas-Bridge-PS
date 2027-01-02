@@ -88,10 +88,11 @@ pub async fn check(
         return Ok(None);
     };
 
-    let date = update
-        .date
-        .as_ref()
-        .and_then(|value| value.format(&time::format_description::well_known::Rfc3339).ok());
+    let date = update.date.as_ref().and_then(|value| {
+        value
+            .format(&time::format_description::well_known::Rfc3339)
+            .ok()
+    });
 
     let metadata = UpdateMetadata {
         current_version: update.current_version.clone(),

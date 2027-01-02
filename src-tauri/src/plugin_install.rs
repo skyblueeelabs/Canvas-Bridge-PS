@@ -117,7 +117,10 @@ fn is_local_scannable_drive(drive_root: &str) -> bool {
         use windows::core::PCWSTR;
         use windows::Win32::Storage::FileSystem::GetDriveTypeW;
         // 2 = DRIVE_REMOVABLE, 3 = DRIVE_FIXED；跳过网络映射盘(4)与光驱(5)避免卡顿
-        let wide: Vec<u16> = drive_root.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide: Vec<u16> = drive_root
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let dtype = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
         dtype == 2 || dtype == 3
     }
@@ -181,7 +184,8 @@ fn find_portable_uxp_roots_on_disks() -> Vec<PathBuf> {
 fn same_path(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
-        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
     }
     #[cfg(not(windows))]
     {
@@ -248,12 +252,16 @@ pub fn resolve_manual_uxp_dir(input: &str) -> Result<PathBuf> {
         return Err(anyhow!("目录不存在: {}", path.display()));
     }
     let base = if path.is_file() {
-        path.parent().map(Path::to_path_buf).unwrap_or_else(|| path.clone())
+        path.parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| path.clone())
     } else {
         path.clone()
     };
     if base.parent().is_none() {
-        return Err(anyhow!("请不要直接选择磁盘根目录，请选择 Photoshop 根目录或 Adobe\\UXP 目录"));
+        return Err(anyhow!(
+            "请不要直接选择磁盘根目录，请选择 Photoshop 根目录或 Adobe\\UXP 目录"
+        ));
     }
     if looks_like_uxp_root(&base)
         || base
@@ -319,7 +327,8 @@ fn plugin_folder_name(info: &ManifestInfo) -> String {
 fn write_plugin_files(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("创建插件目录失败: {:?}", dir))?;
     let icons_dir = dir.join("icons");
-    fs::create_dir_all(&icons_dir).with_context(|| format!("创建插件图标目录失败: {:?}", icons_dir))?;
+    fs::create_dir_all(&icons_dir)
+        .with_context(|| format!("创建插件图标目录失败: {:?}", icons_dir))?;
     let files: [(&str, &[u8]); 11] = [
         ("manifest.json", MANIFEST_JSON.as_bytes()),
         ("index.html", INDEX_HTML.as_bytes()),
@@ -378,9 +387,7 @@ fn upsert_ps_plugin_entry(doc: &mut Value, info: &ManifestInfo, folder: &str) {
         *plugins_val = json!([]);
     }
     let arr = plugins_val.as_array_mut().unwrap();
-    arr.retain(|item| {
-        item.get("pluginId").and_then(|v| v.as_str()) != Some(info.id.as_str())
-    });
+    arr.retain(|item| item.get("pluginId").and_then(|v| v.as_str()) != Some(info.id.as_str()));
     let host_min = info
         .host
         .as_ref()
@@ -420,9 +427,9 @@ fn installed_for_root(root: &Path, info: &ManifestInfo) -> Option<(String, Strin
     let ps_json_path = root.join("PluginsInfo").join("v1").join("PS.json");
     let doc = load_ps_json(&ps_json_path).ok()?;
     let arr = doc.get("plugins").and_then(|v| v.as_array())?;
-    let entry = arr.iter().find(|item| {
-        item.get("pluginId").and_then(|v| v.as_str()) == Some(info.id.as_str())
-    })?;
+    let entry = arr
+        .iter()
+        .find(|item| item.get("pluginId").and_then(|v| v.as_str()) == Some(info.id.as_str()))?;
     let status = entry
         .get("status")
         .and_then(|v| v.as_str())
@@ -557,7 +564,10 @@ mod tests {
         upsert_ps_plugin_entry(&mut doc, &info, &folder);
         let arr = doc.get("plugins").and_then(|v| v.as_array()).unwrap();
         assert_eq!(arr.len(), 2);
-        let other = arr.iter().find(|x| x["pluginId"] == "other.plugin").unwrap();
+        let other = arr
+            .iter()
+            .find(|x| x["pluginId"] == "other.plugin")
+            .unwrap();
         assert_eq!(other["name"], "Other");
         let ours: Vec<_> = arr
             .iter()

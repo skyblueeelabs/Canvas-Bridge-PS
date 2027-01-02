@@ -574,7 +574,7 @@ impl AppStorage {
         Ok(Self::from_root(base))
     }
 
-    fn from_root(root: PathBuf) -> Self {
+    pub(crate) fn from_root(root: PathBuf) -> Self {
         let images_dir = root.join("images");
         let image_index = Self::load_index_map(&root);
         Self {
@@ -876,6 +876,8 @@ impl AppStorage {
                 parsed.capture_upload_limit_mb = parsed.capture_upload_limit_mb.clamp(16, 2048);
                 parsed.capture_max_edge = parsed.capture_max_edge.clamp(256, 4096);
                 parsed.auto_cleanup_days = parsed.auto_cleanup_days.clamp(1, 3650);
+                parsed.context_padding_pct = parsed.context_padding_pct.clamp(0, 60);
+                parsed.mask_feather_px = parsed.mask_feather_px.clamp(0, 64);
                 let had_plaintext = decrypt_settings_from_disk(&mut parsed);
                 let mut needs_save = had_plaintext;
                 if parsed.builtin_seed_version < BUILTIN_SEED_VERSION {
@@ -2074,6 +2076,81 @@ impl AppStorage {
         Ok(png_buf)
     }
 
+    /// 将 8 位灰度蒙版编码为快速 PNG（CompressionType::Fast + FilterType::Sub）
+    pub fn encode_gray8_fast_png(width: u32, height: u32, gray: &[u8]) -> Result<Vec<u8>> {
+        if width == 0 || height == 0 {
+            return Err(anyhow!("蒙版宽高必须大于 0"));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| anyhow!("蒙版尺寸过大"))?;
+        if gray.len() < expected {
+            return Err(anyhow!(
+                "蒙版灰度数据长度不足: got {}, expected {}",
+                gray.len(),
+                expected
+            ));
+        }
+        let mut png_buf = Vec::with_capacity((expected / 4).max(4096));
+        let encoder =
+            PngEncoder::new_with_quality(&mut png_buf, CompressionType::Fast, FilterType::Sub);
+        encoder.write_image(
+            &gray[..expected],
+            width,
+            height,
+            image::ExtendedColorType::L8,
+        )?;
+        Ok(png_buf)
+    }
+
+    /// 读取蒙版 PNG 并转成灰度图，按目标尺寸（1~16384）重采样为原始 Gray8 字节；同时返回原始宽高
+    pub fn read_mask_as_gray8_resized(
+        &self,
+        mask_id: &str,
+        target_w: u32,
+        target_h: u32,
+    ) -> Result<(u32, u32, Vec<u8>)> {
+        let png_bytes = self.read_png(mask_id)?;
+        let img = image::load_from_memory(&png_bytes)
+            .map_err(|e| anyhow!("蒙版 PNG 解析失败: {}", e))?
+            .to_luma8();
+        let (orig_w, orig_h) = img.dimensions();
+        let target_w = target_w.clamp(1, 16384);
+        let target_h = target_h.clamp(1, 16384);
+        if orig_w == target_w && orig_h == target_h {
+            return Ok((orig_w, orig_h, img.into_raw()));
+        }
+        let resized = image::imageops::resize(
+            &img,
+            target_w,
+            target_h,
+            image::imageops::FilterType::Triangle,
+        );
+        Ok((orig_w, orig_h, resized.into_raw()))
+    }
+
+    /// 判断蒙版 PNG 是否包含有意义的局部蒙版区域（既有较暗像素也有较亮像素）
+    pub fn mask_has_transparency(png_bytes: &[u8]) -> bool {
+        let Ok(img) = image::load_from_memory(png_bytes) else {
+            return false;
+        };
+        let luma = img.to_luma8();
+        let mut has_dark = false;
+        let mut has_light = false;
+        for &pixel in luma.as_raw() {
+            if pixel < 250 {
+                has_dark = true;
+            }
+            if pixel > 5 {
+                has_light = true;
+            }
+            if has_dark && has_light {
+                return true;
+            }
+        }
+        false
+    }
+
     /// 供 `cbimg` 协议零拷贝读取：原图直出 PNG；带 `max_width` 时优先命中 `.cache/thumbs` 磁盘缓存，未命中则按需生成并落盘
     pub fn read_image_for_protocol(
         &self,
@@ -2174,6 +2251,8 @@ mod tests {
             capture_bounds: None,
             capture_doc_id: None,
             source_name: Some("sample.jpg".to_string()),
+            selection_bounds: None,
+            mask_image_id: None,
             profile_id: "profile-test".to_string(),
             slots: vec![],
             aspect_ratio: "auto".to_string(),
@@ -2277,11 +2356,10 @@ mod tests {
             name: "Old workflow".into(),
             description: String::new(),
             updated_at: String::new(),
-            workflow_json: serde_json::json!({
-                "1": {"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"base.safetensors"}},
-                "2": {"class_type":"KSampler","inputs":{"model":["1",0],"steps":24,"cfg":7.0,"seed":42,"denoise":1.0}},
-                "3": {"class_type":"CLIPTextEncode","inputs":{"text":"workflow prompt"}}
-            }),
+            workflow_json: serde_json::from_str(include_str!(
+                "../../workflows/flux2-klein-4b-edit-starter.api.json"
+            ))
+            .unwrap(),
             mapping: crate::models::ComfyWorkflowMapping {
                 positive_prompt: Some(prompt_ref.clone()),
                 input_image: Some(image_ref.clone()),
@@ -2294,6 +2372,7 @@ mod tests {
         old_mapping.remove("primaryModel");
         old_mapping.remove("primaryModelType");
         old_mapping.remove("modelLoaders");
+        old_mapping.remove("supportsMultiReference");
         fs::write(
             storage.comfy_workflows_path(),
             serde_json::to_vec_pretty(&old_json).unwrap(),
@@ -2303,7 +2382,7 @@ mod tests {
         let loaded = storage.load_comfy_workflows();
         assert_eq!(loaded.len(), 1);
         let mapping = &loaded[0].mapping;
-        assert_eq!(mapping.primary_model_type.as_deref(), Some("checkpoint"));
+        assert_eq!(mapping.primary_model_type.as_deref(), Some("unet"));
         assert_eq!(
             mapping
                 .primary_model
@@ -2311,8 +2390,8 @@ mod tests {
                 .map(|reference| reference.node_id.as_str()),
             Some("1")
         );
-        assert_eq!(mapping.model_loaders.len(), 1);
-        assert_eq!(mapping.model_loaders[0].model_name, "base.safetensors");
+        assert_eq!(mapping.model_loaders.len(), 3);
+        assert!(mapping.supports_multi_reference);
         assert_eq!(mapping.positive_prompt.as_ref(), Some(&prompt_ref));
         assert_eq!(mapping.input_image.as_ref(), Some(&image_ref));
         assert_eq!(mapping.steps.as_ref(), Some(&steps_ref));
@@ -2324,8 +2403,9 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            1
+            3
         );
+        assert_eq!(persisted[0]["mapping"]["supportsMultiReference"], true);
 
         let _ = fs::remove_dir_all(base);
     }
@@ -2850,6 +2930,82 @@ mod tests {
             cache_hit_us,
             hist_raw.len()
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_mask_gray8_helpers() {
+        let base = std::env::temp_dir().join(format!("cb_mask_test_{}", uuid::Uuid::new_v4()));
+        let storage = AppStorage::from_root(base.clone());
+        let gray = vec![0u8, 255, 128, 64];
+
+        let png = AppStorage::encode_gray8_fast_png(2, 2, &gray).unwrap();
+        let decoded = image::load_from_memory(&png).unwrap().to_luma8();
+        assert_eq!(decoded.as_raw(), &gray);
+        assert!(AppStorage::encode_gray8_fast_png(2, 2, &[0u8; 3]).is_err());
+        assert!(AppStorage::encode_gray8_fast_png(0, 2, &gray).is_err());
+
+        storage.save_png("mask_unit_test", &png).unwrap();
+        let (orig_w, orig_h, bytes) = storage
+            .read_mask_as_gray8_resized("mask_unit_test", 2, 2)
+            .unwrap();
+        assert_eq!((orig_w, orig_h), (2, 2));
+        assert_eq!(bytes, gray);
+        let (orig_w, orig_h, resized_bytes) = storage
+            .read_mask_as_gray8_resized("mask_unit_test", 4, 4)
+            .unwrap();
+        assert_eq!((orig_w, orig_h), (2, 2));
+        assert_eq!(resized_bytes.len(), 16);
+        // 目标尺寸按 1~16384 夹取
+        let (_, _, clamped_bytes) = storage
+            .read_mask_as_gray8_resized("mask_unit_test", 0, 0)
+            .unwrap();
+        assert_eq!(clamped_bytes.len(), 1);
+
+        let all_white = AppStorage::encode_gray8_fast_png(2, 2, &[255u8; 4]).unwrap();
+        let all_black = AppStorage::encode_gray8_fast_png(2, 2, &[0u8; 4]).unwrap();
+        assert!(!AppStorage::mask_has_transparency(&all_white));
+        assert!(!AppStorage::mask_has_transparency(&all_black));
+        assert!(AppStorage::mask_has_transparency(&png));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_mask_settings_defaults_and_clamping() {
+        let base = std::env::temp_dir().join(format!("cb_mask_settings_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let storage = AppStorage::from_root(base.clone());
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+
+        // 旧配置缺少新增字段时应回退到默认值 0 / true / 8
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("contextPaddingPct");
+        obj.remove("autoApplySelectionMask");
+        obj.remove("maskFeatherPx");
+        atomic_write(
+            &storage.settings_path(),
+            serde_json::to_string(&value).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let loaded = storage.load_settings();
+        assert_eq!(loaded.context_padding_pct, 0);
+        assert!(loaded.auto_apply_selection_mask);
+        assert_eq!(loaded.mask_feather_px, 8);
+
+        // 超范围值应在加载时夹取到 0..=60 / 0..=64
+        let obj = value.as_object_mut().unwrap();
+        obj.insert("contextPaddingPct".to_string(), serde_json::json!(99));
+        obj.insert("maskFeatherPx".to_string(), serde_json::json!(999));
+        atomic_write(
+            &storage.settings_path(),
+            serde_json::to_string(&value).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let clamped = storage.load_settings();
+        assert_eq!(clamped.context_padding_pct, 60);
+        assert_eq!(clamped.mask_feather_px, 64);
 
         let _ = fs::remove_dir_all(&base);
     }

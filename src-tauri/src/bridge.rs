@@ -73,6 +73,31 @@ struct UploadCaptureQuery {
     is_selection: String,
     doc_title: Option<String>,
     doc_id: Option<String>,
+    #[serde(default)]
+    sel_left: Option<i32>,
+    #[serde(default)]
+    sel_top: Option<i32>,
+    #[serde(default)]
+    sel_right: Option<i32>,
+    #[serde(default)]
+    sel_bottom: Option<i32>,
+    #[serde(default)]
+    context_padding_pct: Option<u32>,
+    #[serde(default)]
+    mask_image_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UploadMaskQuery {
+    width: u32,
+    height: u32,
+    channels: u8,
+}
+
+#[derive(Debug, Deserialize)]
+struct MaskRawQuery {
+    w: u32,
+    h: u32,
 }
 
 struct BridgeInner {
@@ -241,20 +266,7 @@ impl PsBridgeHub {
         tokio::spawn(async move {
             let port = { self.inner.lock().await.port };
             let hub_for_err = self.clone();
-            let app = Router::new()
-                .route("/bridge/health", get(health_handler))
-                .route("/bridge/ws", get(ws_handler))
-                .route("/bridge/doc-event", post(doc_event_handler))
-                .route("/bridge/poll", post(poll_handler))
-                .route("/bridge/reply", post(reply_handler))
-                // 整图原始像素体积较大：关闭 axum 默认 2MB 限制，改由处理器按设置中的上限校验
-                .route(
-                    "/bridge/upload-capture",
-                    post(upload_capture_handler).layer(DefaultBodyLimit::disable()),
-                )
-                .route("/bridge/image/{id}", get(get_image_handler))
-                .layer(middleware::from_fn(origin_guard))
-                .with_state(self);
+            let app = build_bridge_router(self);
 
             let addr = format!("127.0.0.1:{}", port);
             match tokio::net::TcpListener::bind(&addr).await {
@@ -271,6 +283,28 @@ impl PsBridgeHub {
             }
         })
     }
+}
+
+fn build_bridge_router(hub: PsBridgeHub) -> Router {
+    Router::new()
+        .route("/bridge/health", get(health_handler))
+        .route("/bridge/ws", get(ws_handler))
+        .route("/bridge/doc-event", post(doc_event_handler))
+        .route("/bridge/poll", post(poll_handler))
+        .route("/bridge/reply", post(reply_handler))
+        // 整图原始像素体积较大：关闭 axum 默认 2MB 限制，改由处理器按设置中的上限校验
+        .route(
+            "/bridge/upload-capture",
+            post(upload_capture_handler).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/bridge/upload-mask",
+            post(upload_mask_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/bridge/mask-raw/{id}", get(get_mask_raw_handler))
+        .route("/bridge/image/{id}", get(get_image_handler))
+        .layer(middleware::from_fn(origin_guard))
+        .with_state(hub)
 }
 
 fn is_allowed_origin(origin: &str) -> bool {
@@ -325,10 +359,7 @@ async fn health_handler() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true, "app": "Canvas Bridge PS" }))
 }
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(hub): State<PsBridgeHub>,
-) -> impl IntoResponse {
+async fn ws_handler(ws: WebSocketUpgrade, State(hub): State<PsBridgeHub>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_ws_socket(socket, hub))
 }
 
@@ -652,6 +683,24 @@ async fn upload_capture_handler(
         .and_then(|s| s.trim().parse::<i64>().ok());
 
     let preview_url = AppStorage::image_protocol_url(&capture_id, None);
+    let selection_bounds = match (q.sel_left, q.sel_top, q.sel_right, q.sel_bottom) {
+        (Some(left), Some(top), Some(right), Some(bottom)) if right > left && bottom > top => {
+            Some(SelectionBounds {
+                left,
+                top,
+                right,
+                bottom,
+                width: right - left,
+                height: bottom - top,
+            })
+        }
+        _ => None,
+    };
+    let context_padding_pct = q.context_padding_pct.unwrap_or(0).min(60);
+    let mask_image_id = q
+        .mask_image_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let captured = CapturedImage {
         id: capture_id,
         width: w,
@@ -670,9 +719,220 @@ async fn upload_capture_handler(
         doc_title: q.doc_title.unwrap_or_else(|| "Untitled".to_string()),
         doc_id: parsed_doc_id,
         preview_data_url: preview_url,
+        selection_bounds,
+        context_padding_pct,
+        mask_image_id,
     };
 
     (StatusCode::OK, Json(captured)).into_response()
+}
+
+fn extract_gray8_mask(w: u32, h: u32, channels: u8, body: &[u8]) -> Result<Vec<u8>, String> {
+    let pixels = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| "蒙版尺寸过大".to_string())?;
+    if channels == 1 {
+        if body.len() < pixels {
+            return Err(format!(
+                "蒙版数据长度不足: got {}, expected {}",
+                body.len(),
+                pixels
+            ));
+        }
+        return Ok(body[..pixels].to_vec());
+    }
+    if channels != 4 {
+        return Err(format!(
+            "不支持的蒙版通道数: {}（仅支持 1=灰度 或 4=RGBA）",
+            channels
+        ));
+    }
+    let expected = pixels
+        .checked_mul(4)
+        .ok_or_else(|| "蒙版尺寸过大".to_string())?;
+    if body.len() < expected {
+        return Err(format!(
+            "蒙版数据长度不足: got {}, expected {}",
+            body.len(),
+            expected
+        ));
+    }
+    let rgba = &body[..expected];
+    let mut r_min = 255u8;
+    let mut r_max = 0u8;
+    let mut a_min = 255u8;
+    let mut a_max = 0u8;
+    for px in rgba.chunks_exact(4) {
+        r_min = r_min.min(px[0]);
+        r_max = r_max.max(px[0]);
+        a_min = a_min.min(px[3]);
+        a_max = a_max.max(px[3]);
+    }
+    let alpha_meaningful = a_min < 250 && a_max > 5;
+    let red_meaningful = r_min < 250 && r_max > 5;
+    let use_alpha = alpha_meaningful || (!red_meaningful && a_min != 255);
+    Ok(rgba
+        .chunks_exact(4)
+        .map(|px| if use_alpha { px[3] } else { px[0] })
+        .collect())
+}
+
+async fn upload_mask_handler(
+    State(hub): State<PsBridgeHub>,
+    Query(q): Query<UploadMaskQuery>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let limit_bytes = hub.max_upload_bytes();
+    if body.len() > limit_bytes {
+        let limit_mb = limit_bytes / (1024 * 1024);
+        let body_mb = body.len() as f64 / (1024.0 * 1024.0);
+        logger::warn(
+            "蒙版上传被拒绝：超过上限",
+            Some(&format!(
+                "{}×{} · 原始像素 {:.1}MB · 上限 {}MB",
+                q.width, q.height, body_mb, limit_mb
+            )),
+        );
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": format!(
+                    "蒙版像素数据过大（{:.1} MB），当前上限 {} MB",
+                    body_mb, limit_mb
+                )
+            })),
+        )
+            .into_response();
+    }
+    if q.width == 0 || q.height == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "蒙版宽高必须大于 0" })),
+        )
+            .into_response();
+    }
+    if !matches!(q.channels, 1 | 4) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("不支持的蒙版通道数: {}（仅支持 1 或 4）", q.channels) })),
+        )
+            .into_response();
+    }
+    let pixels = (q.width as u64)
+        .checked_mul(q.height as u64)
+        .and_then(|p| if q.channels == 4 { p.checked_mul(4) } else { Some(p) });
+    let Some(expected) = pixels else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "蒙版尺寸过大" })),
+        )
+            .into_response();
+    };
+    if (body.len() as u64) < expected {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("蒙版数据长度不足: got {}, expected {}", body.len(), expected)
+            })),
+        )
+            .into_response();
+    }
+
+    let w = q.width;
+    let h = q.height;
+    let channels = q.channels;
+    let storage = hub.storage.clone();
+    let saved: Result<String, String> = match tokio::task::spawn_blocking(
+        move || -> Result<String, String> {
+            let gray = extract_gray8_mask(w, h, channels, &body)?;
+            let png_bytes =
+                AppStorage::encode_gray8_fast_png(w, h, &gray).map_err(|e| e.to_string())?;
+            let mask_id = format!("mask_{}", Uuid::new_v4().simple());
+            storage
+                .save_png(&mask_id, &png_bytes)
+                .map_err(|e| e.to_string())?;
+            Ok(mask_id)
+        },
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => Err(format!("蒙版编码任务异常: {}", e)),
+    };
+    match saved {
+        Ok(mask_id) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "maskImageId": mask_id })),
+        )
+            .into_response(),
+        Err(e) => {
+            logger::error(
+                "蒙版编码或保存失败",
+                Some(&format!("{}×{} · ch={} · {}", w, h, q.channels, e)),
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn get_mask_raw_handler(
+    State(hub): State<PsBridgeHub>,
+    Path(id): Path<String>,
+    Query(q): Query<MaskRawQuery>,
+) -> impl IntoResponse {
+    let w = q.w;
+    let h = q.h;
+    if w == 0
+        || h == 0
+        || w > 16384
+        || h > 16384
+        || (w as u64) * (h as u64) > 67_108_864
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "蒙版目标尺寸无效" })),
+        )
+            .into_response();
+    }
+    let storage = hub.storage.clone();
+    match tokio::task::spawn_blocking(move || storage.read_mask_as_gray8_resized(&id, w, h)).await {
+        Ok(Ok((orig_w, orig_h, bytes))) => {
+            let mut response = Response::new(axum::body::Body::from(bytes));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/octet-stream"),
+            );
+            if let Ok(value) = axum::http::HeaderValue::from_str(&orig_w.to_string()) {
+                response.headers_mut().insert(
+                    axum::http::HeaderName::from_static("x-cb-mask-orig-width"),
+                    value,
+                );
+            }
+            if let Ok(value) = axum::http::HeaderValue::from_str(&orig_h.to_string()) {
+                response.headers_mut().insert(
+                    axum::http::HeaderName::from_static("x-cb-mask-orig-height"),
+                    value,
+                );
+            }
+            response
+        }
+        Ok(Err(e)) => {
+            if e.to_string().contains("Image not found") {
+                StatusCode::NOT_FOUND.into_response()
+            } else {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn get_image_handler(
@@ -732,5 +992,185 @@ mod tests {
             g.http_last_seen_ms = None;
         }
         assert!(!hub.status(false).await.connected);
+    }
+
+    #[tokio::test]
+    async fn test_upload_mask_and_mask_raw_roundtrip() {
+        let base = std::env::temp_dir().join(format!(
+            "cb_bridge_mask_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let storage = AppStorage::from_root(base.clone());
+        let hub = PsBridgeHub::new(0, storage, 16 * 1024 * 1024);
+        let app = build_bridge_router(hub);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let http = reqwest::Client::new();
+        let base_url = format!("http://{}", addr);
+
+        // 1. Gray8 2x2 上传 + 原尺寸读取往返
+        let upload = http
+            .post(format!(
+                "{}/bridge/upload-mask?width=2&height=2&channels=1",
+                base_url
+            ))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(vec![0u8, 255, 128, 64])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upload.status(), StatusCode::OK);
+        let body: serde_json::Value = upload.json().await.unwrap();
+        let mask_id = body
+            .get("maskImageId")
+            .and_then(|v| v.as_str())
+            .expect("maskImageId")
+            .to_string();
+        assert!(mask_id.starts_with("mask_"));
+
+        let raw = http
+            .get(format!(
+                "{}/bridge/mask-raw/{}?w=2&h=2",
+                base_url, mask_id
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(raw.status(), StatusCode::OK);
+        assert_eq!(
+            raw.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        assert_eq!(
+            raw.headers()
+                .get("x-cb-mask-orig-width")
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        assert_eq!(
+            raw.headers()
+                .get("x-cb-mask-orig-height")
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        assert_eq!(raw.bytes().await.unwrap().as_ref(), &[0u8, 255, 128, 64]);
+
+        // 2. 重采样到 4x4 返回 16 字节灰度，并携带原始尺寸响应头
+        let resized = http
+            .get(format!(
+                "{}/bridge/mask-raw/{}?w=4&h=4",
+                base_url, mask_id
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resized.status(), StatusCode::OK);
+        assert_eq!(
+            resized
+                .headers()
+                .get("x-cb-mask-orig-width")
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        assert_eq!(
+            resized
+                .headers()
+                .get("x-cb-mask-orig-height")
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        assert_eq!(resized.bytes().await.unwrap().len(), 16);
+
+        // 3. RGBA 上传：alpha 全不透明时提取 R 通道
+        let rgba = vec![10u8, 0, 0, 255, 250, 0, 0, 255, 100, 0, 0, 255, 0, 0, 0, 255];
+        let upload_rgba = http
+            .post(format!(
+                "{}/bridge/upload-mask?width=2&height=2&channels=4",
+                base_url
+            ))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(rgba)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upload_rgba.status(), StatusCode::OK);
+        let rgba_body: serde_json::Value = upload_rgba.json().await.unwrap();
+        let mask_id_rgba = rgba_body
+            .get("maskImageId")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        let raw_rgba = http
+            .get(format!(
+                "{}/bridge/mask-raw/{}?w=2&h=2",
+                base_url, mask_id_rgba
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(raw_rgba.status(), StatusCode::OK);
+        assert_eq!(
+            raw_rgba.bytes().await.unwrap().as_ref(),
+            &[10u8, 250, 100, 0]
+        );
+
+        // 4. 非法尺寸与通道拒绝
+        let bad_zero = http
+            .get(format!(
+                "{}/bridge/mask-raw/{}?w=0&h=2",
+                base_url, mask_id
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_zero.status(), StatusCode::BAD_REQUEST);
+        let bad_large = http
+            .get(format!(
+                "{}/bridge/mask-raw/{}?w=8193&h=8192",
+                base_url, mask_id
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_large.status(), StatusCode::BAD_REQUEST);
+        let bad_upload = http
+            .post(format!(
+                "{}/bridge/upload-mask?width=0&height=2&channels=1",
+                base_url
+            ))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(vec![0u8; 2])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_upload.status(), StatusCode::BAD_REQUEST);
+        let bad_channels = http
+            .post(format!(
+                "{}/bridge/upload-mask?width=2&height=2&channels=3",
+                base_url
+            ))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(vec![0u8; 12])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_channels.status(), StatusCode::BAD_REQUEST);
+
+        // 5. 缺失蒙版返回 404
+        let missing = http
+            .get(format!("{}/bridge/mask-raw/mask_missing?w=2&h=2", base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

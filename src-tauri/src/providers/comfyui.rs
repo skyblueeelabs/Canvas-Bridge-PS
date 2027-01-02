@@ -6,6 +6,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use chrono::Utc;
 use futures_util::StreamExt;
+use image::ImageEncoder;
 use reqwest::multipart::{Form, Part};
 use reqwest::Client;
 use serde_json::{json, Map, Value};
@@ -541,6 +542,20 @@ fn is_image_load_class(class_type: &str) -> bool {
         || lower.contains("loadimage")
 }
 
+fn is_mask_image_node(class_type: &str, title: &str) -> bool {
+    let lower_cls = class_type.to_ascii_lowercase();
+    if lower_cls.contains("loadimagemask") {
+        return true;
+    }
+    if lower_cls != "loadimage" {
+        return false;
+    }
+    let lower_title = title.to_ascii_lowercase();
+    lower_title.contains("mask")
+        || lower_title.contains("蒙版")
+        || lower_title.contains("遮罩")
+}
+
 fn is_sampler_class(class_type: &str) -> bool {
     let lower = class_type.to_ascii_lowercase();
     (lower.contains("ksampler") && !lower.contains("ksamplerselect"))
@@ -634,7 +649,8 @@ fn trace_upstream_image(graph: &Map<String, Value>, start_id: &str) -> Option<Co
         };
         let class_type = node.get("class_type").and_then(Value::as_str).unwrap_or("");
         let inputs = node.get("inputs").and_then(Value::as_object);
-        if is_image_load_class(class_type)
+        if !is_mask_image_node(class_type, &node_title(node, &node_id))
+            && is_image_load_class(class_type)
             && inputs
                 .and_then(|input| input.get("image"))
                 .and_then(Value::as_str)
@@ -657,6 +673,95 @@ fn trace_upstream_image(graph: &Map<String, Value>, start_id: &str) -> Option<Co
         }
     }
     None
+}
+
+#[derive(Debug, Clone)]
+struct ReferenceLatentContext {
+    guider_id: String,
+    positive_id: String,
+    negative_id: String,
+    vae_link: Value,
+}
+
+fn reference_latent_chain_vae(
+    graph: &Map<String, Value>,
+    tail_id: &str,
+) -> Option<(String, Value)> {
+    let mut current_id = tail_id.to_string();
+    let mut visited = HashSet::new();
+    let mut shared_vae: Option<Value> = None;
+
+    loop {
+        if !visited.insert(current_id.clone()) {
+            return None;
+        }
+        let node = graph.get(&current_id)?.as_object()?;
+        let class_type = node.get("class_type").and_then(Value::as_str)?;
+        if !class_type.eq_ignore_ascii_case("ReferenceLatent") {
+            return None;
+        }
+        let inputs = node.get("inputs")?.as_object()?;
+        let latent_id = is_link_value(inputs.get("latent")?)?;
+        let latent_node = graph.get(&latent_id)?.as_object()?;
+        let latent_class = latent_node.get("class_type").and_then(Value::as_str)?;
+        if !latent_class.eq_ignore_ascii_case("VAEEncode") {
+            return None;
+        }
+        let vae_link = latent_node.get("inputs")?.as_object()?.get("vae")?.clone();
+        is_link_value(&vae_link)?;
+        if shared_vae
+            .as_ref()
+            .map(|previous| previous != &vae_link)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        shared_vae = Some(vae_link);
+
+        match inputs.get("conditioning").and_then(is_link_value) {
+            Some(upstream_id)
+                if graph
+                    .get(&upstream_id)
+                    .and_then(|upstream| upstream.get("class_type"))
+                    .and_then(Value::as_str)
+                    .map(|kind| kind.eq_ignore_ascii_case("ReferenceLatent"))
+                    .unwrap_or(false) =>
+            {
+                current_id = upstream_id;
+            }
+            _ => return Some((current_id, shared_vae?)),
+        }
+    }
+}
+
+fn detect_reference_latent_context(
+    graph: &Map<String, Value>,
+    sampler_id: &str,
+) -> Option<ReferenceLatentContext> {
+    let sampler_inputs = graph.get(sampler_id)?.get("inputs")?.as_object()?;
+    let guider_id = is_link_value(sampler_inputs.get("guider")?)?;
+    let guider = graph.get(&guider_id)?.as_object()?;
+    if !guider
+        .get("class_type")
+        .and_then(Value::as_str)?
+        .eq_ignore_ascii_case("CFGGuider")
+    {
+        return None;
+    }
+    let guider_inputs = guider.get("inputs")?.as_object()?;
+    let positive_id = is_link_value(guider_inputs.get("positive")?)?;
+    let negative_id = is_link_value(guider_inputs.get("negative")?)?;
+    let (_, positive_vae) = reference_latent_chain_vae(graph, &positive_id)?;
+    let (_, negative_vae) = reference_latent_chain_vae(graph, &negative_id)?;
+    if positive_vae != negative_vae {
+        return None;
+    }
+    Some(ReferenceLatentContext {
+        guider_id,
+        positive_id,
+        negative_id,
+        vae_link: positive_vae,
+    })
 }
 
 fn upstream_node_ids(
@@ -742,6 +847,56 @@ fn node_id_sort_key(id: &str) -> (u8, u64, String) {
 
 fn detect_primary_image(graph: &Map<String, Value>, sampler_id: &str) -> Option<ComfyNodeFieldRef> {
     let inputs = graph.get(sampler_id)?.get("inputs")?.as_object()?;
+    let sampler_upstream = inputs
+        .get("latent_image")
+        .and_then(is_link_value)
+        .map(|latent_id| upstream_node_ids(graph, [latent_id]));
+    for node_id in sorted_node_ids(graph) {
+        let Some(node) = graph.get(&node_id).and_then(Value::as_object) else {
+            continue;
+        };
+        let is_size_node = node
+            .get("class_type")
+            .and_then(Value::as_str)
+            .map(|kind| kind.eq_ignore_ascii_case("GetImageSize"))
+            .unwrap_or(false);
+        if !is_size_node
+            || sampler_upstream
+                .as_ref()
+                .map(|ids| !ids.contains(&node_id))
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(image_id) = node
+            .get("inputs")
+            .and_then(Value::as_object)
+            .and_then(|size_inputs| size_inputs.get("image"))
+            .and_then(is_link_value)
+        {
+            if let Some(image) = trace_upstream_image(graph, &image_id) {
+                return Some(image);
+            }
+        }
+    }
+
+    if let Some(guider_id) = inputs.get("guider").and_then(is_link_value) {
+        let guider_inputs = graph
+            .get(&guider_id)
+            .and_then(|node| node.get("inputs"))
+            .and_then(Value::as_object);
+        if let Some(positive_id) = guider_inputs
+            .and_then(|guider| guider.get("positive"))
+            .and_then(is_link_value)
+        {
+            if let Some((root_id, _)) = reference_latent_chain_vae(graph, &positive_id) {
+                if let Some(image) = trace_upstream_image(graph, &root_id) {
+                    return Some(image);
+                }
+            }
+        }
+    }
+
     if let Some(guider_id) = inputs.get("guider").and_then(is_link_value) {
         for key in ["positive", "conditioning"] {
             if let Some(conditioning_id) = graph
@@ -1077,12 +1232,13 @@ fn detect_primary_model_loader(
         .cloned()
 }
 
-/// Backfills model loader metadata on workflows saved before loader sniffing existed.
+/// Backfills derived model and reference support metadata on older saved workflows.
 /// User-authored prompt, image, sampling, and output mappings are deliberately untouched.
 pub fn backfill_comfy_workflow_mapping(workflow: &mut ComfyWorkflowItem) -> bool {
     let needs_backfill = workflow.mapping.primary_model.is_none()
         || workflow.mapping.model_loaders.is_empty()
-        || workflow.mapping.primary_model_type.is_none();
+        || workflow.mapping.primary_model_type.is_none()
+        || !workflow.mapping.supports_multi_reference;
     if !needs_backfill {
         return false;
     }
@@ -1128,6 +1284,10 @@ pub fn backfill_comfy_workflow_mapping(workflow: &mut ComfyWorkflowItem) -> bool
             workflow.mapping.primary_model_type = Some(model_type);
             changed = true;
         }
+    }
+    if !workflow.mapping.supports_multi_reference && detected.supports_multi_reference {
+        workflow.mapping.supports_multi_reference = true;
+        changed = true;
     }
     changed
 }
@@ -1238,6 +1398,10 @@ fn auto_detect_mapping(
         .as_deref()
         .map(|sampler_id| detect_primary_sampler_mapping(graph, sampler_id))
         .unwrap_or_default();
+    mapping.supports_multi_reference = primary_sampler_id
+        .as_deref()
+        .and_then(|sampler_id| detect_reference_latent_context(graph, sampler_id))
+        .is_some();
 
     // 1. 通过采样器 / Guider 连线精准识别正/负提示词及采样参数
     // Prefer values tied to the output-connected sampler above. The broad scan remains a
@@ -1391,7 +1555,8 @@ fn auto_detect_mapping(
         .filter(|node| is_sampler_class(&node.class_type))
         .count();
     let image_search_ids = primary_sampler_id.as_ref().and_then(|sampler_id| {
-        (sampler_count > 1).then(|| upstream_node_ids(graph, [sampler_id.clone()]))
+        (mapping.supports_multi_reference || sampler_count > 1)
+            .then(|| upstream_node_ids(graph, [sampler_id.clone()]))
     });
     let mut image_nodes: Vec<(String, ComfyNodeFieldRef)> = Vec::new();
     for summary in nodes {
@@ -1403,6 +1568,9 @@ fn auto_detect_mapping(
             continue;
         }
         if !is_image_load_class(&summary.class_type) {
+            continue;
+        }
+        if is_mask_image_node(&summary.class_type, &summary.title) {
             continue;
         }
         let Some(node) = graph.get(&summary.node_id).and_then(|v| v.as_object()) else {
@@ -1440,6 +1608,28 @@ fn auto_detect_mapping(
     if mapping.input_image.is_none() {
         if let Some(ref_img) = mapping.reference_image.take() {
             mapping.input_image = Some(ref_img);
+        }
+    }
+
+    // 3.1 蒙版图像节点：LoadImageMask 或标题含 mask / 蒙版 / 遮罩 的 LoadImage
+    for summary in nodes {
+        if mapping.mask_image.is_some() {
+            break;
+        }
+        if !is_mask_image_node(&summary.class_type, &summary.title) {
+            continue;
+        }
+        let Some(node) = graph.get(&summary.node_id).and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let Some(inputs) = node.get("inputs").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        if inputs.get("image").and_then(|v| v.as_str()).is_some() {
+            mapping.mask_image = Some(ComfyNodeFieldRef {
+                node_id: summary.node_id.clone(),
+                field: "image".to_string(),
+            });
         }
     }
 
@@ -1908,6 +2098,34 @@ pub async fn fetch_comfyui_status(
     })
 }
 
+/// 将 Gray8 蒙版 PNG 转为 RGBA PNG（R=G=B=gray, A=255-gray），兼容 LoadImageMask 默认 alpha（1-alpha 语义）及 RGB 各通道
+fn gray_png_to_rgba_mask_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    let gray = image::load_from_memory(bytes)
+        .map_err(|e| anyhow!("解析选区蒙版 PNG 失败: {}", e))?
+        .to_luma8();
+    let (width, height) = gray.dimensions();
+    if width == 0 || height == 0 {
+        return Err(anyhow!("选区蒙版尺寸为空"));
+    }
+    let rgba = image::RgbaImage::from_fn(width, height, |x, y| {
+        let value = gray.get_pixel(x, y).0[0];
+        // ComfyUI LoadImageMask(channel="alpha") 会取 1 - alpha，因此 alpha 取反；
+        // 这样 alpha/red/green/blue 通道以及 ImageToMask 都会读成“选区=1.0”。
+        image::Rgba([value, value, value, 255 - value])
+    });
+    let mut out = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut out);
+    encoder
+        .write_image(
+            rgba.as_raw(),
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| anyhow!("编码 RGBA 蒙版 PNG 失败: {}", e))?;
+    Ok(out)
+}
+
 async fn upload_comfy_image(
     client: &Client,
     base: &str,
@@ -2031,12 +2249,107 @@ fn resolve_comfy_seed(base_seed: Option<i64>, idx: usize) -> u64 {
     }
 }
 
+fn allocate_dynamic_node_id(graph: &Map<String, Value>, next_id: &mut u64) -> String {
+    loop {
+        let candidate = next_id.to_string();
+        *next_id = next_id.checked_add(1).unwrap_or(1);
+        if !graph.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+}
+
+fn inject_reference_latent_chain(
+    graph: &mut Map<String, Value>,
+    sampler_id: &str,
+    image_names: &[String],
+) -> Result<()> {
+    if image_names.is_empty() {
+        return Ok(());
+    }
+    let context = detect_reference_latent_context(graph, sampler_id).ok_or_else(|| {
+        anyhow!(
+            "工作流无法建立多参考图链：需要 CFGGuider 正负向 ReferenceLatent 链和共用 VAEEncode"
+        )
+    })?;
+    let mut positive_id = context.positive_id.clone();
+    let mut negative_id = context.negative_id.clone();
+    let mut next_id = graph
+        .keys()
+        .filter_map(|id| id.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+
+    for image_name in image_names {
+        let load_id = allocate_dynamic_node_id(graph, &mut next_id);
+        graph.insert(
+            load_id.clone(),
+            json!({"class_type": "LoadImage", "inputs": {"image": image_name}}),
+        );
+
+        let scale_id = allocate_dynamic_node_id(graph, &mut next_id);
+        graph.insert(
+            scale_id.clone(),
+            json!({
+                "class_type": "ImageScaleToTotalPixels",
+                "inputs": {
+                    "image": [load_id, 0],
+                    "upscale_method": "nearest-exact",
+                    "megapixels": 1,
+                    "resolution_steps": 1
+                }
+            }),
+        );
+
+        let encode_id = allocate_dynamic_node_id(graph, &mut next_id);
+        graph.insert(
+            encode_id.clone(),
+            json!({
+                "class_type": "VAEEncode",
+                "inputs": {"pixels": [scale_id, 0], "vae": context.vae_link.clone()}
+            }),
+        );
+
+        let next_positive_id = allocate_dynamic_node_id(graph, &mut next_id);
+        graph.insert(
+            next_positive_id.clone(),
+            json!({
+                "class_type": "ReferenceLatent",
+                "inputs": {"conditioning": [positive_id, 0], "latent": [encode_id, 0]}
+            }),
+        );
+        let next_negative_id = allocate_dynamic_node_id(graph, &mut next_id);
+        graph.insert(
+            next_negative_id.clone(),
+            json!({
+                "class_type": "ReferenceLatent",
+                "inputs": {"conditioning": [negative_id, 0], "latent": [encode_id, 0]}
+            }),
+        );
+        positive_id = next_positive_id;
+        negative_id = next_negative_id;
+    }
+
+    let guider_inputs = graph
+        .get_mut(&context.guider_id)
+        .and_then(Value::as_object_mut)
+        .and_then(|node| node.get_mut("inputs"))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| anyhow!("工作流 CFGGuider 缺少 inputs"))?;
+    guider_inputs.insert("positive".to_string(), json!([positive_id, 0]));
+    guider_inputs.insert("negative".to_string(), json!([negative_id, 0]));
+    Ok(())
+}
+
 fn patch_workflow_for_run(
     workflow: &ComfyWorkflowItem,
     req: &GenerateRequest,
     catalog: &ComfyModelCatalog,
     uploaded_input: Option<&str>,
     uploaded_ref: Option<&str>,
+    uploaded_references: &[String],
+    uploaded_mask: Option<&str>,
     run_idx: usize,
 ) -> Result<Map<String, Value>> {
     let mut graph = workflow
@@ -2067,6 +2380,29 @@ fn patch_workflow_for_run(
     }
     if let (Some(ref target), Some(ref_name)) = (&m.reference_image, uploaded_ref) {
         set_node_input(&mut graph, target, json!(ref_name));
+    }
+    if let (Some(ref target), Some(mask_name)) = (&m.mask_image, uploaded_mask) {
+        set_node_input(&mut graph, target, json!(mask_name));
+    }
+    if m.supports_multi_reference && !uploaded_references.is_empty() {
+        let summaries: Vec<_> = graph
+            .iter()
+            .filter_map(|(node_id, value)| {
+                let node = value.as_object()?;
+                let class_type = node.get("class_type").and_then(Value::as_str)?;
+                Some(ComfyWorkflowNodeSummary {
+                    node_id: node_id.clone(),
+                    class_type: class_type.to_string(),
+                    title: node_title(node, node_id),
+                    fields: Vec::new(),
+                    is_output: is_output_class(class_type),
+                })
+            })
+            .collect();
+        let sampler_id = output_connected_primary_sampler(&graph, &summaries)
+            .filter(|sampler_id| detect_reference_latent_context(&graph, sampler_id).is_some())
+            .ok_or_else(|| anyhow!("工作流无法建立多参考图链：找不到主采样器连接的 CFGGuider"))?;
+        inject_reference_latent_chain(&mut graph, &sampler_id, uploaded_references)?;
     }
     if let Some(ref target) = m.seed {
         let seed_val = resolve_comfy_seed(req.sd_seed, run_idx);
@@ -2597,6 +2933,7 @@ pub async fn generate_comfyui(
     req: &GenerateRequest,
     primary_image: Option<(String, String, Vec<u8>)>,
     reference_images: Vec<(String, String, Vec<u8>)>,
+    mask_png: Option<Vec<u8>>,
     on_progress: Option<ProgressCallback>,
     on_submitted: Option<PromptSubmittedCallback>,
 ) -> Result<Vec<DecodedImage>> {
@@ -2621,9 +2958,10 @@ pub async fn generate_comfyui(
         cb(format!("正在上传素材到 ComfyUI（{}）…", workflow.name));
     }
 
-    // 上传主捕获图（第 1 张）与可选参考图（第 2 张）
+    // 先绑定主图，再上传静态映射的第 1 张参考图和动态链的后续参考图。
     let mut uploaded_input: Option<String> = None;
     let mut uploaded_ref: Option<String> = None;
+    let mut uploaded_references: Vec<String> = Vec::new();
 
     if let Some((fname, mime, bytes)) =
         primary_image.filter(|_| workflow.mapping.input_image.is_some())
@@ -2631,13 +2969,52 @@ pub async fn generate_comfyui(
         uploaded_input =
             Some(upload_comfy_image(&client, &base, &profile.api_key, &fname, &mime, bytes).await?);
     }
-    if let Some((fname, mime, bytes)) = reference_images
-        .into_iter()
-        .next()
-        .filter(|_| workflow.mapping.reference_image.is_some())
+    if !reference_images.is_empty()
+        && workflow.mapping.reference_image.is_none()
+        && !workflow.mapping.supports_multi_reference
     {
-        uploaded_ref =
-            Some(upload_comfy_image(&client, &base, &profile.api_key, &fname, &mime, bytes).await?);
+        if let Some(ref cb) = on_progress {
+            cb("当前工作流不支持参考图，已忽略工作台参考图".to_string());
+        }
+    } else if reference_images.len() > 1
+        && workflow.mapping.reference_image.is_some()
+        && !workflow.mapping.supports_multi_reference
+    {
+        if let Some(ref cb) = on_progress {
+            cb("当前工作流只映射一张参考图，已忽略第 2 张及之后的参考图".to_string());
+        }
+    }
+    for (index, (fname, mime, bytes)) in reference_images.into_iter().enumerate() {
+        let bind_static = index == 0 && workflow.mapping.reference_image.is_some();
+        let append_dynamic = workflow.mapping.supports_multi_reference && !bind_static;
+        if !bind_static && !append_dynamic {
+            continue;
+        }
+        let uploaded =
+            upload_comfy_image(&client, &base, &profile.api_key, &fname, &mime, bytes).await?;
+        if bind_static {
+            uploaded_ref = Some(uploaded);
+        } else {
+            uploaded_references.push(uploaded);
+        }
+    }
+
+    let mut uploaded_mask: Option<String> = None;
+    if workflow.mapping.mask_image.is_some() {
+        if let Some(mask_bytes) = mask_png {
+            let rgba_mask = gray_png_to_rgba_mask_png(&mask_bytes)?;
+            uploaded_mask = Some(
+                upload_comfy_image(
+                    &client,
+                    &base,
+                    &profile.api_key,
+                    "mask.png",
+                    "image/png",
+                    rgba_mask,
+                )
+                .await?,
+            );
+        }
     }
 
     let count = req.count.clamp(1, 4) as usize;
@@ -2655,6 +3032,8 @@ pub async fn generate_comfyui(
             &catalog,
             uploaded_input.as_deref(),
             uploaded_ref.as_deref(),
+            &uploaded_references,
+            uploaded_mask.as_deref(),
             run_idx,
         )?;
         let node_titles = build_node_title_map(&patched);
@@ -2738,11 +3117,23 @@ pub async fn generate_comfyui(
 fn require_primary_image(
     mapping: &ComfyWorkflowMapping,
     primary_image: Option<&(String, String, Vec<u8>)>,
-    _reference_images: &[(String, String, Vec<u8>)],
+    reference_images: &[(String, String, Vec<u8>)],
 ) -> Result<()> {
-    if mapping.input_image.is_some() && primary_image.is_none() {
+    if (mapping.input_image.is_some() || mapping.supports_multi_reference)
+        && primary_image.is_none()
+    {
+        if !reference_images.is_empty() {
+            return Err(anyhow!(
+                "请先捕获 Photoshop 选区作为主图（图1），参考图将作为图2参与合成"
+            ));
+        }
         return Err(anyhow!(
             "当前工作流需要输入图像（图生图 / 指令修图），请先在 Photoshop 中捕获选区，或切换为文生图工作流"
+        ));
+    }
+    if mapping.reference_image.is_some() && reference_images.is_empty() {
+        return Err(anyhow!(
+            "当前工作流包含静态参考图节点（图2），请先在工作台添加参考图后再生成"
         ));
     }
     Ok(())
@@ -2792,7 +3183,7 @@ mod comfyui_tests {
         let error = require_primary_image(&mapping, None, &reference_only).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "当前工作流需要输入图像（图生图 / 指令修图），请先在 Photoshop 中捕获选区，或切换为文生图工作流"
+            "请先捕获 Photoshop 选区作为主图（图1），参考图将作为图2参与合成"
         );
 
         let text_to_image = ComfyWorkflowMapping::default();
@@ -2920,6 +3311,9 @@ mod comfyui_tests {
             Some("4")
         );
         assert!(mapping.reference_image.is_none());
+        assert!(mapping.supports_multi_reference);
+        let primary_image = ("primary.png".into(), "image/png".into(), vec![1]);
+        assert!(require_primary_image(&mapping, Some(&primary_image), &[]).is_ok());
         assert_eq!(
             mapping
                 .steps
@@ -2944,6 +3338,178 @@ mod comfyui_tests {
         assert!(mapping.width.is_none() && mapping.height.is_none());
         assert!(mapping.denoise.is_none());
         assert_eq!(mapping.model_loaders.len(), 3);
+    }
+
+    #[test]
+    fn flux2_klein_dynamic_reference_chain_preserves_primary_dimensions_and_guider_tails() {
+        let graph: Value = serde_json::from_str(include_str!(
+            "../../../workflows/flux2-klein-4b-edit-starter.api.json"
+        ))
+        .unwrap();
+        let inspected = inspect_workflow_json(&graph.to_string(), None).unwrap();
+        assert!(inspected.detected_mapping.supports_multi_reference);
+        let workflow = ComfyWorkflowItem {
+            id: "klein-edit".into(),
+            name: "FLUX.2 Klein 4B 指令修图（中文）".into(),
+            description: String::new(),
+            updated_at: String::new(),
+            workflow_json: inspected.normalized_json,
+            mapping: inspected.detected_mapping,
+        };
+
+        for (references, expected_nodes) in [
+            (vec!["ref-one.png".to_string()], 5usize),
+            (
+                vec!["ref-one.png".to_string(), "ref-two.png".to_string()],
+                10usize,
+            ),
+        ] {
+            let patched = patch_workflow_for_run(
+                &workflow,
+                &test_generate_request(),
+                &klein_catalog(),
+                Some("primary.png"),
+                None,
+                &references,
+                None,
+                0,
+            )
+            .unwrap();
+            assert_eq!(
+                patched.len(),
+                workflow.workflow_json.as_object().unwrap().len() + expected_nodes
+            );
+            assert_eq!(patched["4"]["inputs"]["image"], "primary.png");
+            assert_eq!(patched["5"]["inputs"]["image"], json!(["4", 0]));
+            assert_eq!(patched["6"]["inputs"]["image"], json!(["5", 0]));
+
+            let ids: HashSet<_> = patched.keys().collect();
+            assert_eq!(ids.len(), patched.len());
+            let new_loads: Vec<_> = patched
+                .iter()
+                .filter(|(id, node)| {
+                    !workflow
+                        .workflow_json
+                        .as_object()
+                        .unwrap()
+                        .contains_key(*id)
+                        && node["class_type"] == "LoadImage"
+                })
+                .collect();
+            assert_eq!(new_loads.len(), references.len());
+            let mut positive_tail = "10".to_string();
+            let mut negative_tail = "11".to_string();
+            for (index, (id, node)) in new_loads.iter().enumerate() {
+                assert_eq!(node["inputs"]["image"], references[index]);
+                let (scale_id, scale) = patched
+                    .iter()
+                    .find(|(_, candidate)| {
+                        candidate["class_type"] == "ImageScaleToTotalPixels"
+                            && candidate["inputs"]["image"][0].as_str() == Some(id.as_str())
+                    })
+                    .unwrap();
+                assert_eq!(scale["inputs"]["upscale_method"], "nearest-exact");
+                let (encode_id, _) = patched
+                    .iter()
+                    .find(|(_, candidate)| {
+                        candidate["class_type"] == "VAEEncode"
+                            && candidate["inputs"]["pixels"][0].as_str() == Some(scale_id)
+                    })
+                    .unwrap();
+                assert_eq!(patched[encode_id]["inputs"]["vae"], json!(["3", 0]));
+
+                let next_positive = patched
+                    .iter()
+                    .find(|(_, candidate)| {
+                        candidate["class_type"] == "ReferenceLatent"
+                            && candidate["inputs"]["conditioning"][0].as_str()
+                                == Some(positive_tail.as_str())
+                            && candidate["inputs"]["latent"][0].as_str() == Some(encode_id.as_str())
+                    })
+                    .map(|(node_id, _)| node_id.clone())
+                    .unwrap();
+                let next_negative = patched
+                    .iter()
+                    .find(|(_, candidate)| {
+                        candidate["class_type"] == "ReferenceLatent"
+                            && candidate["inputs"]["conditioning"][0].as_str()
+                                == Some(negative_tail.as_str())
+                            && candidate["inputs"]["latent"][0].as_str() == Some(encode_id.as_str())
+                    })
+                    .map(|(node_id, _)| node_id.clone())
+                    .unwrap();
+                positive_tail = next_positive;
+                negative_tail = next_negative;
+            }
+            assert_eq!(patched["14"]["inputs"]["positive"][0], positive_tail);
+            assert_eq!(patched["14"]["inputs"]["negative"][0], negative_tail);
+        }
+    }
+
+    #[test]
+    fn static_dual_loadimage_reference_latent_keeps_primary_and_reference_roles() {
+        let mut graph: Value = serde_json::from_str(include_str!(
+            "../../../workflows/flux2-klein-4b-edit-starter.api.json"
+        ))
+        .unwrap();
+        let nodes = graph.as_object_mut().unwrap();
+        nodes.insert(
+            "20".into(),
+            json!({"class_type":"LoadImage","inputs":{"image":"reference.png"}}),
+        );
+        nodes.insert(
+            "21".into(),
+            json!({"class_type":"ImageScaleToTotalPixels","inputs":{"image":["20",0],"upscale_method":"nearest-exact","megapixels":1,"resolution_steps":1}}),
+        );
+        nodes.insert(
+            "22".into(),
+            json!({"class_type":"VAEEncode","inputs":{"pixels":["21",0],"vae":["3",0]}}),
+        );
+        nodes.insert(
+            "23".into(),
+            json!({"class_type":"ReferenceLatent","inputs":{"conditioning":["10",0],"latent":["22",0]}}),
+        );
+        nodes.insert(
+            "24".into(),
+            json!({"class_type":"ReferenceLatent","inputs":{"conditioning":["11",0],"latent":["22",0]}}),
+        );
+        nodes
+            .get_mut("14")
+            .and_then(|node| node.get_mut("inputs"))
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("positive".into(), json!(["23", 0]));
+        nodes
+            .get_mut("14")
+            .and_then(|node| node.get_mut("inputs"))
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("negative".into(), json!(["24", 0]));
+
+        let mapping = inspect_workflow_json(&graph.to_string(), None)
+            .unwrap()
+            .detected_mapping;
+        assert!(mapping.supports_multi_reference);
+        assert_eq!(
+            mapping
+                .input_image
+                .as_ref()
+                .map(|value| value.node_id.as_str()),
+            Some("4")
+        );
+        assert_eq!(
+            mapping
+                .reference_image
+                .as_ref()
+                .map(|value| value.node_id.as_str()),
+            Some("20")
+        );
+        let primary_image = ("primary.png".into(), "image/png".into(), vec![1]);
+        let error = require_primary_image(&mapping, Some(&primary_image), &[]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "当前工作流包含静态参考图节点（图2），请先在工作台添加参考图后再生成"
+        );
     }
 
     #[test]
@@ -2986,6 +3552,8 @@ mod comfyui_tests {
             &klein_catalog(),
             None,
             None,
+            &[],
+            None,
             0,
         )
         .unwrap();
@@ -3017,6 +3585,8 @@ mod comfyui_tests {
             &test_generate_request(),
             &klein_catalog(),
             Some("captured-selection.png"),
+            None,
+            &[],
             None,
             0,
         )

@@ -85,8 +85,8 @@ pub fn parse_windows_proxy_server(raw: &str) -> Option<String> {
 fn read_windows_registry_proxy() -> Option<String> {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
-        REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+        REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
     };
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -340,7 +340,10 @@ mod tests {
             Some("http://127.0.0.1:7897")
         );
         assert_eq!(
-            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892").as_deref(),
+            parse_windows_proxy_server(
+                "http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892"
+            )
+            .as_deref(),
             Some("http://127.0.0.1:7891")
         );
         assert_eq!(

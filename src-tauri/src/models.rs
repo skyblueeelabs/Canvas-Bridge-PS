@@ -12,6 +12,10 @@ fn default_auto_cleanup_days() -> u32 {
     30
 }
 
+fn default_mask_feather_px() -> u32 {
+    8
+}
+
 pub const DEFAULT_FAVORITE_GROUP: &str = "默认收藏";
 
 fn default_favorite_groups() -> Vec<String> {
@@ -546,6 +550,15 @@ pub struct AppSettings {
     /// 打开本工具时自动启动默认 Photoshop（默认关闭）
     #[serde(default)]
     pub auto_launch_ps: bool,
+    /// 选区捕获时向外扩展的上下文留白比例（0~60）
+    #[serde(default)]
+    pub context_padding_pct: u32,
+    /// 回贴选区生成图时自动添加非破坏性图层蒙版（默认开启）
+    #[serde(default = "default_true")]
+    pub auto_apply_selection_mask: bool,
+    /// 图层蒙版羽化像素（0~64）
+    #[serde(default = "default_mask_feather_px")]
+    pub mask_feather_px: u32,
 }
 
 impl Default for AppSettings {
@@ -586,6 +599,9 @@ impl Default for AppSettings {
             preferred_ps_path: String::new(),
             custom_ps_paths: Vec::new(),
             auto_launch_ps: false,
+            context_padding_pct: 0,
+            auto_apply_selection_mask: true,
+            mask_feather_px: default_mask_feather_px(),
         }
     }
 }
@@ -659,6 +675,15 @@ pub struct CapturedImage {
     pub doc_id: Option<i64>,
     #[serde(default)]
     pub preview_data_url: String,
+    /// 原始未扩展选区范围（仅选区捕获时有值）
+    #[serde(default)]
+    pub selection_bounds: Option<SelectionBounds>,
+    /// 本次捕获使用的上下文留白比例
+    #[serde(default)]
+    pub context_padding_pct: u32,
+    /// 捕获时保存的灰度选区蒙版图片 ID
+    #[serde(default)]
+    pub mask_image_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -784,6 +809,18 @@ pub struct GenerateRequest {
     /// 本地 ComfyUI 主模型覆盖（Checkpoint 或 UNet，按当前工作流节点类型绑定）
     #[serde(default)]
     pub comfy_model_override: Option<String>,
+    /// 原始未扩展选区范围（用于回贴时精确定位蒙版/选区）
+    #[serde(default)]
+    pub selection_bounds: Option<SelectionBounds>,
+    /// 选区蒙版图片 ID
+    #[serde(default)]
+    pub mask_image_id: Option<String>,
+    /// 回贴时是否启用选区蒙版（None 时按设置自动判断）
+    #[serde(default)]
+    pub apply_mask: Option<bool>,
+    /// 蒙版羽化像素（0~64）
+    #[serde(default)]
+    pub mask_feather_px: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -830,6 +867,10 @@ pub struct GenerationTask {
     pub capture_doc_id: Option<i64>,
     #[serde(default)]
     pub source_name: Option<String>,
+    #[serde(default)]
+    pub selection_bounds: Option<SelectionBounds>,
+    #[serde(default)]
+    pub mask_image_id: Option<String>,
     #[serde(default)]
     pub profile_id: String,
     #[serde(default)]
@@ -942,6 +983,11 @@ pub struct ComfyWorkflowMapping {
     pub input_image: Option<ComfyNodeFieldRef>,
     #[serde(default)]
     pub reference_image: Option<ComfyNodeFieldRef>,
+    #[serde(default)]
+    pub mask_image: Option<ComfyNodeFieldRef>,
+    /// Allows the runtime to append additional ReferenceLatent inputs to the main conditioning chain.
+    #[serde(default)]
+    pub supports_multi_reference: bool,
     /// Sampler selection input on the primary output-connected sampling chain.
     #[serde(default)]
     pub sampler: Option<ComfyNodeFieldRef>,

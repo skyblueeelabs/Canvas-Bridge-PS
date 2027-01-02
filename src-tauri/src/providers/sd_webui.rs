@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use crate::models::{
     GenerateRequest, ProviderProfile, SdLoraItem, SdLoraSelection, SdWebUiResources,
 };
+use crate::storage::AppStorage;
 
 use super::{
     compute_size_for_aspect, decode_base64_image, describe_reqwest_error, extract_error_message,
@@ -309,6 +310,7 @@ pub(super) async fn generate_sd_webui(
     model: &str,
     req: &GenerateRequest,
     input_images: &[(String, String, Vec<u8>)],
+    mask_png: Option<&[u8]>,
 ) -> Result<Vec<DecodedImage>> {
     let base = normalize_sd_webui_base(&profile.base_url);
     let sd_client = build_sd_webui_client(TIMEOUT_IMAGE_GEN)?;
@@ -360,6 +362,18 @@ pub(super) async fn generate_sd_webui(
             obj.insert("denoising_strength".to_string(), json!(denoise));
             let resize_mode = req.sd_resize_mode.unwrap_or(0).min(3);
             obj.insert("resize_mode".to_string(), json!(resize_mode));
+            if let Some(mask_bytes) = mask_png {
+                if AppStorage::mask_has_transparency(mask_bytes) {
+                    let mask_b64 = base64::engine::general_purpose::STANDARD.encode(mask_bytes);
+                    obj.insert("mask".to_string(), Value::String(mask_b64));
+                    obj.insert("inpainting_mask_invert".to_string(), json!(0));
+                    obj.insert("inpainting_fill".to_string(), json!(1));
+                    obj.insert(
+                        "mask_blur".to_string(),
+                        json!(req.mask_feather_px.unwrap_or(8).clamp(0, 64)),
+                    );
+                }
+            }
         } else if req.sd_hires_fix {
             let hr_scale = req.sd_hires_scale.unwrap_or(1.5).clamp(1.0, 4.0);
             let hr_denoise = req.sd_hires_denoising.unwrap_or(0.45).clamp(0.05, 1.0);

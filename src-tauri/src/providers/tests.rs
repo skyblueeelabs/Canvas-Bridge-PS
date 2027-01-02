@@ -460,6 +460,7 @@ async fn test_sd_webui_mock_e2e() {
         &profile,
         &req_i2i,
         vec![("canvas.png".to_string(), "image/png".to_string(), png_bytes)],
+        None,
     )
     .await
     .unwrap();
@@ -473,7 +474,7 @@ async fn test_sd_webui_mock_e2e() {
     req_t2i.sd_hires_fix = true;
     req_t2i.sd_hires_scale = Some(1.5);
     req_t2i.sd_hires_upscaler = "R-ESRGAN 4x+ Anime6B".to_string();
-    let out_t2i = generate_images(&http, &profile, &req_t2i, vec![])
+    let out_t2i = generate_images(&http, &profile, &req_t2i, vec![], None)
         .await
         .unwrap();
     assert_eq!(out_t2i.len(), 2);
@@ -800,6 +801,7 @@ async fn test_openai_compat_gemini_banana_passthrough_e2e() {
         &profile,
         &req,
         vec![("canvas.png".to_string(), "image/png".to_string(), png_bytes)],
+        None,
     )
     .await
     .unwrap();
@@ -1210,14 +1212,28 @@ async fn test_comfyui_mock_ws_e2e() {
     struct MockComfy {
         submitted_prompt: Arc<Mutex<Option<Value>>>,
         interrupted: Arc<Mutex<bool>>,
+        upload_count: Arc<Mutex<usize>>,
+        uploaded_mask_png: Arc<Mutex<Option<Vec<u8>>>>,
         ws_tx: broadcast::Sender<String>,
         out_png: Vec<u8>,
+    }
+
+    fn extract_png_bytes(body: &[u8]) -> Option<Vec<u8>> {
+        let sig = b"\x89PNG\r\n\x1a\n";
+        let start = body.windows(sig.len()).position(|w| w == sig)?;
+        let end_marker = b"IEND\xae\x42\x60\x82";
+        let rel_end = body[start..]
+            .windows(end_marker.len())
+            .position(|w| w == end_marker)?;
+        Some(body[start..start + rel_end + end_marker.len()].to_vec())
     }
 
     let (ws_tx, _) = broadcast::channel::<String>(32);
     let state = MockComfy {
         submitted_prompt: Arc::new(Mutex::new(None)),
         interrupted: Arc::new(Mutex::new(false)),
+        upload_count: Arc::new(Mutex::new(0)),
+        uploaded_mask_png: Arc::new(Mutex::new(None)),
         ws_tx,
         out_png,
     };
@@ -1253,13 +1269,30 @@ async fn test_comfyui_mock_ws_e2e() {
         )
         .route(
             "/upload/image",
-            post(|| async {
-                Json(json!({
-                    "name": "uploaded_canvas.png",
-                    "subfolder": "",
-                    "type": "input"
-                }))
-            }),
+            post(
+                |State(st): State<MockComfy>, body: axum::body::Bytes| async move {
+                    let upload_index = {
+                        let mut count = st.upload_count.lock().unwrap();
+                        *count += 1;
+                        *count
+                    };
+                    let name = if upload_index == 1 {
+                        "uploaded_canvas.png"
+                    } else {
+                        "uploaded_mask.png"
+                    };
+                    if upload_index == 2 {
+                        if let Some(png) = extract_png_bytes(&body) {
+                            *st.uploaded_mask_png.lock().unwrap() = Some(png);
+                        }
+                    }
+                    Json(json!({
+                        "name": name,
+                        "subfolder": "",
+                        "type": "input"
+                    }))
+                },
+            ),
         )
         .route(
             "/ws",
@@ -1383,6 +1416,11 @@ async fn test_comfyui_mock_ws_e2e() {
             "class_type": "LoadImage",
             "inputs": { "image": "init.png" }
         },
+        "11": {
+            "class_type": "LoadImageMask",
+            "_meta": { "title": "选区蒙版" },
+            "inputs": { "image": "mask.png" }
+        },
         "9": {
             "class_type": "SaveImage",
             "inputs": { "images": ["3", 0] }
@@ -1397,6 +1435,22 @@ async fn test_comfyui_mock_ws_e2e() {
         workflow_json: inspected.normalized_json,
         mapping: inspected.detected_mapping,
     };
+    assert_eq!(
+        wf_item
+            .mapping
+            .mask_image
+            .as_ref()
+            .map(|r| (r.node_id.as_str(), r.field.as_str())),
+        Some(("11", "image"))
+    );
+    assert_eq!(
+        wf_item
+            .mapping
+            .input_image
+            .as_ref()
+            .map(|r| r.node_id.as_str()),
+        Some("10")
+    );
 
     let req = GenerateRequest {
         profile_id: "p-comfy".to_string(),
@@ -1419,6 +1473,8 @@ async fn test_comfyui_mock_ws_e2e() {
         pl_clone.lock().unwrap().push(msg);
     });
 
+    let mask_png =
+        crate::storage::AppStorage::encode_gray8_fast_png(2, 2, &[0, 255, 128, 64]).unwrap();
     let decoded = comfyui::generate_comfyui(
         &proxy_client,
         true, // 本地/私网主机即使代理开启也应允许原始 WS
@@ -1431,6 +1487,7 @@ async fn test_comfyui_mock_ws_e2e() {
             vec![1, 2, 3],
         )),
         Vec::new(),
+        Some(mask_png),
         Some(on_prog),
         None,
     )
@@ -1444,6 +1501,24 @@ async fn test_comfyui_mock_ws_e2e() {
     let submitted = state.submitted_prompt.lock().unwrap().clone().unwrap();
     assert_eq!(submitted["6"]["inputs"]["text"], "cyberpunk neon jacket");
     assert_eq!(submitted["10"]["inputs"]["image"], "uploaded_canvas.png");
+    assert_eq!(submitted["11"]["inputs"]["image"], "uploaded_mask.png");
+    assert_eq!(*state.upload_count.lock().unwrap(), 2);
+
+    // ComfyUI 蒙版上传必须是 RGBA 且 R=G=B=gray、A=255-gray，兼容 LoadImageMask 默认 alpha 通道（alpha 会被 1-alpha 反转）
+    let uploaded_mask_png = state
+        .uploaded_mask_png
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("uploaded mask png");
+    let mask_img = image::load_from_memory(&uploaded_mask_png).expect("mask png decodes");
+    assert_eq!(mask_img.color(), image::ColorType::Rgba8);
+    let rgba = mask_img.to_rgba8();
+    assert_eq!(rgba.dimensions(), (2, 2));
+    assert_eq!(rgba.get_pixel(0, 0).0, [0, 0, 0, 255]);
+    assert_eq!(rgba.get_pixel(1, 0).0, [255, 255, 255, 0]);
+    assert_eq!(rgba.get_pixel(0, 1).0, [128, 128, 128, 127]);
+    assert_eq!(rgba.get_pixel(1, 1).0, [64, 64, 64, 191]);
     assert_eq!(submitted["3"]["inputs"]["seed"], 12345);
     assert_eq!(submitted["3"]["inputs"]["steps"], 18);
     assert_eq!(submitted["3"]["inputs"]["denoise"], 0.42);
@@ -1579,6 +1654,201 @@ async fn test_comfyui_interrupt_only_for_running_prompt() {
         .unwrap()
         .iter()
         .any(|id| id == "pid-unknown"));
+
+    server.abort();
+}
+
+#[test]
+fn test_comfyui_mask_node_detection_variants() {
+    let graph_with_mask = |mask_node: Value| {
+        json!({
+            "1": {"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"sdxl.safetensors"}},
+            "2": {"class_type":"CLIPTextEncode","inputs":{"text":"","clip":["1",1]}},
+            "3": {"class_type":"CLIPTextEncode","_meta":{"title":"Negative Prompt"},"inputs":{"text":"","clip":["1",1]}},
+            "4": {"class_type":"LoadImage","inputs":{"image":"input.png"}},
+            "5": mask_node,
+            "6": {"class_type":"VAEEncode","inputs":{"pixels":["4",0],"vae":["1",2]}},
+            "7": {"class_type":"KSampler","inputs":{"model":["1",0],"positive":["2",0],"negative":["3",0],"latent_image":["6",0],"seed":1,"steps":20,"cfg":7.0,"denoise":0.5}},
+            "8": {"class_type":"VAEDecode","inputs":{"samples":["7",0],"vae":["1",2]}},
+            "9": {"class_type":"SaveImage","inputs":{"images":["8",0]}}
+        })
+    };
+
+    let inspected = comfyui::inspect_workflow_json(
+        &graph_with_mask(json!({
+            "class_type": "LoadImageMask",
+            "_meta": { "title": "蒙版" },
+            "inputs": { "image": "mask.png", "channel": "alpha" }
+        }))
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    let mapping = inspected.detected_mapping;
+    assert_eq!(
+        mapping
+            .mask_image
+            .as_ref()
+            .map(|r| (r.node_id.as_str(), r.field.as_str())),
+        Some(("5", "image"))
+    );
+    assert_eq!(
+        mapping.input_image.as_ref().map(|r| r.node_id.as_str()),
+        Some("4")
+    );
+    assert!(mapping.reference_image.is_none());
+
+    let inspected = comfyui::inspect_workflow_json(
+        &graph_with_mask(json!({
+            "class_type": "LoadImage",
+            "_meta": { "title": "选区蒙版 Mask" },
+            "inputs": { "image": "mask.png" }
+        }))
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    let mapping = inspected.detected_mapping;
+    assert_eq!(
+        mapping.mask_image.as_ref().map(|r| r.node_id.as_str()),
+        Some("5")
+    );
+    assert_eq!(
+        mapping.input_image.as_ref().map(|r| r.node_id.as_str()),
+        Some("4")
+    );
+    assert!(mapping.reference_image.is_none());
+
+    // 蒙版节点位于 latent 上游时不得被误判为主输入图
+    let latent_mask_graph = json!({
+        "1": {"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"sdxl.safetensors"}},
+        "2": {"class_type":"CLIPTextEncode","inputs":{"text":"","clip":["1",1]}},
+        "3": {"class_type":"CLIPTextEncode","_meta":{"title":"Negative Prompt"},"inputs":{"text":"","clip":["1",1]}},
+        "5": {"class_type":"LoadImageMask","inputs":{"image":"mask.png"}},
+        "6": {"class_type":"VAEEncode","inputs":{"pixels":["5",0],"vae":["1",2]}},
+        "7": {"class_type":"KSampler","inputs":{"model":["1",0],"positive":["2",0],"negative":["3",0],"latent_image":["6",0],"seed":1,"steps":20,"cfg":7.0,"denoise":0.5}},
+        "8": {"class_type":"VAEDecode","inputs":{"samples":["7",0],"vae":["1",2]}},
+        "9": {"class_type":"SaveImage","inputs":{"images":["8",0]}}
+    });
+    let inspected =
+        comfyui::inspect_workflow_json(&latent_mask_graph.to_string(), None).unwrap();
+    let mapping = inspected.detected_mapping;
+    assert_eq!(
+        mapping.mask_image.as_ref().map(|r| r.node_id.as_str()),
+        Some("5")
+    );
+    assert!(mapping.input_image.is_none());
+    assert!(mapping.reference_image.is_none());
+}
+
+#[tokio::test]
+async fn test_sd_webui_img2img_mask_payload() {
+    use axum::{extract::State, routing::post, Json, Router};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct SdMock {
+        requests: Arc<Mutex<Vec<Value>>>,
+    }
+
+    let state = SdMock {
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mut png_bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([120, 80, 200, 255]));
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+        .unwrap();
+    let out_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    let app = Router::new()
+        .route(
+            "/sdapi/v1/img2img",
+            post(
+                move |State(st): State<SdMock>, Json(body): Json<Value>| {
+                    let b64 = out_b64.clone();
+                    async move {
+                        st.requests.lock().unwrap().push(body);
+                        Json(json!({ "images": [b64] }))
+                    }
+                },
+            ),
+        )
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let profile = ProviderProfile {
+        id: "profile-sd-mask".to_string(),
+        name: "本地 SD WebUI / Forge".to_string(),
+        protocol: ProviderProtocol::SdWebUi,
+        preset_tag: "sdwebui".to_string(),
+        base_url: format!("http://{}", addr),
+        website_url: String::new(),
+        api_key: String::new(),
+        default_model: "local".to_string(),
+        image_models: vec![],
+        all_models: vec![],
+        custom_models: vec![],
+        enabled_image_models: vec![],
+        enabled_text_models: vec![],
+        auth_code: String::new(),
+        polish_model: String::new(),
+        supports_image: true,
+        supports_text: false,
+    };
+    let http = Client::builder().no_proxy().build().unwrap();
+    let req = GenerateRequest {
+        profile_id: profile.id.clone(),
+        model: "local".to_string(),
+        prompt: "test mask".to_string(),
+        aspect_ratio: "auto".to_string(),
+        size: "auto".to_string(),
+        resolution_tier: "1K".to_string(),
+        count: 1,
+        auto_place: false,
+        fit_mode: "selection".to_string(),
+        mask_feather_px: Some(12),
+        ..Default::default()
+    };
+
+    let partial_mask =
+        crate::storage::AppStorage::encode_gray8_fast_png(2, 2, &[0, 255, 128, 64]).unwrap();
+    let out = generate_images(
+        &http,
+        &profile,
+        &req,
+        vec![("canvas.png".to_string(), "image/png".to_string(), png_bytes.clone())],
+        Some(&partial_mask),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.len(), 1);
+
+    let white_mask = crate::storage::AppStorage::encode_gray8_fast_png(2, 2, &[255; 4]).unwrap();
+    let out = generate_images(
+        &http,
+        &profile,
+        &req,
+        vec![("canvas.png".to_string(), "image/png".to_string(), png_bytes)],
+        Some(&white_mask),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.len(), 1);
+
+    let expected_b64 = base64::engine::general_purpose::STANDARD.encode(&partial_mask);
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["mask"].as_str(), Some(expected_b64.as_str()));
+    assert_eq!(requests[0]["inpainting_mask_invert"].as_i64(), Some(0));
+    assert_eq!(requests[0]["inpainting_fill"].as_i64(), Some(1));
+    assert_eq!(requests[0]["mask_blur"].as_i64(), Some(12));
+    assert!(requests[1].get("mask").is_none());
+    assert!(requests[1].get("inpainting_mask_invert").is_none());
+    assert!(requests[1].get("mask_blur").is_none());
 
     server.abort();
 }
