@@ -165,7 +165,8 @@ export const ComfyWorkflowModal: React.FC<ComfyWorkflowModalProps> = ({
   useEffect(() => {
     if (!draftJson || !catalog) return;
     const choices = primaryModelType(draftMapping) === "unet" ? catalog.unets : catalog.checkpoints;
-    if (choices.length && !choices.includes(draftModel)) setDraftModel(choices[0]);
+    // 仅在加载工作流/目录且模型字段为空时自动填入首选项；保留工作流原模型名避免未安装时静默改写
+    if (!draftModel && choices.length) setDraftModel(choices[0]);
   }, [draftJson, draftMapping.primaryModelType, draftMapping.primaryModel, draftMapping.checkpoint, draftMapping.unet, catalog]);
 
   const stringFieldOptions = useMemo(
@@ -312,7 +313,7 @@ export const ComfyWorkflowModal: React.FC<ComfyWorkflowModalProps> = ({
   const mainType = primaryModelType(draftMapping);
   const mainRef = primaryModelRef(draftMapping);
   const modelChoices = mainType === "unet" ? catalog?.unets || [] : catalog?.checkpoints || [];
-  const mainModelValid = !!mainRef && (!profile || modelChoices.includes(draftModel));
+  const mainModelValid = !!mainRef && (!profile || !catalog || modelChoices.includes(draftModel));
   const missingParts: string[] = [];
   const loaders = draftMapping.modelLoaders?.length ? draftMapping.modelLoaders : [
     ...(draftMapping.checkpoint ? [{ nodeId: draftMapping.checkpoint.nodeId, field: draftMapping.checkpoint.field, modelType: "checkpoint" as const, modelName: "" }] : []),
@@ -321,20 +322,23 @@ export const ComfyWorkflowModal: React.FC<ComfyWorkflowModalProps> = ({
     ...(draftMapping.clip1 ? [{ nodeId: draftMapping.clip1.nodeId, field: draftMapping.clip1.field, modelType: "clip" as const, modelName: "" }] : []),
     ...(draftMapping.clip2 ? [{ nodeId: draftMapping.clip2.nodeId, field: draftMapping.clip2.field, modelType: "clip" as const, modelName: "" }] : [])
   ];
-  for (const loader of loaders) {
-    const ref = { nodeId: loader.nodeId, field: loader.field };
-    const isPrimary = ref.nodeId === mainRef?.nodeId && ref.field === mainRef?.field;
-    const value = isPrimary ? draftModel : readInput(draftJson ? { workflowJson: draftJson } as ComfyWorkflowItem : null, ref) || loader.modelName;
-    const choices = loader.modelType === "checkpoint" ? catalog?.checkpoints || [] : loader.modelType === "unet" ? catalog?.unets || [] : loader.modelType === "vae" ? catalog?.vaes || [] : catalog?.clips || [];
-    const label = loader.modelType === "unet" ? "UNET" : loader.modelType === "vae" ? "VAE" : loader.modelType === "clip" ? "CLIP" : "Checkpoint";
-    if (value && !choices.includes(value)) missingParts.push(`${label} · ${value}`);
+  // 仅在模型目录已读取时执行缺失体检，避免离线/加载中误报缺少全部模型
+  if (catalog) {
+    for (const loader of loaders) {
+      const ref = { nodeId: loader.nodeId, field: loader.field };
+      const isPrimary = ref.nodeId === mainRef?.nodeId && ref.field === mainRef?.field;
+      const value = isPrimary ? draftModel : readInput(draftJson ? { workflowJson: draftJson } as ComfyWorkflowItem : null, ref) || loader.modelName;
+      const choices = loader.modelType === "checkpoint" ? catalog.checkpoints : loader.modelType === "unet" ? catalog.unets : loader.modelType === "vae" ? catalog.vaes : catalog.clips;
+      const label = loader.modelType === "unet" ? "UNet" : loader.modelType === "vae" ? "VAE" : loader.modelType === "clip" ? "CLIP" : "Checkpoint";
+      if (value && !choices.includes(value)) missingParts.push(`${label} · ${value}`);
+    }
   }
   const autoBindingCount = Object.values(draftMapping).filter((value) => !!value).length;
 
   if (!openModal) return null;
   return (
     <div className="modal-overlay" onMouseDown={onClose}>
-      <section className="modal-sheet modal-wide comfy-library-modal" onClick={(event) => event.stopPropagation()}>
+      <section className="modal-sheet modal-wide comfy-library-modal" onMouseDown={(event) => event.stopPropagation()}>
         <header className="comfy-library-header">
           <div>
             <div className="comfy-console-eyebrow">WORKFLOW LIBRARY</div>
@@ -419,9 +423,21 @@ export const ComfyWorkflowModal: React.FC<ComfyWorkflowModalProps> = ({
                     {missingParts.map((part) => <span className="is-warning" key={part} title={part}>缺少 {part}</span>)}
                   </div>
                   {mainRef && (
-                    <label className="comfy-model-bind-field"><span>绑定本机模型</span><select className="comfy-select" title={draftModel || "未选择模型"} value={draftModel} onChange={(event) => setDraftModel(event.target.value)}><option value="">未选择可用模型</option>{modelChoices.map((name) => <option key={name} value={name} title={name}>{name}</option>)}</select></label>
+                    <label className="comfy-model-bind-field">
+                      <span>绑定本机模型</span>
+                      <select className="comfy-select" title={draftModel || "未选择模型"} value={draftModel} onChange={(event) => setDraftModel(event.target.value)}>
+                        <option value="">未选择可用模型</option>
+                        {draftModel && !modelChoices.includes(draftModel) && (
+                          <option value={draftModel} title={draftModel}>
+                            {draftModel}{catalog ? "（未安装）" : ""}
+                          </option>
+                        )}
+                        {modelChoices.map((name) => <option key={name} value={name} title={name}>{name}</option>)}
+                      </select>
+                    </label>
                   )}
-                  {profile && !mainModelValid && modelChoices.length === 0 && <p className="comfy-health-note is-warning">本机没有可用模型，请先安装 Checkpoint 或 UNet。</p>}
+                  {profile && catalog && !mainModelValid && modelChoices.length === 0 && <p className="comfy-health-note is-warning">本机没有可用模型，请先安装 Checkpoint 或 UNet。</p>}
+                  {profile && !catalog && <p className="comfy-health-note">尚未读取到 ComfyUI 本机模型目录，确认服务已启动后点工作台右上角 ↻ 刷新。</p>}
                   {missingParts.length > 0 && <p className="comfy-health-note is-warning">该工作流需要这些文件：{missingParts.join("、")}。安装依赖后即可使用。</p>}
                 </div>
 

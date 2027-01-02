@@ -206,7 +206,7 @@ mod win_detect {
         if rc.is_err() || len < 2 || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
             return None;
         }
-        let mut buf: Vec<u16> = vec![0u16; (len as usize + 1) / 2];
+        let mut buf: Vec<u16> = vec![0u16; (len as usize).div_ceil(2)];
         let rc2 = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -560,15 +560,13 @@ pub fn launch_photoshop(raw_path: &str, force_new_if_running: bool) -> Result<La
             let running_key =
                 normalize_key(&prefer_outer_portable_launcher(PathBuf::from(&running_exe)));
             let target_key = normalize_key(&prefer_outer_portable_launcher(path.clone()));
-            if running_key == target_key || crate::win32_dock::find_photoshop_window().is_some() {
-                if running_key == target_key {
-                    let _ = crate::win32_dock::focus_photoshop();
-                    return Ok(LaunchPsResult {
-                        status: "focused".to_string(),
-                        path: path_str,
-                        label,
-                    });
-                }
+            if running_key == target_key {
+                let _ = crate::win32_dock::focus_photoshop();
+                return Ok(LaunchPsResult {
+                    status: "focused".to_string(),
+                    path: path_str,
+                    label,
+                });
             }
         }
     }

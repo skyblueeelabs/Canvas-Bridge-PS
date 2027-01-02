@@ -29,7 +29,7 @@ Most AI plugins for Photoshop either lock you behind a paid credit middleman, re
 - **Bring Your Own "Brain" (Local or Cloud)**:
   - **Local ComfyUI (Zero Custom Nodes)**: Point to `http://127.0.0.1:8188`, import any **Workflow → Export (API)** `.json` or even a **ComfyUI-generated `.png`** (auto-extracts embedded `prompt` metadata). Auto-detects positive/negative prompts, `LoadImage`, seed, steps, CFG, denoise, and output nodes—with live WebSocket step progress (`KSampler 14/20`), GPU VRAM monitoring, and true `/interrupt` cancellation.
   - **Local SD WebUI / Forge (`--api`)**: Direct local connection with multi-LoRA sliders, samplers, schedulers, VAE, and Hires.fix.
-  - **18 Built-in Provider Presets**: OpenAI-compatible relays (NewAPI / OneAPI / Tokeness), Gemini native, RunningHub OpenAPI v2, DeepSeek, Xiaomi MiMo, Aliyun DashScope, Volcengine Ark, Zhipu BigModel, SiliconFlow, Tencent Hunyuan, Moonshot Kimi, MiniMax, and custom endpoints.
+  - **19 Built-in Provider Presets**: Custom endpoint, ComfyUI, SD WebUI / Forge, OpenAI-compatible relays (NewAPI / OneAPI / Tokeness), Gemini native, RunningHub OpenAPI v2, DeepSeek, Xiaomi MiMo, Aliyun DashScope, Volcengine Ark, Zhipu BigModel, SiliconFlow, Tencent Hunyuan, Moonshot Kimi, MiniMax, LongCat, Ant Digital, and more.
 
 > [!NOTE]
 > **Transparent Compatibility Status**: Windows x64 + Photoshop 2025 (26.0+), OpenAI-compatible relays, RunningHub, DeepSeek, and Xiaomi MiMo are extensively live-verified. ComfyUI is verified end-to-end via automated HTTP+WebSocket Mock tests and ready for live GPU workflows—see [workflows/README.md](./workflows/README.md) and welcome to open an [Issue](./.github/ISSUE_TEMPLATE/provider_compatibility.yml) with logs from the in-app **Logs** tab!
@@ -42,7 +42,7 @@ Most AI plugins for Photoshop either lock you behind a paid credit middleman, re
   <img src="./docs/images/real-workbench.png" alt="Canvas Bridge PS Widescreen Workbench" width="100%" />
 </p>
 
-| Companion Mode (Docks Beside PS) | History & Favorite Groups | Supplier Workbench (18 Presets) |
+| Companion Mode (Docks Beside PS) | History & Favorite Groups | Supplier Workbench (19 Presets) |
 | :---: | :---: | :---: |
 | <img src="./docs/images/real-companion.png" alt="Companion Mode" width="100%" /> | <img src="./docs/images/real-history.png" alt="History Gallery" width="100%" /> | <img src="./docs/images/real-suppliers.png" alt="Suppliers Workbench" width="100%" /> |
 
@@ -82,7 +82,7 @@ Most AI plugins for Photoshop either lock you behind a paid credit middleman, re
 2. Launch the app and click **One-Click Install Bridge Plugin** at the top banner.
 3. Restart Photoshop and open **Plugins → Canvas Bridge**.
 4. In **Suppliers**:
-   - **For Local ComfyUI**: Choose **Local ComfyUI** (`http://127.0.0.1:8188`), click **Workflow Manager**, import any ComfyUI `Export (API)` `.json` or generated `.png`, and start painting!
+   - **For ComfyUI**: Choose **ComfyUI** (`http://127.0.0.1:8188`), click **Workflow Manager**, import any ComfyUI `Export (API)` `.json` or generated `.png`, and start painting!
    - **For Cloud APIs**: Pick a preset, paste your API key, click **Test & Fetch Models**, and save.
 
 ### Build from Source

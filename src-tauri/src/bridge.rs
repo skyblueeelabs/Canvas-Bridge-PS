@@ -762,7 +762,8 @@ fn extract_gray8_mask(w: u32, h: u32, channels: u8, body: &[u8]) -> Result<Vec<u
     let mut r_max = 0u8;
     let mut a_min = 255u8;
     let mut a_max = 0u8;
-    for px in rgba.chunks_exact(4) {
+    let (rgba_pixels, _) = rgba.as_chunks::<4>();
+    for px in rgba_pixels {
         r_min = r_min.min(px[0]);
         r_max = r_max.max(px[0]);
         a_min = a_min.min(px[3]);
@@ -771,8 +772,8 @@ fn extract_gray8_mask(w: u32, h: u32, channels: u8, body: &[u8]) -> Result<Vec<u
     let alpha_meaningful = a_min < 250 && a_max > 5;
     let red_meaningful = r_min < 250 && r_max > 5;
     let use_alpha = alpha_meaningful || (!red_meaningful && a_min != 255);
-    Ok(rgba
-        .chunks_exact(4)
+    Ok(rgba_pixels
+        .iter()
         .map(|px| if use_alpha { px[3] } else { px[0] })
         .collect())
 }

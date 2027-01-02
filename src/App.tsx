@@ -23,6 +23,7 @@ import {
   logsStore,
   protocolFullUrlFrom,
   recordModelDuration,
+  removeCachedBalances,
   saveCachedBalance,
   useLogCount
 } from "./stores/runtimeStores";
@@ -439,11 +440,13 @@ export const App: React.FC = () => {
         setPluginStatus(pluginSt);
         setAppDataInfo(dataInfo);
         setAppVersion(ver);
-        // 本地引擎的显存 / 队列是实时指标，不跨会话沿用缓存（也顺手清掉旧版写死的「本地免费」），交给随后的静默探测刷新
+        // 本地引擎的显存 / 队列是实时指标，不跨会话沿用缓存（同步清掉 localStorage 旧版「本地免费」），交给随后的静默探测刷新
+        const localEngineIds = s.profiles
+          .filter((x) => isLocalEngineProtocol(x.protocol))
+          .map((x) => x.id);
+        removeCachedBalances(localEngineIds);
         setBalances((prev) => {
-          const localIds = new Set(
-            s.profiles.filter((x) => isLocalEngineProtocol(x.protocol)).map((x) => x.id)
-          );
+          const localIds = new Set(localEngineIds);
           const kept = Object.entries(prev).filter(([id]) => !localIds.has(id));
           return kept.length === Object.keys(prev).length ? prev : Object.fromEntries(kept);
         });
@@ -846,15 +849,15 @@ export const App: React.FC = () => {
     const defaults = {
       steps: comfyMappedNumber(activeComfyWorkflow, mapping.steps) ?? 24,
       cfg: comfyMappedNumber(activeComfyWorkflow, mapping.cfg) ?? 7,
-      denoise: comfyMappedNumber(activeComfyWorkflow, mapping.denoise) ?? 0.45,
-      seed: comfyMappedNumber(activeComfyWorkflow, mapping.seed) ?? -1
+      denoise: comfyMappedNumber(activeComfyWorkflow, mapping.denoise) ?? 0.45
     };
     setComfyStepsTouched(false);
     setComfyCfgTouched(false);
     setSdSteps(defaults.steps);
     setSdCfgScale(defaults.cfg);
     setSdDenoising(defaults.denoise);
-    setSdSeed(defaults.seed);
+    // API JSON 导出常带非负占位种子（如 0 / 42），切工作流默认保持随机（-1），需要复现时手动固定
+    setSdSeed(-1);
   }, [activeProfile?.protocol, activeComfyWorkflow]);
 
   useEffect(() => {
@@ -1078,6 +1081,7 @@ export const App: React.FC = () => {
     if (!settings) return;
     const pid = targetProfileId || activeProfile?.id;
     if (!pid) return;
+    const targetProf = settings.profiles.find((p) => p.id === pid);
     if (activeProfile && pid === activeProfile.id) {
       setSelectedModel(model);
     }
@@ -1085,7 +1089,10 @@ export const App: React.FC = () => {
       p.id === pid ? { ...p, defaultModel: model } : p
     );
     await persistSettings({ ...settings, profiles }, true);
-    showToast(`已选择模型：${model}`, "ok");
+    showToast(
+      targetProf?.protocol === "comfy-ui" ? `已切换工作流：${model}` : `已选择模型：${model}`,
+      "ok"
+    );
   };
 
   const handleSelectPolishModel = async (model: string, targetProfileId?: string) => {
@@ -1584,6 +1591,12 @@ export const App: React.FC = () => {
       return;
     }
     const hasTaskSelection = Boolean(t.selectionBounds || t.maskImageId);
+    const retryComfyWorkflowId =
+      targetProf?.protocol === "comfy-ui"
+        ? comfyWorkflows.find((w) => w.name === model || w.id === model)?.id ||
+          comfyWorkflows[0]?.id ||
+          null
+        : null;
     try {
       const retried = await api.submitGeneration({
         profileId,
@@ -1624,14 +1637,14 @@ export const App: React.FC = () => {
         sdHiresScale,
         sdHiresUpscaler,
         sdHiresDenoising,
-        comfyWorkflowId:
-          targetProf?.protocol === "comfy-ui"
-            ? comfyWorkflows.find((w) => w.name === model || w.id === model)?.id ||
-              comfyWorkflows[0]?.id ||
-              null
-            : null,
+        comfyWorkflowId: retryComfyWorkflowId,
+        // 仅当重试目标与当前工作台工作流一致时透传模型覆盖，避免 SDXL/UNet 跨工作流串用
         comfyModelOverride:
-          targetProf?.protocol === "comfy-ui" ? comfyModelOverride || null : null
+          targetProf?.protocol === "comfy-ui" &&
+          retryComfyWorkflowId &&
+          retryComfyWorkflowId === activeComfyWorkflow?.id
+            ? comfyModelOverride || null
+            : null
       });
       setSelectedOutputTaskId(retried.id);
       showToast("已重新提交生成任务", "info", undefined, false);
@@ -3820,8 +3833,8 @@ export const App: React.FC = () => {
                       ? sdResources.upscalers
                       : ["Latent", "R-ESRGAN 4x+", "R-ESRGAN 4x+ Anime6B", "ESRGAN_4x"];
                   const availableLoras = sdResources?.loras || [];
-                  // 有 PS 捕获图 → 图生图（重绘幅度 / 缩放模式生效）；没有 → 文生图（Hires.fix 生效）
-                  const isImg2Img = !!capture;
+                  // 与后端 sd_webui.rs 对齐：只要有 PS 捕获图或参考图即走图生图（重绘幅度 / 缩放模式生效）；均为空时走文生图（Hires.fix 生效）
+                  const isImg2Img = !!capture || refs.length > 0;
                   // 只保留一条最需要用户注意的状态：资源读取失败时给出可操作提示
                   let status: { tone: "warn" | "muted"; text: string } | null = null;
                   if (!sdResources) {
@@ -3838,8 +3851,8 @@ export const App: React.FC = () => {
                             className={`sd-mode-pill ${isImg2Img ? "is-edit" : "is-create"}`}
                             title={
                               isImg2Img
-                                ? "已捕获 PS 选区 / 画布：以此为底图按重绘幅度重绘，回贴时贴合选区"
-                                : "未捕获画布：仅凭提示词生成新图，可开启高清修复"
+                                ? "已捕获 PS 选区 / 画布或已添加参考图：以此为底图按重绘幅度重绘"
+                                : "未捕获画布且无参考图：仅凭提示词生成新图，可开启高清修复"
                             }
                           >
                             {isImg2Img ? "图生图" : "文生图"}
@@ -6828,7 +6841,7 @@ export const App: React.FC = () => {
         onWorkflowsChanged={(list, selectName) => {
           setComfyWorkflows(list);
           if (selectName !== undefined && activeProfile?.protocol === "comfy-ui") {
-            handleSelectModel(selectName, activeProfile.id);
+            setSelectedModel(selectName);
           }
           if (settings) {
             const wfNames = list.map((w) => w.name);
@@ -6841,11 +6854,15 @@ export const App: React.FC = () => {
                       imageModels: wfNames,
                       allModels: wfNames,
                       defaultModel:
-                        selectName || (wfNames.includes(p.defaultModel) ? p.defaultModel : wfNames[0] || "")
+                        selectName !== undefined
+                          ? selectName
+                          : wfNames.includes(p.defaultModel)
+                            ? p.defaultModel
+                            : wfNames[0] || ""
                     }
                   : p
               );
-              persistSettings({ ...settings, profiles: nextProfiles }, true);
+              void persistSettings({ ...settings, profiles: nextProfiles }, true);
             }
           }
         }}

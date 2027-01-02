@@ -100,6 +100,25 @@ export function saveCachedBalance(profileId: string, balance: ProviderBalance) {
   }
 }
 
+export function removeCachedBalances(profileIds: string[]) {
+  if (!profileIds.length) return;
+  try {
+    const current = loadCachedBalances();
+    let changed = false;
+    for (const id of profileIds) {
+      if (id in current) {
+        delete current[id];
+        changed = true;
+      }
+    }
+    if (changed) {
+      localStorage.setItem(BALANCE_CACHE_KEY, JSON.stringify(current));
+    }
+  } catch {
+    // ignore
+  }
+}
+
 // ============================================================================
 // 4. 分模型历史平均耗时 EMA 预测器（打破 25s 黑盒等待感）
 // ============================================================================

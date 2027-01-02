@@ -805,7 +805,7 @@ fn output_connected_primary_sampler(
             .map(|node| node.node_id.clone())
             .collect();
     }
-    output_ids.sort_by(|a, b| node_id_sort_key(a).cmp(&node_id_sort_key(b)));
+    output_ids.sort_by_key(|a| node_id_sort_key(a));
 
     for output_id in output_ids {
         let mut pending = VecDeque::from([output_id]);
@@ -1770,37 +1770,18 @@ pub fn builtin_comfy_workflow_templates() -> Vec<ComfyWorkflowItem> {
         "../../../workflows/flux2-klein-4b-txt2img-starter.api.json"
     ))
     .expect("FLUX.2 Klein text-to-image workflow JSON must be valid");
-    let sdxl_img2img = json!({
-        "1": {"class_type":"CheckpointLoaderSimple", "inputs":{"ckpt_name":"sd_xl_base_1.0.safetensors"}},
-        "2": {"class_type":"CLIPTextEncode", "inputs":{"text":"", "clip":["1",1]}},
-        "3": {"class_type":"CLIPTextEncode", "inputs":{"text":"", "clip":["1",1]}, "_meta":{"title":"Negative Prompt"}},
-        "4": {"class_type":"LoadImage", "inputs":{"image":"input.png"}},
-        "5": {"class_type":"VAEEncode", "inputs":{"pixels":["4",0], "vae":["1",2]}},
-        "6": {"class_type":"KSampler", "inputs":{"model":["1",0], "positive":["2",0], "negative":["3",0], "latent_image":["5",0], "seed":123456789, "steps":20, "cfg":7.0, "sampler_name":"euler", "scheduler":"normal", "denoise":0.6}},
-        "7": {"class_type":"VAEDecode", "inputs":{"samples":["6",0], "vae":["1",2]}},
-        "8": {"class_type":"SaveImage", "inputs":{"images":["7",0], "filename_prefix":"CanvasBridge-Edit"}}
-    });
-    let sdxl_txt2img = json!({
-        "1": {"class_type":"CheckpointLoaderSimple", "inputs":{"ckpt_name":"sd_xl_base_1.0.safetensors"}},
-        "2": {"class_type":"CLIPTextEncode", "inputs":{"text":"", "clip":["1",1]}},
-        "3": {"class_type":"CLIPTextEncode", "inputs":{"text":"", "clip":["1",1]}, "_meta":{"title":"Negative Prompt"}},
-        "4": {"class_type":"EmptyLatentImage", "inputs":{"width":1024, "height":1024, "batch_size":1}},
-        "5": {"class_type":"KSampler", "inputs":{"model":["1",0], "positive":["2",0], "negative":["3",0], "latent_image":["4",0], "seed":123456789, "steps":20, "cfg":7.0, "sampler_name":"euler", "scheduler":"normal", "denoise":1.0}},
-        "6": {"class_type":"VAEDecode", "inputs":{"samples":["5",0], "vae":["1",2]}},
-        "7": {"class_type":"SaveImage", "inputs":{"images":["6",0], "filename_prefix":"CanvasBridge-Create"}}
-    });
-    let flux_img2img = json!({
-        "1": {"class_type":"UNETLoader", "inputs":{"unet_name":"flux1-dev.safetensors", "weight_dtype":"default"}},
-        "2": {"class_type":"DualCLIPLoader", "inputs":{"clip_name1":"t5xxl_fp16.safetensors", "clip_name2":"clip_l.safetensors", "type":"flux"}},
-        "3": {"class_type":"VAELoader", "inputs":{"vae_name":"ae.safetensors"}},
-        "4": {"class_type":"CLIPTextEncode", "inputs":{"text":"", "clip":["2",0]}},
-        "5": {"class_type":"CLIPTextEncode", "inputs":{"text":"", "clip":["2",0]}, "_meta":{"title":"Negative Prompt"}},
-        "6": {"class_type":"LoadImage", "inputs":{"image":"input.png"}},
-        "7": {"class_type":"VAEEncode", "inputs":{"pixels":["6",0], "vae":["3",0]}},
-        "8": {"class_type":"KSampler", "inputs":{"model":["1",0], "positive":["4",0], "negative":["5",0], "latent_image":["7",0], "seed":123456789, "steps":20, "cfg":1.0, "sampler_name":"euler", "scheduler":"simple", "denoise":0.6}},
-        "9": {"class_type":"VAEDecode", "inputs":{"samples":["8",0], "vae":["3",0]}},
-        "10": {"class_type":"SaveImage", "inputs":{"images":["9",0], "filename_prefix":"CanvasBridge-FluxEdit"}}
-    });
+    let sdxl_img2img: Value = serde_json::from_str(include_str!(
+        "../../../workflows/sdxl-img2img-starter.api.json"
+    ))
+    .expect("SDXL img2img workflow JSON must be valid");
+    let sdxl_txt2img: Value = serde_json::from_str(include_str!(
+        "../../../workflows/sdxl-txt2img-starter.api.json"
+    ))
+    .expect("SDXL txt2img workflow JSON must be valid");
+    let flux_img2img: Value = serde_json::from_str(include_str!(
+        "../../../workflows/flux-img2img-starter.api.json"
+    ))
+    .expect("Flux img2img workflow JSON must be valid");
     vec![
         builtin_workflow(
             "builtin-flux2-klein-edit",
@@ -1947,20 +1928,16 @@ fn bind_workflow_models(
                     set_node_input(graph, &target, json!(candidate));
                 }
             }
-            "vae" => {
-                if !catalog.vaes.iter().any(|installed| installed == &original) {
-                    let entry = format!("VAE ({})", original);
-                    if !missing.contains(&entry) {
-                        missing.push(entry);
-                    }
+            "vae" if !catalog.vaes.iter().any(|installed| installed == &original) => {
+                let entry = format!("VAE ({})", original);
+                if !missing.contains(&entry) {
+                    missing.push(entry);
                 }
             }
-            "clip" => {
-                if !catalog.clips.iter().any(|installed| installed == &original) {
-                    let entry = format!("CLIP ({})", original);
-                    if !missing.contains(&entry) {
-                        missing.push(entry);
-                    }
+            "clip" if !catalog.clips.iter().any(|installed| installed == &original) => {
+                let entry = format!("CLIP ({})", original);
+                if !missing.contains(&entry) {
+                    missing.push(entry);
                 }
             }
             _ => {}
@@ -2343,6 +2320,7 @@ fn inject_reference_latent_chain(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn patch_workflow_for_run(
     workflow: &ComfyWorkflowItem,
     req: &GenerateRequest,
@@ -2493,7 +2471,10 @@ fn format_comfy_submit_error(text: &str) -> String {
             .and_then(|e| e.get("message").or_else(|| e.get("details")))
             .and_then(|m| m.as_str())
             .unwrap_or("");
-        if v.get("node_errors").and_then(Value::as_object).is_some() {
+        if v.get("node_errors")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        {
             return format_node_errors(v.get("node_errors").unwrap_or(&Value::Null));
         }
         if !base_msg.is_empty() {
@@ -2732,6 +2713,7 @@ async fn connect_comfy_ws(base: &str, api_key: &str, client_id: &str) -> Option<
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn wait_for_comfy_completion(
     client: &Client,
     base: &str,
@@ -2855,7 +2837,9 @@ async fn wait_for_comfy_completion(
 
     // HTTP /history 轮询兜底
     while Instant::now() < deadline {
-        if let Some(_) = fetch_comfy_history_outputs(client, base, api_key, prompt_id, None).await?
+        if fetch_comfy_history_outputs(client, base, api_key, prompt_id, None)
+            .await?
+            .is_some()
         {
             return Ok(());
         }
@@ -2926,6 +2910,7 @@ pub async fn interrupt_comfyui_run(
 }
 
 /// 执行本地/远程 ComfyUI 工作流生成（零侵入、实时 WS 进度、支持中断）
+#[allow(clippy::too_many_arguments)]
 pub async fn generate_comfyui(
     proxy_client: &Client,
     proxy_active: bool,
@@ -3669,9 +3654,8 @@ mod comfyui_tests {
         .await
         .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
-        assert_eq!(
-            response.json::<Value>().await.unwrap()["received"]["prompt"]["1"].is_object(),
-            true
+        assert!(
+            response.json::<Value>().await.unwrap()["received"]["prompt"]["1"].is_object()
         );
         server.abort();
     }
@@ -3898,5 +3882,19 @@ mod comfyui_tests {
             .iter()
             .any(|item| item.name.contains("灵感生成") && item.mapping.input_image.is_none()));
         assert_eq!(builtin_comfy_workflow_templates().len(), 5);
+    }
+
+    #[test]
+    fn empty_node_errors_does_not_hide_top_level_submit_error() {
+        let body = json!({
+            "error": {
+                "type": "prompt_no_outputs",
+                "message": "Prompt has no outputs",
+                "details": ""
+            },
+            "node_errors": {}
+        })
+        .to_string();
+        assert_eq!(format_comfy_submit_error(&body), "Prompt has no outputs");
     }
 }

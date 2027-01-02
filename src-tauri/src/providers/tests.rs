@@ -606,14 +606,24 @@ async fn test_provider_balance_mock_e2e() {
         .route(
             "/sdapi/v1/memory",
             get(|| async {
+                // 标准 AUTOMATIC1111 / Forge 真实返回结构：ram + cuda.system
                 Json(json!({
-                    "cuda:0": { "free": 6442450944.0, "total": 12884901888.0, "used": 6442450944.0, "active": 1073741824.0 }
+                    "ram": { "free": 17179869184.0, "total": 34359738368.0, "used": 17179869184.0 },
+                    "cuda": {
+                        "system": { "free": 6442450944.0, "total": 12884901888.0, "used": 6442450944.0 },
+                        "active": { "current": 1073741824.0, "peak": 2147483648.0 }
+                    }
                 }))
             }),
         )
         .route(
-            "/sdapi/v1/queue-status",
-            get(|| async { Json(json!({ "queue_running": 1, "queue_pending": 2 })) }),
+            "/sdapi/v1/progress",
+            get(|| async {
+                Json(json!({
+                    "progress": 0.4,
+                    "state": { "job_count": 3, "job_no": 1 }
+                }))
+            }),
         );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1547,14 +1557,16 @@ async fn test_comfyui_mock_ws_e2e() {
     assert_eq!(submitted["3"]["inputs"]["steps"], 18);
     assert_eq!(submitted["3"]["inputs"]["denoise"], 0.42);
 
-    // 验证实时 WS 进度日志收到采样步数
-    let logs = progress_logs.lock().unwrap();
-    assert!(
-        logs.iter()
-            .any(|l| l.contains("2/2") || l.contains("KSampler")),
-        "expected WS progress logs, got: {:?}",
-        *logs
-    );
+    // 验证实时 WS 进度日志收到采样步数（await 前释放锁避免 clippy::await_holding_lock）
+    {
+        let logs = progress_logs.lock().unwrap();
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("2/2") || l.contains("KSampler")),
+            "expected WS progress logs, got: {:?}",
+            *logs
+        );
+    }
 
     // 3. 队列中已无该 prompt（非运行中）时只移出队列，不触发全局 /interrupt
     comfyui::interrupt_comfyui_run(&profile.base_url, "", "pid-1", None).await;
@@ -1875,4 +1887,41 @@ async fn test_sd_webui_img2img_mask_payload() {
     assert!(requests[1].get("mask_blur").is_none());
 
     server.abort();
+}
+
+#[test]
+fn test_parse_sd_memory_info_variants() {
+    // 1. 标准 A1111 / Forge：cuda.system 优先于 ram
+    let a1111 = json!({
+        "ram": { "free": 17179869184.0, "total": 34359738368.0, "used": 17179869184.0 },
+        "cuda": {
+            "system": { "free": 4294967296.0, "total": 12884901888.0, "used": 8589934592.0 }
+        }
+    });
+    assert_eq!(
+        sd_webui::parse_sd_memory_info(&a1111),
+        Some(("显存 8.0/12.0GB".to_string(), "CUDA".to_string()))
+    );
+
+    // 2. 扁平 cuda:0 兼容结构
+    let flat_cuda = json!({
+        "cuda:0": { "free": 6442450944.0, "total": 12884901888.0, "used": 6442450944.0 }
+    });
+    assert_eq!(
+        sd_webui::parse_sd_memory_info(&flat_cuda),
+        Some(("显存 6.0/12.0GB".to_string(), "CUDA".to_string()))
+    );
+
+    // 3. 纯 CPU（cuda 不可用）回退到 ram 并明确标注
+    let cpu_only = json!({
+        "ram": { "free": 8589934592.0, "total": 17179869184.0, "used": 8589934592.0 },
+        "cuda": { "error": "unavailable" }
+    });
+    assert_eq!(
+        sd_webui::parse_sd_memory_info(&cpu_only),
+        Some((
+            "内存 8.0/16.0GB".to_string(),
+            "CPU（未检测到独显显存）".to_string()
+        ))
+    );
 }

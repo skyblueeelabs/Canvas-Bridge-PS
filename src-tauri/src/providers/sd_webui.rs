@@ -101,6 +101,99 @@ pub(super) async fn fetch_sd_webui_models(profile: &ProviderProfile) -> Result<V
     Ok(out)
 }
 
+/// 从 `/sdapi/v1/memory` 解析显存/内存用量与设备标签。
+/// 兼容标准 A1111/Forge 的嵌套结构 `{"ram": {...}, "cuda": {"system": {"free", "used", "total"}}}`
+/// 以及扁平设备键结构 `{"cuda:0": {"free", "used", "total"}}` / `xpu:0` / `mps`，纯 CPU 回退至 `ram`。
+pub(super) fn parse_sd_memory_info(memory: &Value) -> Option<(String, String)> {
+    let map = memory.as_object()?;
+    let gb = 1024.0 * 1024.0 * 1024.0;
+
+    let read_usage = |obj: &Value| -> Option<(f64, f64)> {
+        let total = obj.get("total").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if total <= 0.0 {
+            return None;
+        }
+        let free = obj.get("free").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let used = obj
+            .get("used")
+            .and_then(|v| v.as_f64())
+            .unwrap_or((total - free).max(0.0));
+        Some((used.max(0.0), total))
+    };
+
+    let format_device_name = |key: &str| -> String {
+        if key == "cuda" || key == "cuda:0" {
+            "CUDA".to_string()
+        } else if let Some(idx) = key.strip_prefix("cuda:") {
+            format!("CUDA {}", idx)
+        } else {
+            key.to_uppercase()
+        }
+    };
+
+    // 1. 标准 A1111 / Forge：cuda.system.{free,used,total} 或扁平 cuda.{free,used,total}
+    if let Some(cuda) = map.get("cuda") {
+        if let Some((used, total)) = cuda
+            .get("system")
+            .and_then(read_usage)
+            .or_else(|| read_usage(cuda))
+        {
+            return Some((
+                format!("显存 {:.1}/{:.1}GB", used / gb, total / gb),
+                "CUDA".to_string(),
+            ));
+        }
+    }
+
+    // 2. 扁平 GPU 设备键（cuda:0 / xpu:0 / mps 等）
+    let preferred_gpu = map.iter().find_map(|(k, v)| {
+        let lower = k.to_ascii_lowercase();
+        if lower.starts_with("cuda:") || lower.starts_with("xpu") || lower == "mps" {
+            let (used, total) = v
+                .get("system")
+                .and_then(read_usage)
+                .or_else(|| read_usage(v))?;
+            Some((k.as_str(), used, total))
+        } else {
+            None
+        }
+    });
+    if let Some((key, used, total)) = preferred_gpu {
+        return Some((
+            format!("显存 {:.1}/{:.1}GB", used / gb, total / gb),
+            format_device_name(key),
+        ));
+    }
+
+    // 3. 其他非 ram 设备
+    let other_dev = map.iter().find_map(|(k, v)| {
+        if k.eq_ignore_ascii_case("ram") {
+            return None;
+        }
+        let (used, total) = v
+            .get("system")
+            .and_then(read_usage)
+            .or_else(|| read_usage(v))?;
+        Some((k.as_str(), used, total))
+    });
+    if let Some((key, used, total)) = other_dev {
+        return Some((
+            format!("显存 {:.1}/{:.1}GB", used / gb, total / gb),
+            format_device_name(key),
+        ));
+    }
+
+    // 4. 纯 CPU 部署回退到系统内存并如实标注
+    if let Some((used, total)) = map.get("ram").and_then(read_usage) {
+        return Some((
+            format!("内存 {:.1}/{:.1}GB", used / gb, total / gb),
+            "CPU（未检测到独显显存）".to_string(),
+        ));
+    }
+
+    None
+}
+
 /// 探测本地 SD WebUI / Forge 连通性，并汇总当前模型、显存与队列状态（服务于顶部状态胶囊与供应商页）
 pub async fn fetch_sd_webui_status(profile: &ProviderProfile) -> Result<ProviderBalance> {
     let base = normalize_sd_webui_base(&profile.base_url);
@@ -125,10 +218,11 @@ pub async fn fetch_sd_webui_status(profile: &ProviderProfile) -> Result<Provider
         }
     };
 
-    let (options_r, memory_r, queue_r) = tokio::join!(
+    let (options_r, memory_r, queue_r, progress_r) = tokio::join!(
         fetch("/sdapi/v1/options"),
         fetch("/sdapi/v1/memory"),
-        fetch("/sdapi/v1/queue-status")
+        fetch("/sdapi/v1/queue-status"),
+        fetch("/sdapi/v1/progress?skip_current_image=true")
     );
 
     // /options 作为可达性探针：失败即视为未连接，给出可操作的提示
@@ -154,43 +248,10 @@ pub async fn fetch_sd_webui_status(profile: &ProviderProfile) -> Result<Provider
         .map(|s| truncate(s, 64))
         .unwrap_or_default();
 
-    // 显存：优先 cuda:0 / xpu:0 / mps 等 GPU 条目；纯 CPU 部署没有显存信息，退而显示系统内存并如实标注
-    let mut device_label = String::new();
-    let mut vram_label = String::new();
-    if let Ok(memory) = memory_r {
-        let pick = memory.as_object().and_then(|m| {
-            m.iter()
-                .find(|(k, _)| k.starts_with("cuda:0") || k.starts_with("xpu:0") || k.as_str() == "mps")
-                .or_else(|| {
-                    m.iter().find(|(_, v)| {
-                        v.get("total").and_then(|t| t.as_f64()).unwrap_or(0.0) > 0.0
-                    })
-                })
-        });
-        if let Some((key, dev)) = pick {
-            let is_ram = key == "ram";
-            let total = dev.get("total").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let free = dev.get("free").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let used = dev
-                .get("used")
-                .and_then(|v| v.as_f64())
-                .unwrap_or((total - free).max(0.0));
-            if total > 0.0 {
-                let gb = 1024.0 * 1024.0 * 1024.0;
-                let noun = if is_ram { "内存" } else { "显存" };
-                vram_label = format!("{} {:.1}/{:.1}GB", noun, used.max(0.0) / gb, total / gb);
-                device_label = if is_ram {
-                    "CPU（未检测到独显显存）".to_string()
-                } else {
-                    match key.strip_prefix("cuda:") {
-                        Some("0") => "CUDA".to_string(),
-                        Some(idx) => format!("CUDA {}", idx),
-                        None => key.to_uppercase(),
-                    }
-                };
-            }
-        }
-    }
+    let (vram_label, device_label) = memory_r
+        .ok()
+        .and_then(|memory| parse_sd_memory_info(&memory))
+        .unwrap_or_default();
 
     let queue_label = queue_r
         .ok()
@@ -198,6 +259,20 @@ pub async fn fetch_sd_webui_status(profile: &ProviderProfile) -> Result<Provider
             let running = q.get("queue_running").and_then(|v| v.as_u64()).unwrap_or(0);
             let pending = q.get("queue_pending").and_then(|v| v.as_u64()).unwrap_or(0);
             (running + pending > 0).then(|| format!("队列 {}", running + pending))
+        })
+        .or_else(|| {
+            progress_r.ok().and_then(|p| {
+                let job_count = p
+                    .get("state")
+                    .and_then(|s| s.get("job_count"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if job_count > 0 {
+                    return Some(format!("队列 {}", job_count));
+                }
+                let prog = p.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                (prog > 0.0).then(|| format!("生成中 {:.0}%", (prog * 100.0).clamp(1.0, 99.0)))
+            })
         })
         .unwrap_or_default();
 

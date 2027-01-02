@@ -27,13 +27,13 @@
 ### 前端 `src/`
 - `App.tsx`：主界面与 6-Tab 导航（工作台 / 历史 / 供应商 / 设置 / 日志 / 支持）+ 供应商未保存离页守卫。
 - `components/ComfyWorkflowModal.tsx`：ComfyUI 零侵入工作流管理与节点字段可视化映射弹窗（支持导入 `.json` / ComfyUI 产出的 `.png` 与手动覆盖映射）。
-- `components/SuppliersTab.tsx`：v2 三段式固定壳层供应商面板（窄窗上下固定 / 宽窗左右双栏、已配置拖拽排序、双击改名、空 Key 占位保存、18 模板搜索抽屉、未保存守卫）。
+- `components/SuppliersTab.tsx`：v2 三段式固定壳层供应商面板（窄窗上下固定 / 宽窗左右双栏、已配置拖拽排序、双击改名、空 Key 占位保存、19 模板搜索抽屉、未保存守卫）。
 - `components/SupportTab.tsx` & `constants/supportCredits.ts`：「支持」页（免费开源声明、GNU AGPL-3.0 协议与防套皮红线、不提供 API 说明、开放共创入口、微信/支付宝放大灯箱与致谢铭牌墙）。
 - `components/ProviderSelect.tsx`：`ProviderIcon`（12 家官方 SVG + 自定义品牌渐变图标）、`resolveBrandTag` 与平台适配说明。
 - `components/ModelPicker.tsx` / `ModelSelect.tsx` / `ModelManagerModal.tsx`：可搜索/常用置顶/内联手动添加模型选择器与常用模型管理弹窗。
 - `components/OutputWorkbench.tsx` / `CompareModal.tsx` / `MultiCompareModal.tsx`：宽屏双栏工作台、144Hz GPU 滑块对比、按住 `Space` 眨眼对比、多图流式出图与总览网格。
 - `components/UpdateModal.tsx` & `components/LogPanel.tsx`：双源在线更新弹窗与运行日志面板。
-- `constants/providerTemplates.ts` & `constants/runninghubModels.ts`：17 家内置供应商预设（除 RunningHub 外默认不写死老旧模型，按 Key 实时拉取）与 RunningHub 中文路由映射。
+- `constants/providerTemplates.ts` & `constants/runninghubModels.ts`：19 家内置供应商预设（除 RunningHub 外默认不写死老旧模型，按 Key 实时拉取）与 RunningHub 中文路由映射。
 - `stores/runtimeStores.ts`：外部独立日志 Store、余额 SWR 缓存与分模型 EMA 耗时预测。
 
 ### 官网与发版脚本
@@ -41,11 +41,14 @@
 - `scripts/`：`sync-version.mjs`（一键同步 5 处版本号）、`build-update-manifest.mjs`、`release-notes.mjs`、`sync-gitee-release.mjs`。
 - `uxp-bridge/`：内嵌 Photoshop UXP 插件（`manifest.json` 最低支持 PS `26.0.0`，`bridge.js` 全双工 WebSocket + 0px 闭环回贴 + 自动置于选中图层正上方）。
 
-## 3. 当前完成状态（2026-12-30）
+## 3. 当前完成状态（2027-01-02）
 
 - [x] 全栈性能与闭环：原生 `cbimg` 零拷贝协议、Fast+Sub PNG 捕获、Win32 `SetWinEventHook` 帧级跟随、UXP WebSocket 实时选区推送、0px 闭环回贴到选中图层正上方。
+- [x] 零侵入 ComfyUI 工作流引擎与模板库：支持导入 `.json` / ComfyUI PNG、自动图拓扑嗅探与手动映射、FLUX.2 Klein 4B 中文修图/文生图 + SDXL/Flux 5 套模板、`ReferenceLatent` 链式动态多参考图、WS 实时步数进度与安全 `/interrupt` 取消。
+- [x] 选区非破坏性蒙版与上下文扩边：支持 0%–60% 上下文扩边捕获、灰度蒙版采集上传与回贴自动蒙版（`0–64px` 羽化），同步透传至 SD WebUI 与 ComfyUI。
+- [x] 本地引擎工作台重构与真实显存探测：ComfyUI / SD WebUI 窄屏自适应工作台，顶部状态胶囊统一展示显存占用与队列/进度状态。
 - [x] 144Hz 对比与修图闭环：GPU 滑块对比、`Space` 眨眼原图、`Alt+1~4` 快捷回贴、「替换上次图层」、收藏分组永久保留、清晰度序号归档与 30 天过期备份自动清理。
-- [x] 多平台与代理能力：17 家预设、RunningHub 中文路由、Tokeness Banana 透传与人民币余额换算、本地 SD WebUI 多 LoRA / Hires.fix、Windows 系统代理实时热切换。
+- [x] 多平台与代理能力：19 家预设、RunningHub 中文路由、Tokeness Banana 透传与人民币余额换算、SD WebUI 多 LoRA / Hires.fix、Windows 系统代理实时热切换。
 - [x] 供应商面板 v2 重构：三段式固定壳层 + 宽窗左侧目录/右侧双列工作台、已配置拖拽排序、未保存切页/切渠道守卫、允许空 Key 占位保存、非 RunningHub 模板清空过时预设改由实时拉取。
 - [x] 全 6 页宽屏工作台自适应：工作台 / 历史左侧分组画廊 / 供应商双列工作台 / 设置左侧分类导航 / 日志全高过滤控制台 / 支持三列声明卡片。
 - [x] 内置多版本 Photoshop 一键启动器：自动探测去重便携外层启动器、自定义 `.exe/.lnk/.bat/.cmd`、桌面 `explorer.exe` 委托脱离进程树、启动过渡态提示与可选自动启动。
